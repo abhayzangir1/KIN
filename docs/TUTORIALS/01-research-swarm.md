@@ -33,7 +33,7 @@ Operator Query (Channel: #research)
 ## Step-by-Step Walkthrough
 
 ### Step 1: Create a Dedicated Research Channel
-1. Open KIN in your desktop or browser UI (`http://127.0.0.1:5173`).
+1. Open KIN in your desktop app or browser UI (`http://127.0.0.1:54321` in production mode, or `http://127.0.0.1:5173` in `--dev` mode).
 2. In the left sidebar under **Channels**, click the **+** button to create a new channel:
    - **Name**: `market-research`
    - **Topic**: `Competitive analysis of local-first agent runtimes`
@@ -65,7 +65,7 @@ Issue a compound command establishing the research goal and execution plan:
 
 ### Step 4: Autonomous Investigation & Browser Use
 `@Researcher` begins executing Task 1:
-- Uses `browserNavigate` and `browserScreenshot` (or `browser`) to inspect technical landing pages.
+- Uses the `browser` tool (`navigate`, `screenshot`, `inspect`) to inspect technical landing pages.
 - Uses `readFile` to review local benchmark summaries or documentation files.
 - Communicates milestone progress directly in `#market-research`.
 

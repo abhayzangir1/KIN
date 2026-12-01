@@ -63,7 +63,7 @@ CHECKSUM_URL="$(echo "${RELEASE_JSON}" | grep -o '"browser_download_url": "[^"]*
 if [ -n "${CHECKSUM_URL}" ]; then
     echo -e "\033[1;33m[3/4] Verifying SHA-256 checksum...\033[0m"
     curl -sSL -o "${TEMP_DIR}/SHA256SUMS.txt" "${CHECKSUM_URL}"
-    EXPECTED_HASH="$(grep "${FILE_NAME}" "${TEMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' || true)"
+    EXPECTED_HASH="$(awk -v f="${FILE_NAME}" '$2 == f { print $1; exit }' "${TEMP_DIR}/SHA256SUMS.txt" || true)"
     if [ -n "${EXPECTED_HASH}" ]; then
         ACTUAL_HASH="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
         if [ "${EXPECTED_HASH}" != "${ACTUAL_HASH}" ]; then

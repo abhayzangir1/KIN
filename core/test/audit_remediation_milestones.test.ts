@@ -581,6 +581,7 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       const content = fs.readFileSync(vitestConfigPath, 'utf-8');
 
       expect(content).toContain("pool: 'threads'");
+      expect(content).toContain('fileParallelism: false');
     });
 
     it('5.3 core/package.json contains package:binary script and updated test runner flags', () => {

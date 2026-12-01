@@ -182,6 +182,7 @@ jobs:
       - name: Compute SHA-256 checksums
         run: |
           cd release-assets
+          rm -f SHA256SUMS.txt
           sha256sum * > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
           echo "### Release Asset SHA-256 Checksums" >> $GITHUB_STEP_SUMMARY

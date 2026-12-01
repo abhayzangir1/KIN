@@ -715,7 +715,8 @@ Imported skill instructions.`;
       const resAnalyzer = server.getSkillEngine().getSkill('skill-research-analyzer');
       expect(resAnalyzer).toBeDefined();
       expect(resAnalyzer?.name).toBe('research-analyzer');
-      expect(resAnalyzer?.requiredTools).toContain('browserNavigate');
+      expect(resAnalyzer?.requiredTools).toContain('browser');
+      expect(resAnalyzer?.requiredTools).toContain('readFile');
     });
 
     it('POST /api/skills/import imports all docs/EXAMPLES and verifies docs/TUTORIALS existence and integrity', async () => {

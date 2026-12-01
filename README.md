@@ -56,7 +56,7 @@ KIN implements a comprehensive 18-layer agent harness designed for mission-criti
 
 | Layer | Harness Component | Implementation & Architectural Specifications |
 |---|---|---|
-| **L0 (Storage & Persistence)** | SQLite WAL Connection, Schema DDL | Embedded SQLite WAL connection (`core/src/storage/db.ts`), migration runner, safe JSON fallback parsing for corrupt rows, and schema DDL. |
+| **L0 (Storage & Persistence)** | SQLite WAL Connection, Schema DDL | Embedded `node:sqlite` (`DatabaseSync` on Node `>=22.5.0`, zero `node-gyp` native addons) in WAL mode (`core/src/storage/db.ts`), migration runner, safe JSON fallback parsing for corrupt rows, and schema DDL. |
 | **L1 (Domain Repositories)** | Domain Repositories | Workspace, Agent, Task, Goal, and Memory repositories with resilient fallback parsing (`core/src/domain/`). |
 | **L2 (Governance & Policy)** | Policy Engine & Autonomy | Autonomy modes (`AUTO`, `ALWAYS_ASK`, `FULL_ACCESS`), capability attenuation, financial safety gates, and action risk tiers (`core/src/policy/`). |
 | **L3 (Security & Perimeter)** | Sentinel & EventLedger | Sentinel fail-closed barrier, single-use approval tokens, AES-256-GCM vault, secret broker redaction, and transactional HMAC/SHA-256 event ledger (`core/src/security/`). |
@@ -64,8 +64,8 @@ KIN implements a comprehensive 18-layer agent harness designed for mission-criti
 | **L5 (Worktree & Git Isolation)** | WorktreeManager | Isolated Git worktrees, branch lifecycle, diff calculation, merge mutex, canonical path containment (`fs.realpathSync`), and `probeWorktree<T>()` candidate patch testing (`core/src/execution/worktree_manager.ts`). |
 | **L6 (Model Gateway & Routing)** | ModelGateway | Multi-provider LLM gateway (Ollama, NVIDIA NIM, OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq), token quota budgeting, key rotation, and upstream error secret redaction (`core/src/execution/model_gateway.ts`). |
 | **L7 (Context Compilation)** | ContextCompiler | Sliding token budgets, 5-block prompt compilation, quote-reply thread trees, output spiller, and compaction engine (`core/src/context/`). |
-| **L8 (MCP Integration)** | McpClientManager | Model Context Protocol client supervisor with binary allowlists, dangerous environment stripping, clean process teardown, and live discovery (`core/src/execution/mcp_client.ts`). |
-| **L9 (Skills Engine & Sandbox)** | SkillEngine | Procedural skills registry, isolated QuickJS-WASM worker sandbox execution (`core/src/execution/worker_quickjs.ts`, 64 MB cap, interrupt timeout, frozen prototypes), and lesson harvesting (`core/src/skills/skill_engine.ts`). |
+| **L8 (MCP Integration)** | McpClientManager & OAuth | Model Context Protocol client supervisor with binary allowlists, dangerous environment stripping, clean process teardown, live discovery (`core/src/execution/mcp_client.ts`), and OAuth 2.0/2.1 & Device Flow (`core/src/api/oauth_handler.ts`). |
+| **L9 (Skills Engine & Sandbox)** | SkillEngine & PluginManager | Procedural skills registry, `PluginManager` (`.kin-plugin/plugin.json` / `.claude-plugin/plugin.json` bundles gated by Workspace Trust, `core/src/skills/plugin_manager.ts`), isolated QuickJS-WASM worker sandbox execution (`core/src/execution/worker_quickjs.ts`, 64 MB cap, interrupt timeout, frozen prototypes), and lesson harvesting (`core/src/skills/skill_engine.ts`). |
 | **L10 (Kernel & Autonomous Loop)** | AgentLoopRunner & Kernel | Multi-turn ReAct agent loop, lease renewal watchdogs, turn timeouts, state transitions, and coalesced wakeup queue (`core/src/kernel/`). |
 | **L11 (Orchestration & DAG Scheduling)** | Task DAG & Scheduling | Task dependency DAG, cycle detection (`wouldCreateCycle`), dependency existence validation, task backlog promotion, and workforce coordination (`core/src/domain/task_repository.ts`, `core/src/kernel/`). |
 | **L12 (Automation & Cron)** | SchedulerService | 5-field cron parsing, one-shot timer schedules, iteration limits, and proactive routine execution (`core/src/automation/scheduler.ts`). |
@@ -74,14 +74,14 @@ KIN implements a comprehensive 18-layer agent harness designed for mission-criti
 | **L15 (Desktop Automation)** | DesktopController | Desktop window controller, host desktop input automation, installed application launcher, and screen capture (`core/src/computer/`). |
 | **L16 (Browser Automation)** | BrowserController | Persistent browser context, Puppeteer driver (`puppeteer-core`), DOM inspection, and navigation history (`core/src/browser/`). |
 | **L17 (Networking & IPC Server)** | CoreServer | Core HTTP REST and SSE server, loopback IPC token authentication, strict CORS origin filtering, canonical symlink checks (`fs.realpathSync`), and git protected path guards (`core/src/server/core_server.ts`). |
-| **L18 (Frontend UI/UX)** | React 18, Zustand, Tauri Shell | 4-pane collaborative workbench (`ui/src/`), Zustand reactive store (`kinStore.ts`), Tailwind CSS, DAG task dependency selector (`CreateTaskModal.tsx`), and Tauri Rust desktop shell (`src-tauri/`). |
+| **L18 (Frontend UI/UX)** | React 18, Zustand, Tauri Shell | 4-pane collaborative workbench (`ui/src/`), Zustand reactive store (`kinStore.ts`), Tailwind CSS, `CommandPalette` (`Ctrl+K` / `Cmd+K`), `ArtifactSidePane`, DAG task dependency selector (`CreateTaskModal.tsx`), and Tauri Rust desktop shell (`src-tauri/`) supervising the Node SEA `kin-core` sidecar. |
 
 ---
 
 ## 📸 Interface Walkthrough
 
 ### 1. Collaborative Multi-Agent Workbench
-The core workspace features a 4-pane responsive interface: departmental channels, private peer DMs, live timeline with streaming thinking tokens, 1-click model badges, `Ctrl+K` / `Cmd+K` `CommandPalette` quick-switching, and dynamic project isolation.
+The core workspace features a 4-pane responsive interface: departmental channels, private peer DMs, live timeline with streaming thinking tokens, 1-click model badges, `Ctrl+K` / `Cmd+K` `CommandPalette` quick-switching, `ArtifactSidePane` for reviewing generated deliverables and diffs, and dynamic project isolation.
 
 ![KIN Multi-Agent Workbench](docs/assets/screenshots/01_app_interface_workbench.png)
 
@@ -237,9 +237,10 @@ Clone and run KIN directly from source code:
    ```
 
 4. **Launch KIN:**
-   - **Production Mode (Standalone):**
+   - **Production Mode (Headless Daemon + Embedded Web UI):**
      - Windows: `start.bat`
      - macOS / Linux: `./start.sh`
+     - Or via npm: `npm run start:prod` (or build standalone Node SEA headless daemon binaries with `npm run build:binary`)
      - Web UI: **`http://127.0.0.1:54321`**
    - **Development Mode (Vite HMR):**
      - Windows: `start.bat --dev`

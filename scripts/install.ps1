@@ -58,7 +58,7 @@ try {
         $ChecksumFile = Join-Path $TempDir "SHA256SUMS.txt"
         Invoke-WebRequest -Uri $ChecksumAsset.browser_download_url -OutFile $ChecksumFile -UseBasicParsing
         
-        $ExpectedLine = Get-Content $ChecksumFile | Where-Object { $_ -match [regex]::Escape($InstallerAsset.name) }
+        $ExpectedLine = Get-Content $ChecksumFile | Where-Object { ($_ -split '\s+', 2)[1] -eq $InstallerAsset.name } | Select-Object -First 1
         if ($ExpectedLine) {
             $ExpectedHash = ($ExpectedLine -split '\s+')[0].Trim().ToLower()
             $ActualHash = (Get-FileHash -Path $InstallerFile -Algorithm SHA256).Hash.ToLower()

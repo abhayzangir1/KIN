@@ -6,8 +6,7 @@ description: >
 skill_type: tool_extension
 enabled: true
 required_tools:
-  - browserNavigate
-  - browserInspect
+  - browser
   - readFile
 trigger_patterns:
   - research
@@ -33,8 +32,8 @@ Activate this skill whenever:
 ## Step-by-Step Procedure
 
 1. **Target Navigation & Inspection**:
-   - Use `browserNavigate` with the authoritative target URL.
-   - Execute `browserInspect` with `detailed: true` to map page headings, code samples, and technical tables.
+   - Use `browser` (`navigate`) with the authoritative target URL.
+   - Execute `browser` (`inspect` with `detailed: true`) to map page headings, code samples, and technical tables.
 
 2. **Technical Extraction**:
    - Extract primary interfaces, parameter structures, and return types.
