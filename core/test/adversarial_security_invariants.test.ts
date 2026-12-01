@@ -427,9 +427,14 @@ describe('Adversarial Security Invariants & Audit Regressions', () => {
     );
     expect(rawVaultInjection.key).toBe(`[DENIED_UNAUTHORIZED_KEY_ACCESS:${encrypted}]`);
 
-    // 3. System/operator caller (no agent id) can resolve successfully
+    // 3. Unspecified/empty caller is fail-closed denied
+    const missingCallerResult = broker.resolvePlaceholders({ key: '{{vault:OPENAI_API_KEY}}' });
+    expect(missingCallerResult.key).toBe('[DENIED_UNAUTHORIZED_KEY_ACCESS:OPENAI_API_KEY]');
+
+    // 4. Explicit system/operator caller can resolve successfully
     const systemResult = broker.resolvePlaceholders(
-      { key: '{{vault:OPENAI_API_KEY}}' }
+      { key: '{{vault:OPENAI_API_KEY}}' },
+      'system'
     );
     expect(systemResult.key).toBe(rawKey);
   });

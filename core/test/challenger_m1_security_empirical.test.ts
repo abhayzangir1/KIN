@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
+import { execSync } from 'node:child_process';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { Sentinel } from '../src/security/sentinel.js';
@@ -592,7 +593,15 @@ describe('Milestone 1 Adversarial Security Challenger: Empirical Stress Harness'
     let port: number;
 
     beforeEach(async () => {
-      server = new CoreServer({ port: 0, dbPath: tempDbPath, requireIpcAuth: false });
+      const repoDir = path.join(tempDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      execSync('git init --initial-branch=main', { cwd: repoDir, stdio: 'ignore' });
+      execSync('git config user.email "test@kin.local"', { cwd: repoDir, stdio: 'ignore' });
+      execSync('git config user.name "KIN Test"', { cwd: repoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repoDir, 'README.md'), '# Challenger Repo\n', 'utf-8');
+      execSync('git add README.md && git commit -m "init"', { cwd: repoDir, stdio: 'ignore' });
+
+      server = new CoreServer({ port: 0, dbPath: tempDbPath, requireIpcAuth: false, defaultRepoPath: repoDir });
       port = await server.start();
     });
 

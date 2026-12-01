@@ -9,7 +9,11 @@ import { SecretBroker } from '../security/secret_broker.js';
 import { ModelDiscoveryService, type DiscoveredModel, type ProviderReadiness } from './model_discovery.js';
 import { QuotaGuard } from './quota_guard.js';
 import { StreamingInferenceClient } from './streaming_client.js';
-import { canEgressData, type EgressConsentSettings } from '../security/egress_policy.js';
+import {
+  assertEgressAllowed,
+  EgressBlockedError,
+  type EgressConsentSettings,
+} from '../security/egress_policy.js';
 
 export { ModelDiscoveryService, QuotaGuard, StreamingInferenceClient };
 export type { DiscoveredModel, ProviderReadiness, EgressConsentSettings };
@@ -42,10 +46,60 @@ export interface ModelInvocationParams {
   signal?: AbortSignal;
 }
 
-function resolveEffectiveSignal(signal?: AbortSignal, timeoutMs: number = 120000): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timeoutSignal;
-  return typeof (AbortSignal as any).any === 'function' ? (AbortSignal as any).any([signal, timeoutSignal]) : signal;
+function isReasoningModel(modelName: string): boolean {
+  const lower = (modelName || '').toLowerCase();
+  return (
+    lower.includes('reason') ||
+    lower.includes('deepseek-r1') ||
+    /(?:^|\/|-)(?:o1|o3|o4|r1)(?:-|$|:)/.test(lower) ||
+    lower.includes('claude-3-7') ||
+    lower.includes('claude-sonnet-4') ||
+    lower.includes('claude-opus-4') ||
+    lower.includes('thinking')
+  );
+}
+
+function resolveRequestTimeoutMs(modelName: string, defaultMs: number = 120000): number {
+  const envMs = process.env.KIN_LLM_TIMEOUT_MS ? parseInt(process.env.KIN_LLM_TIMEOUT_MS, 10) : NaN;
+  if (Number.isFinite(envMs) && envMs > 0) return envMs;
+  return isReasoningModel(modelName) ? 180000 : defaultMs;
+}
+
+function createEffectiveSignal(
+  signal?: AbortSignal,
+  timeoutMs: number = 120000
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  if (signal?.aborted) {
+    controller.abort(signal.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'));
+  }, timeoutMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  let onParentAbort: (() => void) | undefined;
+  if (signal) {
+    onParentAbort = () => {
+      clearTimeout(timer);
+      controller.abort(signal.reason);
+    };
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (signal && onParentAbort) {
+      signal.removeEventListener('abort', onParentAbort);
+      onParentAbort = undefined;
+    }
+  };
+
+  return { signal: controller.signal, cleanup };
 }
 
 /**
@@ -279,6 +333,42 @@ export interface ModelGatewayOptions {
   ollamaHost?: string;
 }
 
+export const ENV_CAPABLE_PROVIDERS = [
+  'openrouter',
+  'openai',
+  'anthropic',
+  'deepseek',
+  'gemini',
+  'groq',
+  'xai',
+  'nvidia',
+  'azure',
+  'together',
+  'deepinfra',
+  'fireworks',
+  'perplexity',
+  'cerebras',
+] as const;
+
+export function resolveProviderEnvApiKey(provider: string): string | undefined {
+  const norm = provider.toLowerCase().trim();
+  if (norm === 'openrouter') return process.env.OPENROUTER_API_KEY;
+  if (norm === 'openai') return process.env.OPENAI_API_KEY;
+  if (norm === 'anthropic') return process.env.ANTHROPIC_API_KEY;
+  if (norm === 'deepseek') return process.env.DEEPSEEK_API_KEY;
+  if (norm === 'gemini') return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  if (norm === 'groq') return process.env.GROQ_API_KEY;
+  if (norm === 'xai') return process.env.XAI_API_KEY;
+  if (norm === 'nvidia') return process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY;
+  if (norm === 'azure') return process.env.AZURE_OPENAI_API_KEY || process.env.AZURE_API_KEY;
+  if (norm === 'together') return process.env.TOGETHER_API_KEY;
+  if (norm === 'deepinfra') return process.env.DEEPINFRA_API_KEY;
+  if (norm === 'fireworks') return process.env.FIREWORKS_API_KEY;
+  if (norm === 'perplexity') return process.env.PERPLEXITY_API_KEY;
+  if (norm === 'cerebras') return process.env.CEREBRAS_API_KEY;
+  return undefined;
+}
+
 export class ModelGateway {
   private ollamaHost: string;
   private openrouterApiKey?: string;
@@ -364,24 +454,43 @@ export class ModelGateway {
     this.egressConsentResolver = resolver;
   }
 
+  private decryptKeyIfNeeded(rawKey?: string): string | undefined {
+    if (!rawKey) return undefined;
+    const trimmed = rawKey.trim();
+    if (!trimmed) return undefined;
+    try {
+      return SecretVault.getInstance().decrypt(trimmed);
+    } catch (err) {
+      console.warn('[model_gateway] Failed to decrypt Vault API key token:', err);
+      return undefined;
+    }
+  }
+
   public resolveApiKey(provider: string, callerAgentId?: string): string | undefined {
     let rawKey: string | undefined;
     if (this.apiKeyResolver) {
       const resolved = this.apiKeyResolver(provider, callerAgentId);
       if (resolved) rawKey = resolved;
     }
+    const allowEnvFallback = !this.apiKeyResolver;
     if (!rawKey) {
-      if (provider === 'openrouter') rawKey = this.openrouterApiKey || process.env.OPENROUTER_API_KEY;
-      else if (provider === 'openai') rawKey = this.openaiApiKey || process.env.OPENAI_API_KEY;
-      else if (provider === 'anthropic') rawKey = this.anthropicApiKey || process.env.ANTHROPIC_API_KEY;
-      else if (provider === 'deepseek') rawKey = this.deepseekApiKey || process.env.DEEPSEEK_API_KEY;
-      else if (provider === 'gemini') rawKey = this.geminiApiKey || process.env.GEMINI_API_KEY;
-      else if (provider === 'groq') rawKey = this.groqApiKey || process.env.GROQ_API_KEY;
-      else if (provider === 'xai') rawKey = this.xaiApiKey || process.env.XAI_API_KEY;
-      else if (provider === 'nvidia') rawKey = this.nvidiaApiKey || process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY;
-      else {
+      if (allowEnvFallback) {
+        const norm = provider.toLowerCase().trim();
+        if (norm === 'openrouter') rawKey = this.openrouterApiKey;
+        else if (norm === 'openai') rawKey = this.openaiApiKey;
+        else if (norm === 'anthropic') rawKey = this.anthropicApiKey;
+        else if (norm === 'deepseek') rawKey = this.deepseekApiKey;
+        else if (norm === 'gemini') rawKey = this.geminiApiKey;
+        else if (norm === 'groq') rawKey = this.groqApiKey;
+        else if (norm === 'xai') rawKey = this.xaiApiKey;
+        else if (norm === 'nvidia') rawKey = this.nvidiaApiKey;
+        if (!rawKey) {
+          rawKey = resolveProviderEnvApiKey(norm);
+        }
+      }
+      if (!rawKey && !this.apiKeyResolver) {
         const custom = this.customEndpoints.get(provider.toLowerCase());
-        if (custom && custom.apiKey) {
+        if (custom && custom.apiKey && custom.apiKey !== 'managed') {
           rawKey = custom.apiKey;
         }
       }
@@ -432,11 +541,11 @@ export class ModelGateway {
         message: customCount > 0 ? `${customCount} custom endpoint(s) registered` : 'No custom endpoint configured',
       };
     }
-    const apiKey = this.resolveApiKey(norm);
+    const apiKey = this.resolveApiKey(norm, 'system');
     const isConfigured = Boolean(apiKey);
     const isValidated = this.validatedProviders.get(norm) ?? false;
     const count = this.providerModelCounts.get(norm) ?? 0;
-    const allKeys = this.allKeysResolver ? this.allKeysResolver(norm) : [];
+    const allKeys = this.allKeysResolver ? this.allKeysResolver(norm, 'system') : [];
     const keyCount = allKeys.length || (isConfigured ? 1 : 0);
     return {
       provider: norm,
@@ -537,8 +646,8 @@ export class ModelGateway {
       });
     }
 
-    const apiKey = this.resolveApiKey(norm);
-    const allKeys = this.allKeysResolver ? this.allKeysResolver(norm) : [];
+    const apiKey = this.resolveApiKey(norm, 'system');
+    const allKeys = this.allKeysResolver ? this.allKeysResolver(norm, 'system') : [];
     const keyCount = allKeys.length || (apiKey ? 1 : 0);
     if (!apiKey) {
       this.validatedProviders.set(norm, false);
@@ -602,11 +711,15 @@ export class ModelGateway {
     customBaseUrl?: string
   ): Promise<{ valid: boolean; working: boolean; message: string; modelCount: number; models: DiscoveredModel[] }> {
     const norm = provider.toLowerCase().trim();
-    const apiKey = explicitApiKey || this.resolveApiKey(norm);
+    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(norm, 'system');
 
     if (norm === 'ollama') {
       try {
-        const res = await fetch(`${this.ollamaHost}/api/tags`, { signal: AbortSignal.timeout(4000) }).catch(() => null);
+        const ollamaUrl = `${this.ollamaHost}/api/tags`;
+        assertEgressAllowed(ollamaUrl, 'model_verification', this.egressConsentResolver, {
+          localOllamaHost: this.ollamaHost,
+        });
+        const res = await fetch(ollamaUrl, { signal: AbortSignal.timeout(4000) }).catch(() => null);
         if (res && res.ok) {
           const data: any = await res.json().catch(() => ({}));
           const rawModels: any[] = data.models || [];
@@ -706,6 +819,10 @@ export class ModelGateway {
         headers['X-Title'] = 'KIN Workforce Platform';
       }
 
+      assertEgressAllowed(testUrl, 'model_verification', this.egressConsentResolver, {
+        localOllamaHost: this.ollamaHost,
+      });
+
       const res = await fetch(testUrl, { headers, signal: AbortSignal.timeout(8000) }).catch((err) => {
         throw new Error(`Network failure connecting to ${norm}: ${err.message}`);
       });
@@ -760,34 +877,42 @@ export class ModelGateway {
     const normProvider = provider.toLowerCase().trim();
     const shouldOmit = typeof options === 'boolean' ? options : Boolean(options?.omitUnconfigured);
     const customBaseUrl = typeof options === 'object' ? options?.baseUrl : undefined;
-    const apiKey = explicitApiKey || this.resolveApiKey(normProvider);
+    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(normProvider, 'system');
 
     if (shouldOmit && normProvider !== 'ollama' && normProvider !== 'custom' && !this.customEndpoints.has(normProvider) && !customBaseUrl && !apiKey) {
       return [];
     }
 
     if (normProvider === 'ollama') {
-      const res = await fetch(`${this.ollamaHost}/api/tags`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-      if (res && res.ok) {
-        const data: any = await res.json().catch(() => ({}));
-        const rawList: any[] = data.models || [];
-        this.isOllamaOnlineCached = true;
-        this.ollamaModelCountCached = rawList.length;
-        return rawList
-          .filter((m: any) => !m.name.toLowerCase().includes('embed'))
-          .map((m: any) => ({
-            id: `ollama/${m.name}`,
-            name: `Ollama ${m.name}`,
-            provider: 'ollama',
-            contextWindow: 32768,
-            maxOutputTokens: 8192,
-            supportsTools: true,
-            supportsVision: m.name.includes('vision') || m.name.includes('llava'),
-            isFree: true,
-            description: `Local Ollama model (${m.size ? (m.size / (1024 * 1024 * 1024)).toFixed(1) : 0} GB)`,
-            configured: true,
-            validated: true,
-          }));
+      try {
+        const ollamaUrl = `${this.ollamaHost}/api/tags`;
+        assertEgressAllowed(ollamaUrl, 'model_discovery', this.egressConsentResolver, {
+          localOllamaHost: this.ollamaHost,
+        });
+        const res = await fetch(ollamaUrl, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+        if (res && res.ok) {
+          const data: any = await res.json().catch(() => ({}));
+          const rawList: any[] = data.models || [];
+          this.isOllamaOnlineCached = true;
+          this.ollamaModelCountCached = rawList.length;
+          return rawList
+            .filter((m: any) => !m.name.toLowerCase().includes('embed'))
+            .map((m: any) => ({
+              id: `ollama/${m.name}`,
+              name: `Ollama ${m.name}`,
+              provider: 'ollama',
+              contextWindow: 32768,
+              maxOutputTokens: 8192,
+              supportsTools: true,
+              supportsVision: m.name.includes('vision') || m.name.includes('llava'),
+              isFree: true,
+              description: `Local Ollama model (${m.size ? (m.size / (1024 * 1024 * 1024)).toFixed(1) : 0} GB)`,
+              configured: true,
+              validated: true,
+            }));
+        }
+      } catch (err) {
+        console.debug('[model_gateway] Ollama discovery blocked or unreachable:', err);
       }
       this.isOllamaOnlineCached = false;
       this.ollamaModelCountCached = 0;
@@ -798,7 +923,7 @@ export class ModelGateway {
     if (normProvider === 'custom') {
       const result: DiscoveredModel[] = [];
       for (const [name, info] of this.customEndpoints.entries()) {
-        const live = await this.queryLiveModels(name, info.apiKey || apiKey, info.baseUrl);
+        const live = await this.queryLiveModels(name, this.decryptKeyIfNeeded(info.apiKey) || apiKey, info.baseUrl);
         if (live.length > 0) result.push(...live);
         else if (!shouldOmit) result.push(...this.getStandardFallbackModels(name, info.baseUrl));
       }
@@ -853,6 +978,10 @@ export class ModelGateway {
         headers['HTTP-Referer'] = 'https://github.com/abhayzangir1/KIN';
         headers['X-Title'] = 'KIN Workforce Platform';
       }
+
+      assertEgressAllowed(testUrl, 'model_discovery', this.egressConsentResolver, {
+        localOllamaHost: this.ollamaHost,
+      });
 
       const res = await fetch(testUrl, { headers, signal: AbortSignal.timeout(6000) }).catch(() => null);
       if (res && res.ok) {
@@ -970,41 +1099,63 @@ export class ModelGateway {
 
     try {
       if (provider === 'ollama') {
+        const ollamaUrl = `${this.ollamaHost}/api/chat`;
+        try {
+          assertEgressAllowed(ollamaUrl, 'prompt', this.egressConsentResolver, {
+            localOllamaHost: this.ollamaHost,
+          });
+        } catch (err: any) {
+          if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+            return {
+              content: err.message,
+              modelId: params.modelId,
+              provider,
+              tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+              durationMs: Date.now() - startTime,
+              isError: true,
+            };
+          }
+          throw err;
+        }
         return await this.invokeOllama(modelName, params, startTime);
       }
 
       // Check Cloud Egress Consent Policy for all external non-local providers
       const custom = this.customEndpoints.get(provider) || this.customEndpoints.get(params.modelId);
-      let isLocalCustom = false;
-      if (custom?.baseUrl) {
-        try {
-          const parsedHost = new URL(custom.baseUrl).hostname.toLowerCase();
-          isLocalCustom = parsedHost === '127.0.0.1' || parsedHost === 'localhost' || parsedHost === '::1' || parsedHost === '[::1]';
-        } catch {
-          isLocalCustom = false;
-        }
-      }
-      if (!isLocalCustom && this.egressConsentResolver) {
-        const consent = this.egressConsentResolver();
-        if (consent && !canEgressData('prompt', consent)) {
-          return {
-            content: 'CLOUD EGRESS BLOCKED: Outbound cloud transmission denied by enterprise egress consent policy.',
-            modelId: params.modelId,
-            provider,
-            tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-            durationMs: Date.now() - startTime,
-            isError: true,
-          };
-        }
-      }
 
       if (provider === 'anthropic') {
+        const anthropicCustom = this.customEndpoints.get('anthropic');
+        const anthropicUrl = anthropicCustom?.baseUrl
+          ? (anthropicCustom.baseUrl.endsWith('/messages')
+            ? anthropicCustom.baseUrl
+            : `${anthropicCustom.baseUrl.replace(/\/+$/, '')}/messages`)
+          : 'https://api.anthropic.com/v1/messages';
+        try {
+          assertEgressAllowed(anthropicUrl, 'prompt', this.egressConsentResolver, {
+            localOllamaHost: this.ollamaHost,
+          });
+        } catch (err: any) {
+          if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+            return {
+              content: err.message,
+              modelId: params.modelId,
+              provider,
+              tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+              durationMs: Date.now() - startTime,
+              isError: true,
+            };
+          }
+          throw err;
+        }
         return await this.invokeAnthropic(modelName, params, startTime);
       }
 
       // Determine target URL and API key for universal OpenAI-compatible pipeline
       let targetUrl: string;
-      const apiKey = custom?.apiKey || this.resolveApiKey(provider, params.callerAgentId);
+      const customEndpointKey = !this.apiKeyResolver && custom?.apiKey && custom.apiKey !== 'managed'
+        ? this.decryptKeyIfNeeded(custom.apiKey)
+        : undefined;
+      const apiKey = customEndpointKey || this.resolveApiKey(provider, params.callerAgentId);
 
       if (custom?.baseUrl) {
         targetUrl = custom.baseUrl.endsWith('/chat/completions')
@@ -1020,6 +1171,24 @@ export class ModelGateway {
         targetUrl = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
       } else {
         targetUrl = 'https://openrouter.ai/api/v1/chat/completions';
+      }
+
+      try {
+        assertEgressAllowed(targetUrl, 'prompt', this.egressConsentResolver, {
+          localOllamaHost: this.ollamaHost,
+        });
+      } catch (err: any) {
+        if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+          return {
+            content: err.message,
+            modelId: params.modelId,
+            provider,
+            tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+            durationMs: Date.now() - startTime,
+            isError: true,
+          };
+        }
+        throw err;
       }
 
       return await this.invokeOpenAiCompatible(targetUrl, apiKey, modelName, params, startTime, provider);
@@ -1131,8 +1300,10 @@ export class ModelGateway {
     const timeoutMs = process.env.KIN_OLLAMA_TIMEOUT_MS
       ? parseInt(process.env.KIN_OLLAMA_TIMEOUT_MS, 10)
       : 180000;
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const combinedSignal = params.signal ? (AbortSignal as any).any([timeoutSignal, params.signal]) : timeoutSignal;
+    const { signal: combinedSignal, cleanup } = createEffectiveSignal(
+      params.signal,
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180000
+    );
     const ollamaMessages = params.messages.map((m) => ({
       role: m.role,
       content: m.content,
@@ -1152,19 +1323,6 @@ export class ModelGateway {
       requestBody.tools = params.tools;
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: combinedSignal,
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!res.ok) {
-      const rawErrText = await res.text().catch(() => res.statusText);
-      const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
-      throw new Error(`Ollama HTTP ${res.status}: ${errText}`);
-    }
-
     let fullContent = '';
     let fullThinking = '';
     let promptTokens = 0;
@@ -1172,39 +1330,78 @@ export class ModelGateway {
     const collectedToolCalls: Array<{ name: string; parameters: any }> = [];
     const seenToolCalls = new Set<string>();
 
-    const processToolCalls = (parsedMsg: any) => {
-      const calls = parsedMsg?.tool_calls;
-      if (Array.isArray(calls)) {
-        for (const tc of calls) {
-          const fnName = tc?.function?.name || tc?.name;
-          if (!fnName) continue;
-          let fnArgs = tc?.function?.arguments ?? tc?.arguments ?? tc?.parameters ?? {};
-          if (typeof fnArgs === 'string') {
-            try { fnArgs = JSON.parse(fnArgs); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-          }
-          const callKey = tc.id ? String(tc.id) : `${fnName}:${JSON.stringify(fnArgs)}`;
-          if (!seenToolCalls.has(callKey)) {
-            seenToolCalls.add(callKey);
-            collectedToolCalls.push({ name: fnName, parameters: fnArgs });
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: combinedSignal,
+        body: JSON.stringify(requestBody),
+      });
+
+      if (!res.ok) {
+        const rawErrText = await res.text().catch(() => res.statusText);
+        const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
+        throw new Error(`Ollama HTTP ${res.status}: ${errText}`);
+      }
+
+      const processToolCalls = (parsedMsg: any) => {
+        const calls = parsedMsg?.tool_calls;
+        if (Array.isArray(calls)) {
+          for (const tc of calls) {
+            const fnName = tc?.function?.name || tc?.name;
+            if (!fnName) continue;
+            let fnArgs = tc?.function?.arguments ?? tc?.arguments ?? tc?.parameters ?? {};
+            if (typeof fnArgs === 'string') {
+              try { fnArgs = JSON.parse(fnArgs); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+            }
+            const callKey = tc.id ? String(tc.id) : `${fnName}:${JSON.stringify(fnArgs)}`;
+            if (!seenToolCalls.has(callKey)) {
+              seenToolCalls.add(callKey);
+              collectedToolCalls.push({ name: fnName, parameters: fnArgs });
+            }
           }
         }
-      }
-    };
+      };
 
-    if (res.body && typeof (res.body as any).getReader === 'function') {
-      const reader = (res.body as any).getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      while (true) {
-        const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
+      if (res.body && typeof (res.body as any).getReader === 'function') {
+        const reader = (res.body as any).getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (true) {
+          const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const parsed = JSON.parse(line);
+              if (parsed.message?.tool_calls) {
+                processToolCalls(parsed.message);
+              }
+              if (parsed.message?.content) {
+                const chunk = parsed.message.content;
+                fullContent += chunk;
+                if (params.onToken) {
+                  params.onToken(chunk);
+                }
+              }
+              if (parsed.message?.reasoning || parsed.message?.thinking) {
+                const thinkChunk = parsed.message.reasoning || parsed.message.thinking;
+                fullThinking += thinkChunk;
+                if (params.onThinkingToken) {
+                  params.onThinkingToken(thinkChunk);
+                }
+              }
+              if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
+              if (parsed.eval_count) completionTokens = parsed.eval_count;
+            } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+          }
+        }
+        if (buffer.trim()) {
           try {
-            const parsed = JSON.parse(line);
+            const parsed = JSON.parse(buffer.trim());
             if (parsed.message?.tool_calls) {
               processToolCalls(parsed.message);
             }
@@ -1226,72 +1423,50 @@ export class ModelGateway {
             if (parsed.eval_count) completionTokens = parsed.eval_count;
           } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
         }
-      }
-      if (buffer.trim()) {
-        try {
-          const parsed = JSON.parse(buffer.trim());
-          if (parsed.message?.tool_calls) {
-            processToolCalls(parsed.message);
-          }
-          if (parsed.message?.content) {
-            const chunk = parsed.message.content;
-            fullContent += chunk;
-            if (params.onToken) {
-              params.onToken(chunk);
+      } else if (typeof res.text === 'function') {
+        const text = await res.text();
+        const lines = text.split('\n');
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed.message?.tool_calls) {
+              processToolCalls(parsed.message);
             }
-          }
-          if (parsed.message?.reasoning || parsed.message?.thinking) {
-            const thinkChunk = parsed.message.reasoning || parsed.message.thinking;
-            fullThinking += thinkChunk;
-            if (params.onThinkingToken) {
-              params.onThinkingToken(thinkChunk);
+            if (parsed.message?.content) {
+              const chunk = parsed.message.content;
+              fullContent += chunk;
+              if (params.onToken) {
+                params.onToken(chunk);
+              }
             }
-          }
-          if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
-          if (parsed.eval_count) completionTokens = parsed.eval_count;
-        } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-      }
-    } else if (typeof res.text === 'function') {
-      const text = await res.text();
-      const lines = text.split('\n');
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (parsed.message?.tool_calls) {
-            processToolCalls(parsed.message);
-          }
-          if (parsed.message?.content) {
-            const chunk = parsed.message.content;
-            fullContent += chunk;
-            if (params.onToken) {
-              params.onToken(chunk);
+            if (parsed.message?.reasoning || parsed.message?.thinking) {
+              const thinkChunk = parsed.message.reasoning || parsed.message?.thinking;
+              fullThinking += thinkChunk;
+              if (params.onThinkingToken) {
+                params.onThinkingToken(thinkChunk);
+              }
             }
-          }
-          if (parsed.message?.reasoning || parsed.message?.thinking) {
-            const thinkChunk = parsed.message.reasoning || parsed.message.thinking;
-            fullThinking += thinkChunk;
-            if (params.onThinkingToken) {
-              params.onThinkingToken(thinkChunk);
-            }
-          }
-          if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
-          if (parsed.eval_count) completionTokens = parsed.eval_count;
-        } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+            if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
+            if (parsed.eval_count) completionTokens = parsed.eval_count;
+          } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+        }
+      } else if (typeof res.json === 'function') {
+        const data: any = await res.json();
+        if (data.message?.tool_calls) {
+          processToolCalls(data.message);
+        }
+        fullContent = data.message?.content || '';
+        fullThinking = data.message?.reasoning || data.message?.thinking || '';
+        promptTokens = data.prompt_eval_count || 0;
+        completionTokens = data.eval_count || 0;
+        if (params.onToken && fullContent) {
+          params.onToken(fullContent);
+        }
       }
-    } else if (typeof res.json === 'function') {
-      const data: any = await res.json();
-      if (data.message?.tool_calls) {
-        processToolCalls(data.message);
-      }
-      fullContent = data.message?.content || '';
-      fullThinking = data.message?.reasoning || data.message?.thinking || '';
-      promptTokens = data.prompt_eval_count || 0;
-      completionTokens = data.eval_count || 0;
-      if (params.onToken && fullContent) {
-        params.onToken(fullContent);
-      }
+    } finally {
+      cleanup();
     }
 
     if (collectedToolCalls.length > 0) {
@@ -1403,188 +1578,161 @@ export class ModelGateway {
       reqBody.tools = params.tools;
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: reqHeaders,
-      signal: resolveEffectiveSignal(params.signal),
-      body: JSON.stringify(reqBody),
-    });
-
-    if (res.status === 429) {
-      // 1. If multi-key resolver is available, attempt next key
-      if (this.allKeysResolver && apiKey) {
-        if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
-        const allKeys = this.allKeysResolver(provider, params.callerAgentId);
-        const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
-        if (untriedKeys.length > 0) {
-          const next = untriedKeys[0];
-          attemptedKeys.add(next.key);
-          console.warn(`[KIN MODEL GATEWAY] 429 rate limit on ${provider.toUpperCase()} key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
-          const nextUrl = next.baseUrl
-            ? (next.baseUrl.endsWith('/chat/completions') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/chat/completions`)
-            : url;
-          return this.invokeOpenAiCompatible(nextUrl, next.key, modelName, params, startTime, provider, retryCount, attemptedKeys);
-        }
-      }
-      // 2. OpenRouter free-tier failover
-      if (provider === 'openrouter' && modelName.endsWith(':free')) {
-        if (params.disableFallback) {
-          throw new Error(`OpenRouter 429 Rate Limit exceeded after retries for model "${modelName}" (fallback disabled).`);
-        }
-        const freeFallbacks = [
-          'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-          'nvidia/nemotron-3.5-lightning:free',
-          'nvidia/nemotron-3.5-super-vl:free',
-          'meta-llama/llama-3.3-70b-instruct:free',
-          'google/gemini-2.0-flash-exp:free',
-          'qwen/qwen-2.5-coder-32b-instruct:free',
-        ];
-        const nextFallback = freeFallbacks.find((m) => !attemptedModels.has(m));
-        if (nextFallback) {
-          attemptedModels.add(nextFallback);
-          console.warn(`[KIN MODEL GATEWAY] 429 rate limit on "${modelName}". Failing over to resilient free tier model "${nextFallback}".`);
-          const fallbackRes = await this.invokeOpenAiCompatible(
-            url,
-            apiKey,
-            nextFallback,
-            { ...params, modelId: `openrouter/${nextFallback}` },
-            startTime,
-            provider,
-            0,
-            attemptedKeys,
-            attemptedModels
-          );
-          return {
-            ...fallbackRes,
-            modelId: `openrouter/${nextFallback}`,
-            switchedModelId: `openrouter/${nextFallback}`,
-          };
-        }
-      }
-
-      // 3. Exponential backoff retry with jitter (cancellable via AbortSignal)
-      if (retryCount < 2) {
-        const retryAfterHeader = res.headers.get('retry-after');
-        const retryAfterSec = QuotaGuard.parseRetryAfter(retryAfterHeader);
-        const backoffMs = QuotaGuard.computeExponentialJitterBackoff(retryCount, retryAfterSec, 1500, 60000);
-        await new Promise<void>((resolve, reject) => {
-          if (params.signal?.aborted) {
-            return reject(params.signal.reason || new DOMException('Aborted', 'AbortError'));
-          }
-          const onAbort = () => {
-            clearTimeout(timer);
-            reject(params.signal?.reason || new DOMException('Aborted', 'AbortError'));
-          };
-          const timer = setTimeout(() => {
-            params.signal?.removeEventListener('abort', onAbort);
-            resolve();
-          }, backoffMs);
-          params.signal?.addEventListener('abort', onAbort, { once: true });
-        });
-        return this.invokeOpenAiCompatible(url, apiKey, modelName, params, startTime, provider, retryCount + 1, attemptedKeys, attemptedModels);
-      }
-      const rawErrText = await res.text().catch(() => res.statusText);
-      const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
-      throw new Error(`${provider.toUpperCase()} HTTP 429 Rate Limit exceeded after retries: ${errText}`);
-    }
-
-    if (!res.ok) {
-      const rawErrText = await res.text().catch(() => res.statusText);
-      const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
-      throw new Error(`${provider.toUpperCase()} HTTP ${res.status}: ${errText}`);
-    }
-
+    const { signal: effectiveSignal, cleanup } = createEffectiveSignal(
+      params.signal,
+      resolveRequestTimeoutMs(modelName)
+    );
     let content = '';
     let fullThinking = '';
     let promptTokens = 0;
     let completionTokens = 0;
-    let cacheReadInputTokens = 0;
-    let cacheCreationInputTokens = 0;
     let totalTokens = 0;
     const streamToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
     const collectedToolCalls: Array<{ name: string; parameters: any }> = [];
 
-    if (stream && res.body && typeof (res.body as any).getReader === 'function') {
-      const reader = (res.body as any).getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      while (true) {
-        const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data:')) continue;
-          const dataStr = trimmed.slice(5).trim();
-          if (dataStr === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(dataStr);
-            const rawDeltaContent = parsed?.choices?.[0]?.delta?.content || '';
-            const deltaContent = typeof rawDeltaContent === 'string'
-              ? rawDeltaContent
-              : (Array.isArray(rawDeltaContent) ? rawDeltaContent.map((c: any) => c?.text || c).join('') : '');
-            const deltaReasoning = parsed?.choices?.[0]?.delta?.reasoning || parsed?.choices?.[0]?.delta?.reasoning_content || '';
-            if (deltaReasoning) {
-              fullThinking += deltaReasoning;
-              if (params.onThinkingToken) {
-                params.onThinkingToken(deltaReasoning);
-              }
-            }
-            if (deltaContent) {
-              content += deltaContent;
-              if (params.onToken) {
-                params.onToken(deltaContent);
-              }
-            }
-            const toolCallsDelta = parsed?.choices?.[0]?.delta?.tool_calls;
-            if (Array.isArray(toolCallsDelta)) {
-              for (const tc of toolCallsDelta) {
-                const idx = typeof tc.index === 'number'
-                  ? tc.index
-                  : (tc.id || tc.function?.name ? streamToolCalls.size : Math.max(0, streamToolCalls.size - 1));
-                if (!streamToolCalls.has(idx)) {
-                  streamToolCalls.set(idx, { id: tc.id || '', name: tc.function?.name || '', arguments: '' });
-                }
-                const current = streamToolCalls.get(idx)!;
-                if (tc.id) current.id = tc.id;
-                if (tc.function?.name) current.name += tc.function.name;
-                if (tc.function?.arguments) current.arguments += tc.function.arguments;
-              }
-            }
-            if (parsed.usage) {
-              promptTokens = parsed.usage.prompt_tokens || promptTokens;
-              completionTokens = parsed.usage.completion_tokens || completionTokens;
-              totalTokens = parsed.usage.total_tokens || totalTokens;
-            }
-          } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: reqHeaders,
+        signal: effectiveSignal,
+        body: JSON.stringify(reqBody),
+      });
+
+      if (res.status === 429) {
+        // 1. If multi-key resolver is available, attempt next key
+        if (this.allKeysResolver && apiKey) {
+          if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
+          const allKeys = this.allKeysResolver(provider, params.callerAgentId);
+          const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
+          if (untriedKeys.length > 0) {
+            const next = untriedKeys[0];
+            attemptedKeys.add(next.key);
+            console.warn(`[KIN MODEL GATEWAY] 429 rate limit on ${provider.toUpperCase()} key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
+            const nextUrl = next.baseUrl
+              ? (next.baseUrl.endsWith('/chat/completions') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/chat/completions`)
+              : url;
+            assertEgressAllowed(nextUrl, 'prompt', this.egressConsentResolver, {
+              localOllamaHost: this.ollamaHost,
+            });
+            cleanup();
+            return this.invokeOpenAiCompatible(
+              nextUrl,
+              this.decryptKeyIfNeeded(next.key) || next.key,
+              modelName,
+              params,
+              startTime,
+              provider,
+              retryCount,
+              attemptedKeys,
+              attemptedModels
+            );
+          }
         }
+        // 2. OpenRouter free-tier failover
+        if (provider === 'openrouter' && modelName.endsWith(':free')) {
+          if (params.disableFallback) {
+            throw new Error(`OpenRouter 429 Rate Limit exceeded after retries for model "${modelName}" (fallback disabled).`);
+          }
+          const freeFallbacks = [
+            'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+            'nvidia/nemotron-3.5-lightning:free',
+            'nvidia/nemotron-3.5-super-vl:free',
+            'meta-llama/llama-3.3-70b-instruct:free',
+            'google/gemini-2.0-flash-exp:free',
+            'qwen/qwen-2.5-coder-32b-instruct:free',
+          ];
+          const nextFallback = freeFallbacks.find((m) => !attemptedModels.has(m));
+          if (nextFallback) {
+            attemptedModels.add(nextFallback);
+            console.warn(`[KIN MODEL GATEWAY] 429 rate limit on "${modelName}". Failing over to resilient free tier model "${nextFallback}".`);
+            cleanup();
+            const fallbackRes = await this.invokeOpenAiCompatible(
+              url,
+              apiKey,
+              nextFallback,
+              { ...params, modelId: `openrouter/${nextFallback}` },
+              startTime,
+              provider,
+              0,
+              attemptedKeys,
+              attemptedModels
+            );
+            return {
+              ...fallbackRes,
+              modelId: `openrouter/${nextFallback}`,
+              switchedModelId: `openrouter/${nextFallback}`,
+            };
+          }
+        }
+
+        // 3. Exponential backoff retry with jitter (cancellable via AbortSignal)
+        if (retryCount < 2) {
+          const retryAfterHeader = res.headers.get('retry-after');
+          const retryAfterSec = QuotaGuard.parseRetryAfter(retryAfterHeader);
+          const backoffMs = QuotaGuard.computeExponentialJitterBackoff(retryCount, retryAfterSec, 1500, 60000);
+          cleanup();
+          await new Promise<void>((resolve, reject) => {
+            if (params.signal?.aborted) {
+              return reject(params.signal.reason || new DOMException('Aborted', 'AbortError'));
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(params.signal?.reason || new DOMException('Aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+              params.signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, backoffMs);
+            params.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+          return this.invokeOpenAiCompatible(url, apiKey, modelName, params, startTime, provider, retryCount + 1, attemptedKeys, attemptedModels);
+        }
+        const rawErrText = await res.text().catch(() => res.statusText);
+        const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
+        throw new Error(`${provider.toUpperCase()} HTTP 429 Rate Limit exceeded after retries: ${errText}`);
       }
 
-      if (buffer.trim()) {
-        const trimmed = buffer.trim();
-        if (trimmed.startsWith('data:')) {
-          const dataStr = trimmed.slice(5).trim();
-          if (dataStr && dataStr !== '[DONE]') {
+      if (!res.ok) {
+        const rawErrText = await res.text().catch(() => res.statusText);
+        const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
+        throw new Error(`${provider.toUpperCase()} HTTP ${res.status}: ${errText}`);
+      }
+
+      if (stream && res.body && typeof (res.body as any).getReader === 'function') {
+        const reader = (res.body as any).getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (true) {
+          const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (dataStr === '[DONE]') continue;
             try {
               const parsed = JSON.parse(dataStr);
-              const delta = parsed.choices?.[0]?.delta;
-              if (delta?.content) {
-                content += delta.content;
-                if (params.onToken) params.onToken(delta.content);
+              const rawDeltaContent = parsed?.choices?.[0]?.delta?.content || '';
+              const deltaContent = typeof rawDeltaContent === 'string'
+                ? rawDeltaContent
+                : (Array.isArray(rawDeltaContent) ? rawDeltaContent.map((c: any) => c?.text || c).join('') : '');
+              const deltaReasoning = parsed?.choices?.[0]?.delta?.reasoning || parsed?.choices?.[0]?.delta?.reasoning_content || '';
+              if (deltaReasoning) {
+                fullThinking += deltaReasoning;
+                if (params.onThinkingToken) {
+                  params.onThinkingToken(deltaReasoning);
+                }
               }
-              if (delta?.reasoning || delta?.reasoning_content) {
-                const thinkChunk = delta.reasoning || delta.reasoning_content;
-                fullThinking += thinkChunk;
-                if (params.onThinkingToken) params.onThinkingToken(thinkChunk);
+              if (deltaContent) {
+                content += deltaContent;
+                if (params.onToken) {
+                  params.onToken(deltaContent);
+                }
               }
-              if (parsed.usage) {
-                promptTokens = parsed.usage.prompt_tokens || promptTokens;
-                completionTokens = parsed.usage.completion_tokens || completionTokens;
-                totalTokens = parsed.usage.total_tokens || totalTokens;
-              }
-              const toolCallsDelta = delta?.tool_calls;
+              const toolCallsDelta = parsed?.choices?.[0]?.delta?.tool_calls;
               if (Array.isArray(toolCallsDelta)) {
                 for (const tc of toolCallsDelta) {
                   const idx = typeof tc.index === 'number'
@@ -1599,63 +1747,112 @@ export class ModelGateway {
                   if (tc.function?.arguments) current.arguments += tc.function.arguments;
                 }
               }
-            } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
+              if (parsed.usage) {
+                promptTokens = parsed.usage.prompt_tokens || promptTokens;
+                completionTokens = parsed.usage.completion_tokens || completionTokens;
+                totalTokens = parsed.usage.total_tokens || totalTokens;
+              }
+            } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
           }
         }
-      }
 
-      for (const tc of streamToolCalls.values()) {
-        let parsedArgs: any = {};
-        if (tc.arguments) {
-          try { parsedArgs = JSON.parse(tc.arguments); } catch { parsedArgs = { raw: tc.arguments }; }
-        }
-        if (tc.name) {
-          collectedToolCalls.push({ name: tc.name, parameters: parsedArgs });
-        }
-      }
-    } else {
-      let data: any = null;
-      if (typeof res.json === 'function') {
-        data = await res.json().catch(() => null);
-      }
-      if (!data && typeof res.text === 'function') {
-        const raw = await res.text().catch(() => '');
-        try { data = JSON.parse(raw); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-      }
-      const choiceMsg = data?.choices?.[0]?.message;
-      const rawMsgContent = choiceMsg?.content || data?.choices?.[0]?.text || '';
-      content = (typeof rawMsgContent === 'string'
-        ? rawMsgContent
-        : (Array.isArray(rawMsgContent) ? rawMsgContent.map((c: any) => (typeof c === 'string' ? c : c?.text || '')).join('') : '')).trim();
-      const reasoning = (choiceMsg?.reasoning || choiceMsg?.reasoning_content || '').trim();
-      if (reasoning) {
-        fullThinking = reasoning;
-      }
-
-      const choiceToolCalls = choiceMsg?.tool_calls;
-      if (Array.isArray(choiceToolCalls)) {
-        for (const tc of choiceToolCalls) {
-          const fnName = tc?.function?.name || tc?.name;
-          if (!fnName) continue;
-          let fnArgs = tc?.function?.arguments ?? tc?.arguments ?? tc?.parameters ?? {};
-          if (typeof fnArgs === 'string') {
-            const trimmedArgs = fnArgs.trim();
-            if (!trimmedArgs) {
-              fnArgs = {};
-            } else {
-              try { fnArgs = JSON.parse(trimmedArgs); } catch { fnArgs = { raw: fnArgs }; }
+        if (buffer.trim()) {
+          const trimmed = buffer.trim();
+          if (trimmed.startsWith('data:')) {
+            const dataStr = trimmed.slice(5).trim();
+            if (dataStr && dataStr !== '[DONE]') {
+              try {
+                const parsed = JSON.parse(dataStr);
+                const delta = parsed.choices?.[0]?.delta;
+                if (delta?.content) {
+                  content += delta.content;
+                  if (params.onToken) params.onToken(delta.content);
+                }
+                if (delta?.reasoning || delta?.reasoning_content) {
+                  const thinkChunk = delta.reasoning || delta.reasoning_content;
+                  fullThinking += thinkChunk;
+                  if (params.onThinkingToken) params.onThinkingToken(thinkChunk);
+                }
+                if (parsed.usage) {
+                  promptTokens = parsed.usage.prompt_tokens || promptTokens;
+                  completionTokens = parsed.usage.completion_tokens || completionTokens;
+                  totalTokens = parsed.usage.total_tokens || totalTokens;
+                }
+                const toolCallsDelta = delta?.tool_calls;
+                if (Array.isArray(toolCallsDelta)) {
+                  for (const tc of toolCallsDelta) {
+                    const idx = typeof tc.index === 'number'
+                      ? tc.index
+                      : (tc.id || tc.function?.name ? streamToolCalls.size : Math.max(0, streamToolCalls.size - 1));
+                    if (!streamToolCalls.has(idx)) {
+                      streamToolCalls.set(idx, { id: tc.id || '', name: tc.function?.name || '', arguments: '' });
+                    }
+                    const current = streamToolCalls.get(idx)!;
+                    if (tc.id) current.id = tc.id;
+                    if (tc.function?.name) current.name += tc.function.name;
+                    if (tc.function?.arguments) current.arguments += tc.function.arguments;
+                  }
+                }
+              } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
             }
           }
-          collectedToolCalls.push({ name: fnName, parameters: fnArgs });
+        }
+
+        for (const tc of streamToolCalls.values()) {
+          let parsedArgs: any = {};
+          if (tc.arguments) {
+            try { parsedArgs = JSON.parse(tc.arguments); } catch { parsedArgs = { raw: tc.arguments }; }
+          }
+          if (tc.name) {
+            collectedToolCalls.push({ name: tc.name, parameters: parsedArgs });
+          }
+        }
+      } else {
+        let data: any = null;
+        if (typeof res.json === 'function') {
+          data = await res.json().catch(() => null);
+        }
+        if (!data && typeof res.text === 'function') {
+          const raw = await res.text().catch(() => '');
+          try { data = JSON.parse(raw); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+        }
+        const choiceMsg = data?.choices?.[0]?.message;
+        const rawMsgContent = choiceMsg?.content || data?.choices?.[0]?.text || '';
+        content = (typeof rawMsgContent === 'string'
+          ? rawMsgContent
+          : (Array.isArray(rawMsgContent) ? rawMsgContent.map((c: any) => (typeof c === 'string' ? c : c?.text || '')).join('') : '')).trim();
+        const reasoning = (choiceMsg?.reasoning || choiceMsg?.reasoning_content || '').trim();
+        if (reasoning) {
+          fullThinking = reasoning;
+        }
+
+        const choiceToolCalls = choiceMsg?.tool_calls;
+        if (Array.isArray(choiceToolCalls)) {
+          for (const tc of choiceToolCalls) {
+            const fnName = tc?.function?.name || tc?.name;
+            if (!fnName) continue;
+            let fnArgs = tc?.function?.arguments ?? tc?.arguments ?? tc?.parameters ?? {};
+            if (typeof fnArgs === 'string') {
+              const trimmedArgs = fnArgs.trim();
+              if (!trimmedArgs) {
+                fnArgs = {};
+              } else {
+                try { fnArgs = JSON.parse(trimmedArgs); } catch { fnArgs = { raw: fnArgs }; }
+              }
+            }
+            collectedToolCalls.push({ name: fnName, parameters: fnArgs });
+          }
+        }
+
+        promptTokens = data?.usage?.prompt_tokens || 0;
+        completionTokens = data?.usage?.completion_tokens || 0;
+        totalTokens = data?.usage?.total_tokens || 0;
+        if (params.onToken && content) {
+          params.onToken(content);
         }
       }
-
-      promptTokens = data?.usage?.prompt_tokens || 0;
-      completionTokens = data?.usage?.completion_tokens || 0;
-      totalTokens = data?.usage?.total_tokens || 0;
-      if (params.onToken && content) {
-        params.onToken(content);
-      }
+    } finally {
+      cleanup();
     }
 
     if (collectedToolCalls.length > 0) {
@@ -1704,7 +1901,11 @@ export class ModelGateway {
     overrideUrl?: string,
     attemptedKeys: Set<string> = new Set(explicitApiKey ? [explicitApiKey] : [])
   ): Promise<ModelInvocationResult> {
-    const apiKey = explicitApiKey || this.resolveApiKey('anthropic', params.callerAgentId);
+    const custom = this.customEndpoints.get('anthropic');
+    const customEndpointKey = !this.apiKeyResolver && custom?.apiKey && custom.apiKey !== 'managed'
+      ? this.decryptKeyIfNeeded(custom.apiKey)
+      : undefined;
+    const apiKey = explicitApiKey || customEndpointKey || this.resolveApiKey('anthropic', params.callerAgentId);
     if (!apiKey) {
       throw new Error('ANTHROPIC_API_KEY is not set in environment or managed credentials.');
     }
@@ -1743,13 +1944,15 @@ export class ModelGateway {
       }
     }
 
-    const custom = this.customEndpoints.get('anthropic');
     const url = overrideUrl || (custom?.baseUrl
       ? (custom.baseUrl.endsWith('/messages') ? custom.baseUrl : `${custom.baseUrl.replace(/\/+$/, '')}/messages`)
       : 'https://api.anthropic.com/v1/messages');
 
     const stream = !!params.onToken || !!params.onThinkingToken;
-    const effectiveSignal = resolveEffectiveSignal(params.signal);
+    const { signal: effectiveSignal, cleanup } = createEffectiveSignal(
+      params.signal,
+      resolveRequestTimeoutMs(modelName)
+    );
     const reqBody: Record<string, any> = {
       model: modelName,
       ...(systemMsg ? {
@@ -1771,63 +1974,6 @@ export class ModelGateway {
       }));
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      signal: effectiveSignal,
-      body: JSON.stringify(reqBody),
-    });
-
-    if (res.status === 429) {
-      if (this.allKeysResolver && apiKey) {
-        if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
-        const allKeys = this.allKeysResolver('anthropic', params.callerAgentId);
-        const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
-        if (untriedKeys.length > 0) {
-          const next = untriedKeys[0];
-          attemptedKeys.add(next.key);
-          console.warn(`[KIN MODEL GATEWAY] 429 rate limit on Anthropic key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
-          const nextUrl = next.baseUrl
-            ? (next.baseUrl.endsWith('/messages') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/messages`)
-            : url;
-          return this.invokeAnthropic(modelName, params, startTime, retryCount, next.key, nextUrl, attemptedKeys);
-        }
-      }
-      if (retryCount < 2) {
-        const retryAfterHeader = res.headers.get('retry-after');
-        const retryAfterSec = QuotaGuard.parseRetryAfter(retryAfterHeader);
-        const backoffMs = QuotaGuard.computeExponentialJitterBackoff(retryCount, retryAfterSec, 1500, 60000);
-        await new Promise<void>((resolve, reject) => {
-          if (params.signal?.aborted) {
-            return reject(params.signal.reason || new DOMException('Aborted', 'AbortError'));
-          }
-          const onAbort = () => {
-            clearTimeout(timer);
-            reject(params.signal?.reason || new DOMException('Aborted', 'AbortError'));
-          };
-          const timer = setTimeout(() => {
-            params.signal?.removeEventListener('abort', onAbort);
-            resolve();
-          }, backoffMs);
-          params.signal?.addEventListener('abort', onAbort, { once: true });
-        });
-        return this.invokeAnthropic(modelName, params, startTime, retryCount + 1, apiKey, url, attemptedKeys);
-      }
-      const rawErrText = await res.text().catch(() => res.statusText);
-      const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
-      throw new Error(`Anthropic HTTP 429 Rate Limit exceeded after retries: ${errText}`);
-    }
-
-    if (!res.ok) {
-      const rawErrText = await res.text().catch(() => res.statusText);
-      const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
-      throw new Error(`Anthropic HTTP ${res.status}: ${errText}`);
-    }
-
     let content = '';
     let fullThinking = '';
     let promptTokens = 0;
@@ -1837,140 +1983,214 @@ export class ModelGateway {
     const streamToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
     const collectedToolCalls: Array<{ name: string; parameters: any }> = [];
 
-    if (stream && res.body && typeof (res.body as any).getReader === 'function') {
-      const reader = (res.body as any).getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      while (true) {
-        const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data:')) continue;
-          const dataStr = trimmed.slice(5).trim();
-          try {
-            const parsed = JSON.parse(dataStr);
-            if (parsed.type === 'content_block_start' && parsed.content_block?.type === 'tool_use') {
-              const idx = parsed.index ?? streamToolCalls.size;
-              streamToolCalls.set(idx, {
-                id: parsed.content_block.id || '',
-                name: parsed.content_block.name || '',
-                arguments: '',
-              });
-            }
-            if (parsed.type === 'content_block_delta') {
-              if (parsed.delta?.type === 'thinking_delta' && parsed.delta?.thinking) {
-                fullThinking += parsed.delta.thinking;
-                if (params.onThinkingToken) {
-                  params.onThinkingToken(parsed.delta.thinking);
-                }
-              } else if (parsed.delta?.type === 'text_delta' && parsed.delta?.text) {
-                content += parsed.delta.text;
-                if (params.onToken) {
-                  params.onToken(parsed.delta.text);
-                }
-              } else if (parsed.delta?.text) {
-                content += parsed.delta.text;
-                if (params.onToken) {
-                  params.onToken(parsed.delta.text);
-                }
-              } else if (parsed.delta?.type === 'input_json_delta' && parsed.delta?.partial_json) {
-                const idx = parsed.index ?? 0;
-                const tc = streamToolCalls.get(idx);
-                if (tc) {
-                  tc.arguments += parsed.delta.partial_json;
-                }
-              }
-            }
-            if (parsed.type === 'message_start' && parsed.message?.usage) {
-              if (parsed.message.usage.input_tokens) promptTokens = parsed.message.usage.input_tokens;
-              if (parsed.message.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.message.usage.cache_read_input_tokens;
-              if (parsed.message.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.message.usage.cache_creation_input_tokens;
-            }
-            if (parsed.type === 'message_delta' && parsed.usage) {
-              if (parsed.usage.output_tokens) completionTokens = parsed.usage.output_tokens;
-              if (parsed.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
-              if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
-            }
-          } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: effectiveSignal,
+        body: JSON.stringify(reqBody),
+      });
+
+      if (res.status === 429) {
+        if (this.allKeysResolver && apiKey) {
+          if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
+          const allKeys = this.allKeysResolver('anthropic', params.callerAgentId);
+          const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
+          if (untriedKeys.length > 0) {
+            const next = untriedKeys[0];
+            attemptedKeys.add(next.key);
+            console.warn(`[KIN MODEL GATEWAY] 429 rate limit on Anthropic key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
+            const nextUrl = next.baseUrl
+              ? (next.baseUrl.endsWith('/messages') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/messages`)
+              : url;
+            assertEgressAllowed(nextUrl, 'prompt', this.egressConsentResolver, {
+              localOllamaHost: this.ollamaHost,
+            });
+            cleanup();
+            return this.invokeAnthropic(
+              modelName,
+              params,
+              startTime,
+              retryCount,
+              this.decryptKeyIfNeeded(next.key) || next.key,
+              nextUrl,
+              attemptedKeys
+            );
+          }
         }
+        if (retryCount < 2) {
+          const retryAfterHeader = res.headers.get('retry-after');
+          const retryAfterSec = QuotaGuard.parseRetryAfter(retryAfterHeader);
+          const backoffMs = QuotaGuard.computeExponentialJitterBackoff(retryCount, retryAfterSec, 1500, 60000);
+          cleanup();
+          await new Promise<void>((resolve, reject) => {
+            if (params.signal?.aborted) {
+              return reject(params.signal.reason || new DOMException('Aborted', 'AbortError'));
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(params.signal?.reason || new DOMException('Aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+              params.signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, backoffMs);
+            params.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+          return this.invokeAnthropic(modelName, params, startTime, retryCount + 1, apiKey, url, attemptedKeys);
+        }
+        const rawErrText = await res.text().catch(() => res.statusText);
+        const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
+        throw new Error(`Anthropic HTTP 429 Rate Limit exceeded after retries: ${errText}`);
       }
 
-      if (buffer.trim()) {
-        const trimmed = buffer.trim();
-        if (trimmed.startsWith('data:')) {
-          const dataStr = trimmed.slice(5).trim();
-          try {
-            const parsed = JSON.parse(dataStr);
-            if (parsed.type === 'content_block_delta') {
-              if (parsed.delta?.type === 'thinking_delta' && parsed.delta?.thinking) {
-                fullThinking += parsed.delta.thinking;
-                if (params.onThinkingToken) params.onThinkingToken(parsed.delta.thinking);
-              } else if (parsed.delta?.type === 'text_delta' && parsed.delta?.text) {
-                content += parsed.delta.text;
-                if (params.onToken) params.onToken(parsed.delta.text);
-              } else if (parsed.delta?.text) {
-                content += parsed.delta.text;
-                if (params.onToken) params.onToken(parsed.delta.text);
-              } else if (parsed.delta?.type === 'input_json_delta' && parsed.delta?.partial_json) {
-                const idx = parsed.index ?? 0;
-                const tc = streamToolCalls.get(idx);
-                if (tc) tc.arguments += parsed.delta.partial_json;
-              }
-            }
-            if (parsed.type === 'message_start' && parsed.message?.usage) {
-              if (parsed.message.usage.input_tokens) promptTokens = parsed.message.usage.input_tokens;
-              if (parsed.message.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.message.usage.cache_read_input_tokens;
-              if (parsed.message.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.message.usage.cache_creation_input_tokens;
-            }
-            if (parsed.type === 'message_delta' && parsed.usage) {
-              if (parsed.usage.output_tokens) completionTokens = parsed.usage.output_tokens;
-              if (parsed.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
-              if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
-            }
-          } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
-        }
+      if (!res.ok) {
+        const rawErrText = await res.text().catch(() => res.statusText);
+        const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
+        throw new Error(`Anthropic HTTP ${res.status}: ${errText}`);
       }
 
-      for (const tc of streamToolCalls.values()) {
-        let parsedArgs: any = {};
-        if (tc.arguments) {
-          try { parsedArgs = JSON.parse(tc.arguments); } catch { parsedArgs = { raw: tc.arguments }; }
+      if (stream && res.body && typeof (res.body as any).getReader === 'function') {
+        const reader = (res.body as any).getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (true) {
+          const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed.type === 'content_block_start' && parsed.content_block?.type === 'tool_use') {
+                const idx = parsed.index ?? streamToolCalls.size;
+                streamToolCalls.set(idx, {
+                  id: parsed.content_block.id || '',
+                  name: parsed.content_block.name || '',
+                  arguments: '',
+                });
+              }
+              if (parsed.type === 'content_block_delta') {
+                if (parsed.delta?.type === 'thinking_delta' && parsed.delta?.thinking) {
+                  fullThinking += parsed.delta.thinking;
+                  if (params.onThinkingToken) {
+                    params.onThinkingToken(parsed.delta.thinking);
+                  }
+                } else if (parsed.delta?.type === 'text_delta' && parsed.delta?.text) {
+                  content += parsed.delta.text;
+                  if (params.onToken) {
+                    params.onToken(parsed.delta.text);
+                  }
+                } else if (parsed.delta?.text) {
+                  content += parsed.delta.text;
+                  if (params.onToken) {
+                    params.onToken(parsed.delta.text);
+                  }
+                } else if (parsed.delta?.type === 'input_json_delta' && parsed.delta?.partial_json) {
+                  const idx = parsed.index ?? 0;
+                  const tc = streamToolCalls.get(idx);
+                  if (tc) {
+                    tc.arguments += parsed.delta.partial_json;
+                  }
+                }
+              }
+              if (parsed.type === 'message_start' && parsed.message?.usage) {
+                if (parsed.message.usage.input_tokens) promptTokens = parsed.message.usage.input_tokens;
+                if (parsed.message.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.message.usage.cache_read_input_tokens;
+                if (parsed.message.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.message.usage.cache_creation_input_tokens;
+              }
+              if (parsed.type === 'message_delta' && parsed.usage) {
+                if (parsed.usage.output_tokens) completionTokens = parsed.usage.output_tokens;
+                if (parsed.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
+                if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
+              }
+            } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+          }
         }
-        if (tc.name) {
-          collectedToolCalls.push({ name: tc.name, parameters: parsedArgs });
+
+        if (buffer.trim()) {
+          const trimmed = buffer.trim();
+          if (trimmed.startsWith('data:')) {
+            const dataStr = trimmed.slice(5).trim();
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed.type === 'content_block_delta') {
+                if (parsed.delta?.type === 'thinking_delta' && parsed.delta?.thinking) {
+                  fullThinking += parsed.delta.thinking;
+                  if (params.onThinkingToken) params.onThinkingToken(parsed.delta.thinking);
+                } else if (parsed.delta?.type === 'text_delta' && parsed.delta?.text) {
+                  content += parsed.delta.text;
+                  if (params.onToken) params.onToken(parsed.delta.text);
+                } else if (parsed.delta?.text) {
+                  content += parsed.delta.text;
+                  if (params.onToken) params.onToken(parsed.delta.text);
+                } else if (parsed.delta?.type === 'input_json_delta' && parsed.delta?.partial_json) {
+                  const idx = parsed.index ?? 0;
+                  const tc = streamToolCalls.get(idx);
+                  if (tc) tc.arguments += parsed.delta.partial_json;
+                }
+              }
+              if (parsed.type === 'message_start' && parsed.message?.usage) {
+                if (parsed.message.usage.input_tokens) promptTokens = parsed.message.usage.input_tokens;
+                if (parsed.message.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.message.usage.cache_read_input_tokens;
+                if (parsed.message.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.message.usage.cache_creation_input_tokens;
+              }
+              if (parsed.type === 'message_delta' && parsed.usage) {
+                if (parsed.usage.output_tokens) completionTokens = parsed.usage.output_tokens;
+                if (parsed.usage.cache_read_input_tokens) cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
+                if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
+              }
+            } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
+          }
         }
-      }
-    } else {
-      let data: any = null;
-      if (typeof res.json === 'function') {
-        data = await res.json().catch(() => null);
-      }
-      if (!data && typeof res.text === 'function') {
-        const raw = await res.text().catch(() => '');
-        try { data = JSON.parse(raw); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-      }
-      if (Array.isArray(data?.content)) {
-        for (const item of data.content) {
-          if (item?.type === 'text') {
-            content += item.text || '';
-          } else if (item?.type === 'tool_use') {
-            collectedToolCalls.push({ name: item.name, parameters: item.input || {} });
+
+        for (const tc of streamToolCalls.values()) {
+          let parsedArgs: any = {};
+          if (tc.arguments) {
+            try { parsedArgs = JSON.parse(tc.arguments); } catch { parsedArgs = { raw: tc.arguments }; }
+          }
+          if (tc.name) {
+            collectedToolCalls.push({ name: tc.name, parameters: parsedArgs });
           }
         }
       } else {
-        content = data?.content?.[0]?.text || '';
+        let data: any = null;
+        if (typeof res.json === 'function') {
+          data = await res.json().catch(() => null);
+        }
+        if (!data && typeof res.text === 'function') {
+          const raw = await res.text().catch(() => '');
+          try { data = JSON.parse(raw); } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+        }
+        if (Array.isArray(data?.content)) {
+          for (const item of data.content) {
+            if (item?.type === 'text') {
+              content += item.text || '';
+            } else if (item?.type === 'tool_use') {
+              collectedToolCalls.push({ name: item.name, parameters: item.input || {} });
+            }
+          }
+        } else {
+          content = data?.content?.[0]?.text || '';
+        }
+        promptTokens = data?.usage?.input_tokens || 0;
+        completionTokens = data?.usage?.output_tokens || 0;
+        cacheReadInputTokens = data?.usage?.cache_read_input_tokens || 0;
+        cacheCreationInputTokens = data?.usage?.cache_creation_input_tokens || 0;
+        if (params.onToken && content) {
+          params.onToken(content);
+        }
       }
-      promptTokens = data?.usage?.input_tokens || 0;
-      completionTokens = data?.usage?.output_tokens || 0;
-      cacheReadInputTokens = data?.usage?.cache_read_input_tokens || 0;
-      cacheCreationInputTokens = data?.usage?.cache_creation_input_tokens || 0;
-      if (params.onToken && content) {
-        params.onToken(content);
-      }
+    } finally {
+      cleanup();
     }
 
     const separated = separateThinkingAndContent(content, fullThinking);

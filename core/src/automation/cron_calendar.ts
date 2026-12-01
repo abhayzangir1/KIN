@@ -81,7 +81,7 @@ function parseField(
   isDow: boolean = false
 ): ParsedCronField {
   const allowed = new Set<number>();
-  const isWildcard = fieldStr === '*' || /^\*\/(\d+)$/.test(fieldStr);
+  const isWildcard = fieldStr.trim() === '*';
 
   // Normalize named day or month tokens to numbers (case-insensitive)
   let normalizedField = fieldStr;
@@ -215,6 +215,28 @@ export function getNextCronOccurrence(
 
   const parsed = parseCron(expression);
   const fromMs = typeof fromTimestamp === 'number' ? fromTimestamp : fromTimestamp.getTime();
+  if (!Number.isFinite(fromMs)) {
+    throw new Error(`Invalid fromTimestamp for cron expression '${expression}'`);
+  }
+
+  // O(1) impossible calendar month/DOM guard when day-of-week is wildcard
+  if (parsed.dow.isWildcard) {
+    const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let hasValidMonthDay = false;
+    for (const m of parsed.month.allowedValues) {
+      const maxDays = MAX_DAYS_PER_MONTH[m] ?? 31;
+      for (const d of parsed.dom.allowedValues) {
+        if (d <= maxDays) {
+          hasValidMonthDay = true;
+          break;
+        }
+      }
+      if (hasValidMonthDay) break;
+    }
+    if (!hasValidMonthDay) {
+      throw new Error(`No matching occurrence found within 5 years for cron expression '${expression}'`);
+    }
+  }
 
   // Start evaluating from the beginning of the next minute
   const candidate = new Date(fromMs);

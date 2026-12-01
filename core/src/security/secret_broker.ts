@@ -42,6 +42,13 @@ export class SecretBroker {
   }
 
   /**
+   * Resolves {{vault:KEY}} placeholders under explicit system authority.
+   */
+  public resolveSystemPlaceholders<T = any>(input: T): T {
+    return this.resolvePlaceholders(input, 'system');
+  }
+
+  /**
    * Recursively scans an object or string and substitutes {{vault:KEY}} placeholders with decrypted values.
    */
   public resolvePlaceholders<T = any>(input: T, callerAgentId?: string): T {
@@ -65,11 +72,13 @@ export class SecretBroker {
   }
 
   private resolveString(str: string, callerAgentId?: string): string {
+    const hasCaller = typeof callerAgentId === 'string' && callerAgentId.trim().length > 0;
+    const isTrustedSystem = callerAgentId === 'system' || callerAgentId === 'operator';
     const vaultPattern = /\{\{vault:([a-zA-Z0-9_\-.:]+)\}\}/g;
     return str.replace(vaultPattern, (_match, keyName) => {
       // 1. If keyName is already a vault ciphertext (vault:v1:... or vault:v2:...), decrypt directly
       if (keyName.startsWith('vault:v1:') || keyName.startsWith('vault:v2:')) {
-        if (callerAgentId && callerAgentId !== 'system' && callerAgentId !== 'operator') {
+        if (!isTrustedSystem) {
           return `[DENIED_UNAUTHORIZED_KEY_ACCESS:${keyName}]`;
         }
         const decrypted = this.vault.decrypt(keyName);
@@ -131,14 +140,16 @@ export class SecretBroker {
               } catch (err) { console.debug("[secret_broker] Suppressed exception in catch block:", err); }
             }
 
-            if (callerAgentId && callerAgentId !== 'system' && callerAgentId !== 'operator') {
-              const isGranted = grants.includes('*') || grants.includes(callerAgentId);
+            if (!isTrustedSystem) {
+              const isGranted =
+                hasCaller &&
+                (grants.includes('*') || grants.includes(callerAgentId!));
               if (!isGranted) {
                 try {
                   EventLedger.getInstance().record({
                     eventType: 'SECURITY_ALERT',
                     entityType: 'agent',
-                    entityId: callerAgentId,
+                    entityId: hasCaller ? callerAgentId! : 'unknown-caller',
                     payload: {
                       reason: `Unauthorized secret placeholder access attempt for key '${keyName}' (scoped grants violated)`,
                       keyName,

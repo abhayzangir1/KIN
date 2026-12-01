@@ -186,18 +186,18 @@ export const App: React.FC = () => {
 
         {/* Backend Offline / Connecting Banner */}
         {!isConnected && (
-          <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-200 px-4 py-1.5 text-xs flex items-center justify-between z-30 transition-all shrink-0">
+          <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-800 dark:text-amber-200 px-4 py-1.5 text-xs flex items-center justify-between z-30 transition-all shrink-0">
             <div className="flex items-center space-x-2">
-              <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-              <span className="font-semibold text-amber-300">KIN Core Daemon Disconnected</span>
-              <span className="text-amber-400/70 text-[11px] hidden sm:inline">— Attempting automatic reconnection...</span>
+              <span className="w-2 h-2 rounded-full bg-amber-500 dark:bg-amber-400 animate-ping" />
+              <span className="font-semibold text-amber-800 dark:text-amber-300">KIN Core Daemon Disconnected</span>
+              <span className="text-amber-700/80 dark:text-amber-400/70 text-[11px] hidden sm:inline">— Attempting automatic reconnection...</span>
             </div>
             <button
               onClick={() => {
                 fetchState();
                 initSSE();
               }}
-              className="px-2.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-500/40 text-[11px] font-medium transition cursor-pointer flex items-center space-x-1"
+              className="px-2.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 border border-amber-500/40 text-[11px] font-medium transition cursor-pointer flex items-center space-x-1"
               title="Manually retry connection to KIN Core Daemon"
             >
               <span>Reconnect Now</span>

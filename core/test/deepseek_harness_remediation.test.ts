@@ -615,19 +615,21 @@ describe('DeepSeek Harness & KIN Workforce Architecture Remediation Suite', () =
 
   describe('Remediation 4: Channel Message Admission Queue Fencing', () => {
     let serverDbPath: string;
+    let serverRepoDir: string;
     let server: CoreServer;
 
     beforeEach(() => {
-      serverDbPath = path.resolve(os.tmpdir(), `./test_harness_server_fencing_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.sqlite`);
+      serverRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-harness-fencing-'));
+      serverDbPath = path.join(serverRepoDir, 'test_harness_server_fencing.sqlite');
       cleanupDbFiles(serverDbPath);
-      server = new CoreServer({ port: 0, dbPath: serverDbPath });
+      server = new CoreServer({ port: 0, dbPath: serverDbPath, defaultRepoPath: serverRepoDir });
       const now = Date.now();
       const wsRepo = (server as any).workspaceRepo as WorkspaceRepository;
       if (!wsRepo.getWorkspace('ws-default')) {
         wsRepo.createWorkspace({
           id: 'ws-default',
           name: 'Default Workspace',
-          rootPath: process.cwd(),
+          rootPath: serverRepoDir,
           defaultAutonomyMode: 'AUTO',
           createdAt: now,
           updatedAt: now,
@@ -638,7 +640,7 @@ describe('DeepSeek Harness & KIN Workforce Architecture Remediation Suite', () =
           id: 'proj-harness',
           workspaceId: 'ws-default',
           name: 'Harness Project',
-          repoPath: process.cwd(),
+          repoPath: serverRepoDir,
           settings: { defaultBranch: 'main' },
           createdAt: now,
           updatedAt: now,
@@ -658,8 +660,8 @@ describe('DeepSeek Harness & KIN Workforce Architecture Remediation Suite', () =
 
     afterEach(async () => {
       try { await server.stop(); } catch {}
-      if (serverDbPath) {
-        cleanupDbFiles(serverDbPath);
+      if (serverRepoDir) {
+        try { fs.rmSync(serverRepoDir, { recursive: true, force: true }); } catch {}
       }
     });
 

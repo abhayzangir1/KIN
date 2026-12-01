@@ -43,6 +43,7 @@ export class EventLedger {
   private db: KinDatabase;
   private secretBroker: SecretBroker;
   private lastRecordHash: string | null = null;
+  private unkeyedFallbackWarned: boolean = false;
 
   private constructor(db: KinDatabase) {
     this.db = db;
@@ -96,8 +97,12 @@ export class EventLedger {
       if (masterKey && masterKey.length > 0) {
         return crypto.createHmac('sha256', masterKey).update(rawData).digest('hex');
       }
-    } catch {
-      // SecretVault unavailable, fallback to standard sha256
+    } catch (err) {
+      console.warn('[event_ledger] SecretVault unavailable; falling back to unkeyed SHA-256:', err);
+    }
+    if (!this.unkeyedFallbackWarned) {
+      this.unkeyedFallbackWarned = true;
+      console.warn('[event_ledger] Vault master key missing or empty; using unkeyed SHA-256 fallback for event hash.');
     }
     return crypto.createHash('sha256').update(rawData).digest('hex');
   }

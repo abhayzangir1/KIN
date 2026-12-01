@@ -16,11 +16,14 @@ All slash commands are parsed by `ChannelController` (`core/src/server/controlle
 | [`/goal`](#4-goal) | Milestone Tracking | Register tracked milestone with acceptance criteria | `/goal Ship v1.0 \| Review APIs \| Tests pass` |
 | [`/schedule`](#5-schedule--timer) | Timers & Wakeups | One-shot scheduled wake-up timer | `/schedule 15m Check build logs` |
 | [`/routine`](#6-routine) | Proactive Routines | Recurring cron or interval routine | `/routine 0 9 * * * Morning standup briefing` |
-| [`/skills`](#7-skills--skill) | Skill Management | List, create, or import specialized skills | `/skills list` or `/skills create` |
-| [`/decisions`](#8-decisions--decision--adr) | Architectural Decisions | Manage and query Architecture Decision Records | `/adr Use SQLite WAL mode for concurrency` |
+| [`/skills`](#7-skills--skill) | Skill Management | List, create, import, delete, or invoke skills | `/skills list` or `/skills delete <idOrName>` |
+| [`/decisions`](#8-decisions--decision--adr) | Architectural Decisions | Manage and query Architecture Decision Records | `/decisions propose Use SQLite WAL mode \| Concurrent readers need non-blocking access` |
 | [`/grill-me`](#9-grill-me) | Socratic Interview | Interactive architecture inquiry and stress-testing | `/grill-me Database schema migration strategy` |
 | [`/compact`](#10-compact) | Context Management | Compact channel history into Tier 2 Channel Memory | `/compact` |
-| [`/browser`](#11-browser) | Web & Navigation | Inspect or navigate the dedicated browser session | `/browser https://docs.github.com` |
+| [`/browser`](#11-browser) | Web & Navigation | Inspect status or navigate the dedicated browser session | `/browser https://docs.github.com` |
+| [`/mcp`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | MCP Connectors | List tools/servers, reload, or inspect MCP tool schemas | `/mcp`, `/mcp reload`, `/mcp inspect <toolName>` |
+| [`/undo` / `/redo` / `/fork`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | Git Worktree | Revert, restore, or fork the active git worktree branch | `/fork feature-x` |
+| [`/connectors` / `/clear`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | UI Composer Shortcuts | Open the Connectors modal or clear the active composer | `/connectors` |
 | [`/learn`](#12-learn) | Knowledge Retention | Store rules/patterns in Tier 1 Project-Shared Memory | `/learn Always verify tests before committing` |
 | [`/hire`](#13-hire) | Workforce Hiring | Hire and configure a new specialist agent | `/hire @SecurityExpert` |
 | [`/assign`](#14-assign) | Task Delegation | Enroll and route tasks to a named specialist | `/assign @SecurityExpert Review auth headers` |
@@ -32,22 +35,24 @@ All slash commands are parsed by `ChannelController` (`core/src/server/controlle
 ## Detailed Specifications
 
 ### 1. `/plan`
-Deconstructs a complex user objective into an authoritative multi-phase Directed Acyclic Graph (DAG) with explicit task dependencies, assigned specialists, and milestone deliverables.
+Deconstructs a complex user objective into milestone phase steps and tasks in SQLite, then dispatches `@Boss` to coordinate execution.
 
 **Syntax:**
 ```text
 /plan <objective>
-/plan <objective> | <description> | <criterion 1>, <criterion 2>
+/plan <objective> | <phase 1> | <phase 2> | <phase 3>
 ```
 
 **Examples:**
 - `/plan Refactor database connection pooling to handle 10,000 concurrent queries`
-- `/plan Migrate to Vite 6 | Upgrade bundler and update config | All tests pass, build bundle size < 2MB`
+- `/plan Migrate to Vite 6 | Upgrade bundler config | Update UI imports | Verify production build`
+
+*(Note: standalone `/plan` treats pipe, newline, or comma segments as milestone phase steps; `description | criteria` applies when combined with `/goal` in compound mode.)*
 
 **Runtime Effects:**
 - Evaluates existing project goals and open tasks.
 - Generates structured milestone tasks in SQLite (`taskRepo.createTask`).
-- Emits SSE events: `task:created`, `message:created`.
+- Emits SSE events: `goal:created` / `goal:updated` and `task:created` (`@Boss` execution emits `message:created` asynchronously).
 - Triggers `@Boss` to begin sequential task coordination.
 
 ---
@@ -83,7 +88,7 @@ Generates a comprehensive real-time Workforce Collaboration Matrix displaying al
 - Total workforce count and agent role directory (`@Boss`, `@Researcher`, `@Coder`, `@Reviewer`, etc.).
 - Active model tiering: model identifier, provider status, and fallback routes.
 - Channel assignment mappings.
-- SQLite journal status and Ollama availability (`models.length` or `offline`).
+- Project Pulse (goals count and task completion percentage) and Ollama availability (`models.length` or `offline`).
 
 ---
 
@@ -151,41 +156,48 @@ Configures a recurring background automation routine using either a five-field c
 - `/routine 4h Sync documentation with recent code changes`
 
 **Runtime Effects:**
-- Validates the 5-field cron syntax via `cron_calendar.ts`.
-- Registers durable recurring schedule in SQLite (`scheduler.createRecurringSchedule`).
+- Validates 5-field cron syntax via `cron_calendar.ts` and registers recurring cron schedules via `scheduler.createCronSchedule`.
+- When given a duration interval (such as `30s` or `4h`), registers a one-shot timer (`one_shot`) via `scheduler.createOneShotTimer`.
 - Emits SSE event: `schedule:created`.
 
 ---
 
 ### 7. `/skills` / `/skill`
-Lists registered capabilities, creates custom skill definitions, or imports external skill bundles.
+Lists registered capabilities, creates custom skill definitions, imports external skill bundles, deletes skills, or invokes an installed skill.
 
 **Subcommands:**
 - `/skills list` — Display all registered workspace and global skills.
-- `/skills create <name> | <description> | <prompt>` — Author a new declarative skill.
-- `/skills import <path_or_url>` — Import a skill package or directory into the project.
+- `/skills create <name> | <description> | <instructions> [| <tools> | <tags>]` (alias `add`) — Author a new declarative skill.
+- `/skills import <pathOrJson>` — Import a skill package from a project-bounded path, JSON bundle, or `[📎 attachment]`.
+- `/skills delete <idOrName>` (alias `remove`) — Delete a registered skill by ID or name.
+- `/skill:<slug> [task]` (or `/skill <name> [task]`) — Invoke a registered skill directly in the active channel.
 
 **Examples:**
 - `/skills list`
 - `/skills create data-auditor | Automated data hygiene scanner | Run SQL schema validation and check null ratios`
+- `/skills delete data-auditor`
 
 ---
 
 ### 8. `/decisions` / `/decision` / `/adr`
-Creates, lists, or queries Architectural Decision Records (ADRs) stored in Tier 1 Project-Shared Memory and SQLite.
+Creates, lists, or updates Architectural Decision Records (ADRs) stored in SQLite (`decisions` table) and injected into ContextCompiler.
 
 **Syntax:**
 ```text
 /decisions
-/adr <title> | <context> | <decision> | <consequences>
+/decisions propose <title> | <rationale> [| <alternative 1>, <alternative 2>]
+/decisions create <title> | <rationale> [| <alternative 1>, <alternative 2>]
+/decisions choose <choice>
 ```
+*(Aliases: `/decision`, `/adr`; `choose` also accepts `select`.)*
 
 **Examples:**
-- `/decisions` — Lists all registered ADRs with status (`accepted`, `deprecated`, `superseded`).
-- `/adr Use SQLite WAL Mode | Concurrent readers block writers under default journal | Enable WAL mode and 5000ms busy timeout | Unlocks zero-latency multi-agent concurrency`
+- `/decisions` — Lists all registered ADRs with status (`proposed`, `authoritative`, `superseded`, `rejected`).
+- `/decisions propose Use SQLite WAL Mode | Concurrent readers block writers under default journal | Rollback journal, External DB`
 
 **Runtime Effects:**
-- Persists ADR in `decision_records` table and announces to `#general`.
+- Persists ADR in the `decisions` table and posts to the current channel.
+- Emits SSE events: `decision:created` and `message:created`.
 - Injected automatically into the Context Compiler's Project Architecture block.
 
 ---
@@ -219,14 +231,16 @@ Manually triggers conversation turn compaction for the active channel.
 ---
 
 ### 11. `/browser`
-Controls or queries the persistent headless/headed browser instance.
+Controls or queries the persistent headless/headed browser instance. Running `/browser` with no arguments reports the current browser session status (`active`, `currentUrl`).
 
 **Syntax:**
 ```text
+/browser
 /browser <url>
 ```
 
 **Examples:**
+- `/browser` — Reports whether a Puppeteer session is currently active and its current URL.
 - `/browser https://github.com/trending` — Navigates the persistent Puppeteer browser to the target URL.
 
 ---
@@ -234,21 +248,23 @@ Controls or queries the persistent headless/headed browser instance.
 ### 11b. Worktree & UI Commands (`/undo`, `/redo`, `/fork`, `/mcp`, `/connectors`, `/clear`, `/skill:<slug>`)
 - `/undo` / `/redo` — Reverts or restores the project git worktree commit.
 - `/fork [branch-slug]` — Creates an isolated forked git worktree branch.
-- `/mcp` / `/connectors` — Inspects live MCP tools/servers or opens the MCP Connectors modal.
-- `/skill:<slug>` — Invokes an installed skill by slug; `/clear` clears the active composer input.
+- `/mcp` / `/mcp reload` (alias `refresh`) / `/mcp inspect <toolName>` (alias `tool`) — Lists live MCP tools and server status, reloads MCP connectors, or inspects a specific MCP tool schema.
+- `/connectors` — Opens the MCP Connectors modal in the UI.
+- `/skill:<slug> [task]` — Invokes an installed skill by slug; `/clear` clears the active composer input.
 
 ---
 
 ### 12. `/learn`
-Persists an operational rule, guideline, or lesson learned directly into Tier 1 Project-Shared Memory across all current and future agents.
+Persists an operational rule, guideline, or lesson learned directly into Tier 1 Project-Shared Memory across all current and future agents. Running `/learn` with no arguments lists the latest learned rules in project memory.
 
 **Syntax:**
 ```text
+/learn
 /learn <rule or operational pattern>
 ```
 
 **Example:**
-- `/learn Always run 'npm test --workspace=core' before proposing PR merges`
+- `/learn Always run 'npm test' before proposing PR merges`
 
 ---
 
@@ -304,4 +320,4 @@ Any combination of two or more commands from: `/plan`, `/boost`, `/teamwork-prev
    - Configures timers or routines if specified (`/schedule`, `/routine`).
    - Injects the **High-Autonomy Boost Directive** (`/boost`).
 4. **Unified Master Compound Card**: Posts a single consolidated Markdown card into the channel with mode badges, project context, Git status, engine diagnostics, and milestone task lists.
-5. **Autonomous Dispatch**: Dispatches `@Boss` and coworkers to immediately begin executing Phase 1 deliverables without requiring secondary operator confirmation.
+5. **Autonomous Dispatch**: Dispatches `@Boss` and coworkers with the combined compound summary and directive (without creating a separate standalone audit task when `/boost` is used alone).

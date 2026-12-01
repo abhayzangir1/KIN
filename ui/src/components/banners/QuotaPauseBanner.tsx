@@ -64,7 +64,7 @@ export const QuotaPauseBanner: React.FC<QuotaPauseBannerProps> = ({ selectableMo
         <button
           type="button"
           onClick={() => clearQuotaPause()}
-          className="p-1 text-slate-500 hover:text-purple-800 dark:text-slate-400 dark:hover:text-purple-300 transition cursor-pointer"
+          className="p-1 text-kin-muted hover:text-purple-600 dark:hover:text-purple-300 transition cursor-pointer"
           title="Dismiss Quota Banner"
         >
           <X className="w-3.5 h-3.5" />
@@ -80,11 +80,11 @@ export const QuotaPauseBanner: React.FC<QuotaPauseBannerProps> = ({ selectableMo
           <select
             value={selectedModel || models[0]?.id || ''}
             onChange={(e) => setSelectedModel(e.target.value)}
-            className="bg-white dark:bg-black/60 border border-purple-300 dark:border-purple-500/40 text-purple-900 dark:text-purple-200 text-[10px] rounded px-2 py-1 max-w-[170px] truncate focus:outline-none focus:border-purple-500 cursor-pointer font-mono"
+            className="bg-kin-surface border border-purple-500/40 text-kin-text text-[10px] rounded px-2 py-1 max-w-[170px] truncate focus:outline-none focus:border-purple-500 cursor-pointer font-mono"
             title="Select alternative model to resume immediately"
           >
             {models.map((m) => (
-              <option key={m.id} value={m.id} className="text-slate-900 dark:text-white">
+              <option key={m.id} value={m.id} className="text-kin-text">
                 {m.name} ({m.provider})
               </option>
             ))}

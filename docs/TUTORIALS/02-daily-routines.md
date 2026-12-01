@@ -16,7 +16,7 @@ Unlike cloud SaaS platforms that require webhooks or external cron daemons, KIN'
                │
                ▼
    [SQLite 'schedules' Table]
-               │ (tick evaluation)
+               │ (1s tick evaluation)
                ▼
        [SchedulerService]
                │
@@ -67,6 +67,7 @@ Recurring routines automate repetitive engineering workflows such as daily stand
 - `0 0 * * 0` — Every Sunday at midnight (weekly architecture audit).
 
 ### One-Shot Duration Formats
+Passing a duration (such as `45s`, `15m`, or `4h`) to `/schedule` or `/routine` creates a one-shot timer unless a 5-field cron expression is given:
 - `45s` — Run once in 45 seconds.
 - `15m` — Run once in 15 minutes.
 - `4h` / `12h` — Run once in 4 or 12 hours.

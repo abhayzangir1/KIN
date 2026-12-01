@@ -84,7 +84,16 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    const gateway = new ModelGateway({ openaiApiKey: 'sk-invalid' });
+    const gateway = new ModelGateway({
+      openaiApiKey: 'sk-invalid',
+      egressConsentResolver: () => ({
+        masterEgressEnabled: true,
+        allowPrompts: true,
+        allowSharedMemory: false,
+        allowPrivateNotes: false,
+        allowDirectMessages: false,
+      }),
+    });
     const result = await gateway.invoke({
       modelId: 'openai/gpt-4o',
       fallbackModelId: 'ollama/llama3',
@@ -334,6 +343,8 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     });
     vi.stubGlobal('fetch', mockFetch);
 
+    const prevEgress = (server as any).egressConsent;
+    (server as any).egressConsent = { ...prevEgress, masterEgressEnabled: true };
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/models/verify-key`, {
         method: 'POST',
@@ -360,6 +371,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
       const hasGpt4o = listData.models.some((m: any) => m.id === 'openai/gpt-4o');
       expect(hasGpt4o).toBe(true);
     } finally {
+      (server as any).egressConsent = prevEgress;
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }
@@ -380,6 +392,8 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     });
     vi.stubGlobal('fetch', mockFetch);
 
+    const prevEgress = (server as any).egressConsent;
+    (server as any).egressConsent = { ...prevEgress, masterEgressEnabled: true };
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/models/verify-key`, {
         method: 'POST',
@@ -392,6 +406,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
       expect(data.working).toBe(false);
       expect(data.message.toLowerCase()).toContain('invalid');
     } finally {
+      (server as any).egressConsent = prevEgress;
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }

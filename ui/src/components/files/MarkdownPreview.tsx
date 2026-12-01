@@ -15,6 +15,66 @@ interface MarkdownPreviewProps {
   content: string;
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$/i;
+
+export function sanitizeMarkdownUrl(
+  url: string,
+  options?: { allowDataImage?: boolean }
+): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  // Strip ASCII control characters / whitespace when checking protocol
+  const normalized = trimmed.replace(/[\u0000-\u001F\u007F\s]+/g, '');
+  if (!normalized) return null;
+
+  // Reject protocol-relative URLs (e.g. //evil.com, /\evil.com, \/evil.com, \\evil.com)
+  if (
+    normalized.startsWith('//') ||
+    normalized.startsWith('/\\') ||
+    normalized.startsWith('\\')
+  ) {
+    return null;
+  }
+
+  // Safe data:image/*;base64,... for <img> tags only (blocks data:text/html, data:image/svg+xml)
+  if (/^data:/i.test(normalized)) {
+    if (options?.allowDataImage && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+      return trimmed;
+    }
+    return null;
+  }
+
+  // Allow safe relative paths and fragments
+  if (
+    normalized.startsWith('/') ||
+    normalized.startsWith('./') ||
+    normalized.startsWith('../') ||
+    normalized.startsWith('#')
+  ) {
+    return trimmed;
+  }
+
+  // Extract scheme before first '/', '?', or '#'
+  const colonIdx = normalized.indexOf(':');
+  const slashIdx = normalized.search(/[/?#]/);
+  if (colonIdx === -1 || (slashIdx !== -1 && colonIdx > slashIdx)) {
+    // Relative path without scheme (e.g., "docs/guide.md")
+    return trimmed;
+  }
+
+  const scheme = normalized.slice(0, colonIdx).toLowerCase();
+  if (scheme === 'http' || scheme === 'https') {
+    return trimmed;
+  }
+  if (!options?.allowDataImage && scheme === 'mailto') {
+    return trimmed;
+  }
+
+  return null;
+}
+
 export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => {
   if (!content) {
     return <div className="text-kin-muted text-xs italic p-4">No content to preview.</div>;
@@ -76,10 +136,21 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
       // Image: ![alt](url)
       const imgMatch = part.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
       if (imgMatch) {
+        const safeSrc = sanitizeMarkdownUrl(imgMatch[2], { allowDataImage: true });
+        if (!safeSrc) {
+          return (
+            <span
+              key={idx}
+              className="inline-block px-1.5 py-0.5 rounded bg-kin-card border border-kin-border text-[11px] text-kin-muted font-mono"
+            >
+              [blocked unsafe image: {imgMatch[1] || 'image'}]
+            </span>
+          );
+        }
         return (
           <img
             key={idx}
-            src={imgMatch[2]}
+            src={safeSrc}
             alt={imgMatch[1]}
             className="max-h-64 rounded-lg border border-kin-border my-2 object-contain"
           />
@@ -89,10 +160,22 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
       // Link: [text](url)
       const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (linkMatch) {
+        const safeHref = sanitizeMarkdownUrl(linkMatch[2]);
+        if (!safeHref) {
+          return (
+            <span
+              key={idx}
+              className="text-kin-muted underline decoration-dotted"
+              title="Blocked unsafe link protocol"
+            >
+              {linkMatch[1]}
+            </span>
+          );
+        }
         return (
           <a
             key={idx}
-            href={linkMatch[2]}
+            href={safeHref}
             target="_blank"
             rel="noopener noreferrer"
             className="text-kin-accent hover:underline inline-flex items-center space-x-0.5 font-medium"
@@ -109,10 +192,17 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
 
   // Block parser
   const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const isTableStart = (idx: number): boolean =>
+    Boolean(
+      lines[idx]?.includes('|') &&
+        lines[idx + 1]?.includes('|') &&
+        /^\s*\|?\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)*\s*\|?\s*$/.test(lines[idx + 1])
+    );
   const elements: React.ReactNode[] = [];
   let i = 0;
 
   while (i < lines.length) {
+    const startIdx = i;
     const line = lines[i];
 
     // 1. Fenced Code Block
@@ -274,7 +364,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
     }
 
     // 5. Markdown Tables (| col1 | col2 |)
-    if (line.includes('|') && lines[i + 1]?.includes('|') && /\|?\s*[-:]+[-| :]*\|?/.test(lines[i + 1])) {
+    if (isTableStart(i)) {
       const headerLine = line;
       const tableRows: string[] = [];
       i += 2;
@@ -397,8 +487,12 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
         !lines[i].startsWith('```') &&
         !lines[i].startsWith('>') &&
         !/^\s*([*+-]|\d+\.)\s+/.test(lines[i]) &&
-        !lines[i].includes('|')
+        !isTableStart(i)
       ) {
+        paraLines.push(lines[i]);
+        i++;
+      }
+      if (paraLines.length === 0 && i === startIdx) {
         paraLines.push(lines[i]);
         i++;
       }

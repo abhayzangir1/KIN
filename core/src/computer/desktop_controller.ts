@@ -494,19 +494,46 @@ public static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
 
     try {
       const psScript = `
-        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+        Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class KinDisplayDpi {
+            [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+            [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+            [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+            [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+            public static double GetScaleForPoint(int x, int y) {
+              try {
+                POINT pt = new POINT { X = x + 1, Y = y + 1 };
+                IntPtr hMon = MonitorFromPoint(pt, 2);
+                if (hMon != IntPtr.Zero) {
+                  uint dx, dy;
+                  if (GetDpiForMonitor(hMon, 0, out dx, out dy) == 0 && dx > 0) {
+                    return Math.Round((double)dx / 96.0, 4);
+                  }
+                }
+              } catch {}
+              return 1.0;
+            }
+          }
+"@
+        try { [KinDisplayDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
         $screens = [System.Windows.Forms.Screen]::AllScreens
         if ($screens -and $screens.Count -gt 0) {
           $screens | ForEach-Object {
+            $scale = [KinDisplayDpi]::GetScaleForPoint($_.Bounds.X, $_.Bounds.Y)
+            if ($scale -le 0) { $scale = 1.0 }
             [PSCustomObject]@{
               DeviceName = $_.DeviceName
               Width = $_.Bounds.Width
               Height = $_.Bounds.Height
               Primary = $_.Primary
+              ScaleFactor = $scale
             }
           } | ConvertTo-Json
         } else {
-          Write-Output '[{"DeviceName":"\\\\\\\\.\\\\HEADLESS_DISPLAY0","Width":1920,"Height":1080,"Primary":true}]'
+          Write-Output '[{"DeviceName":"\\\\\\\\.\\\\HEADLESS_DISPLAY0","Width":1920,"Height":1080,"Primary":true,"ScaleFactor":1.0}]'
         }
       `;
       const res = await this.runPowerShell(psScript);
@@ -522,7 +549,7 @@ public static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
         width: Number(screen.Width || 1920),
         height: Number(screen.Height || 1080),
         isPrimary: Boolean(screen.Primary),
-        scaleFactor: 1.0,
+        scaleFactor: Number.isFinite(Number(screen.ScaleFactor)) && Number(screen.ScaleFactor) > 0 ? Number(screen.ScaleFactor) : 1.0,
       }));
     } catch (err) {
       console.debug('[DesktopController] getDisplays resolution notice:', err);
@@ -1042,23 +1069,44 @@ public static extern void mouse_event(int dwFlags, int dx, int dy, int dwData, i
 "@
       try { [KinDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch ($dpiErr) { $null = $dpiErr }
       $root = [System.Windows.Automation.AutomationElement]::RootElement
-      $cond = [System.Windows.Automation.Condition]::TrueCondition
       $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
       $results = @()
-      $win = $walker.GetFirstChild($root)
-      while ($win -ne $null -and $results.Count -lt ${limit}) {
+      $maxDepth = 5
+      $maxVisited = 600
+      $visited = 0
+      $queue = New-Object System.Collections.Generic.Queue[object]
+      $firstWin = $walker.GetFirstChild($root)
+      while ($firstWin -ne $null -and $visited -lt $maxVisited) {
+        $queue.Enqueue(@{ node = $firstWin; depth = 0 })
+        $visited++
+        $firstWin = $walker.GetNextSibling($firstWin)
+      }
+      while ($queue.Count -gt 0 -and $results.Count -lt ${limit} -and $visited -lt $maxVisited) {
+        $item = $queue.Dequeue()
+        $el = $item.node
+        $depth = [int]$item.depth
         try {
-          $r = $win.Current.BoundingRectangle
-          if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [string]::IsNullOrWhiteSpace($win.Current.Name)) {
+          $r = $el.Current.BoundingRectangle
+          $elName = $el.Current.Name
+          if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [string]::IsNullOrWhiteSpace($elName)) {
             $results += [PSCustomObject]@{
               somId = $results.Count + 1
-              name = $win.Current.Name.Substring(0, [Math]::Min(80, $win.Current.Name.Length))
-              controlType = $win.Current.ControlType.ProgrammaticName
+              name = $elName.Substring(0, [Math]::Min(80, $elName.Length))
+              controlType = $el.Current.ControlType.ProgrammaticName
               rect = @{ x = [int]$r.X; y = [int]$r.Y; width = [int]$r.Width; height = [int]$r.Height }
             }
           }
         } catch ($uiaErr) { $null = $uiaErr }
-        $win = $walker.GetNextSibling($win)
+        if ($depth -lt $maxDepth -and $results.Count -lt ${limit}) {
+          try {
+            $child = $walker.GetFirstChild($el)
+            while ($child -ne $null -and $visited -lt $maxVisited) {
+              $queue.Enqueue(@{ node = $child; depth = $depth + 1 })
+              $visited++
+              $child = $walker.GetNextSibling($child)
+            }
+          } catch ($walkErr) { $null = $walkErr }
+        }
       }
       $results | ConvertTo-Json -Depth 4 -Compress
     `;
@@ -1069,8 +1117,12 @@ public static extern void mouse_event(int dwFlags, int dx, int dy, int dwData, i
     try {
       const parsed = res.stdout.trim() ? JSON.parse(res.stdout.trim()) : [];
       return { success: true, elements: Array.isArray(parsed) ? parsed : [parsed] };
-    } catch {
-      return { success: true, elements: [] };
+    } catch (parseErr: any) {
+      return {
+        success: false,
+        elements: [],
+        error: `Invalid UIA tree JSON output: ${parseErr?.message || String(parseErr)}`,
+      };
     }
   }
 

@@ -37,14 +37,6 @@ export class FinancialSafetyShield {
     /\b(reg\s+delete\s+hklm|regedit\s+\/s|drop\s+database|drop\s+table|truncate\s+table)\b/i,
   ];
 
-  // Sensitive login / authentication patterns
-  private static readonly AUTH_PATTERNS = [
-    /\b(login|sign\s*in|log\s*in|authenticate|enter\s*password)\b/i,
-    /\b(captcha|recaptcha|hcaptcha|cloudflare\s*turnstile|verify\s*you\s*are\s*human)\b/i,
-    /\b(two-factor|2fa|mfa|one-time\s*password|otp|authenticator\s*code|sms\s*code)\b/i,
-    /\b(sso|oauth|continue\s*with\s*google|sign\s*in\s*with\s*apple|okta)\b/i,
-  ];
-
   /**
    * Assesses an action for financial and destructive risk.
    * Hard financial gates CANNOT be bypassed under any autonomy mode (including FULL_ACCESS).

@@ -18,9 +18,73 @@ import {
   Eye,
   Download,
 } from 'lucide-react';
-import { MessageItem as MessageItemType, useKinStore, FileAttachment } from '../../store/kinStore.js';
+import { MessageItem as MessageItemType, useKinStore, FileAttachment, getIpcToken, isLocalKinApiUrl } from '../../store/kinStore.js';
+import { resolveAndSanitizePreviewUrl } from '../../utils/urlSanitizer.js';
 import { CodeBlock } from '../CodeBlock.js';
 import { DecisionCard } from '../DecisionCard.js';
+
+export async function downloadMessageAttachment(
+  att: FileAttachment,
+  currentProjectId?: string,
+  deps?: {
+    addToast?: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
+    openFilePreview?: (att: FileAttachment) => void;
+  }
+): Promise<boolean> {
+  const attName = att.filename || (att as any).name || 'attachment';
+  const rawDlUrl =
+    att.url ||
+    (att.path && currentProjectId
+      ? `/api/projects/${encodeURIComponent(currentProjectId)}/artifacts?path=${encodeURIComponent(att.path)}&raw=true&download=true`
+      : undefined);
+
+  if (!rawDlUrl) return false;
+
+  const resolved = resolveAndSanitizePreviewUrl(rawDlUrl);
+  if (!resolved.url) {
+    deps?.addToast?.(
+      resolved.isUnsafe ? 'Blocked unsafe attachment download URL' : 'Attachment download URL is unavailable',
+      resolved.isUnsafe ? 'error' : 'warning'
+    );
+    return false;
+  }
+
+  const resolvedUrl = resolved.url;
+  try {
+    const triggerDownload = (href: string) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = attName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    };
+
+    if (/^(blob:|data:)/i.test(resolvedUrl)) {
+      triggerDownload(resolvedUrl);
+      return true;
+    }
+
+    const headers: Record<string, string> = {};
+    if (isLocalKinApiUrl(resolvedUrl)) {
+      const token = await getIpcToken();
+      if (token) {
+        headers['x-kin-auth'] = token;
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+    }
+    const res = await fetch(resolvedUrl, { headers });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    triggerDownload(objUrl);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    return true;
+  } catch {
+    deps?.openFilePreview?.(att);
+    return false;
+  }
+}
 
 export interface MessageItemProps {
   message: MessageItemType;
@@ -106,6 +170,7 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
   const [expandedAttachments, setExpandedAttachments] = useState(false);
   const openFilePreview = useKinStore((s) => s.openFilePreview);
   const setReplyingToMessage = useKinStore((s) => s.setReplyingToMessage);
+  const addToast = useKinStore((s) => s.addToast);
   const storeProjectId = useKinStore((s) => s.activeProjectId);
   const currentProjectId = _activeProjectId || storeProjectId;
 
@@ -124,9 +189,14 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
   }
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(prose);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(prose)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   const handleQuote = () => {
@@ -138,8 +208,8 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
     const formatted = `> [Quote @${sender}]: "${cleanContent.replace(/\r?\n/g, ' ')}"\n\n`;
     if (onQuoteReply) {
       onQuoteReply(formatted);
-    } else {
-      navigator.clipboard.writeText(formatted);
+    } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(formatted).catch(() => {});
     }
   };
 
@@ -173,7 +243,7 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
         return (
           <code
             key={i}
-            className="px-1.5 py-0.5 mx-0.5 rounded bg-slate-100 dark:bg-[#0d1117] text-emerald-800 dark:text-emerald-300 font-mono text-[11px] border border-slate-300 dark:border-[#30363d]"
+            className="px-1.5 py-0.5 mx-0.5 rounded bg-kin-surface text-kin-accent font-mono text-[11px] border border-kin-border"
           >
             {part.slice(1, -1)}
           </code>
@@ -497,9 +567,10 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(expandedAttachments ? attachments : attachments.slice(0, 3)).map((att, attIdx) => {
-                  const isImg = att.mimeType?.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(att.filename);
-                  const isPdf = att.mimeType === 'application/pdf' || att.filename.endsWith('.pdf');
-                  const isCode = att.mimeType?.startsWith('text/') || /\.(ts|js|py|json|md|html|css|rs|sql)$/i.test(att.filename);
+                  const attName = att.filename || (att as any).name || 'attachment';
+                  const isImg = att.mimeType?.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(attName);
+                  const isPdf = att.mimeType === 'application/pdf' || attName.toLowerCase().endsWith('.pdf');
+                  const isCode = att.mimeType?.startsWith('text/') || /\.(ts|js|py|json|md|html|css|rs|sql)$/i.test(attName);
 
                   return (
                     <div
@@ -509,7 +580,7 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
                       <div
                         onClick={() => openFilePreview(att)}
                         className="flex items-center space-x-2 truncate flex-1 min-w-0 cursor-pointer"
-                        title={`Click to preview ${att.filename}`}
+                        title={`Click to preview ${attName}`}
                       >
                         <div className="p-1.5 rounded-lg bg-kin-card text-kin-accent shrink-0">
                           {isImg ? (
@@ -524,7 +595,7 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
                         </div>
                         <div className="truncate min-w-0">
                           <div className="text-xs font-semibold text-kin-text truncate group-hover/att:text-kin-accent transition">
-                            {att.filename}
+                            {attName}
                           </div>
                           {att.size ? (
                             <div className="text-[10px] font-mono text-kin-muted">
@@ -548,20 +619,22 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
                           <Eye className="w-3.5 h-3.5" />
                         </button>
                         {(() => {
-                          const dlUrl =
-                            att.url ||
-                            (att.path && currentProjectId
-                              ? `/api/projects/${currentProjectId}/artifacts?path=${encodeURIComponent(att.path)}&raw=true&download=true`
-                              : undefined);
-                          return dlUrl ? (
-                            <a
-                              href={dlUrl}
-                              download={att.filename}
+                          const hasDlTarget = Boolean(att.url || (att.path && currentProjectId));
+                          const handleAttachmentDownload = async () => {
+                            await downloadMessageAttachment(att, currentProjectId, {
+                              addToast,
+                              openFilePreview,
+                            });
+                          };
+                          return hasDlTarget ? (
+                            <button
+                              type="button"
+                              onClick={handleAttachmentDownload}
                               className="p-1 rounded-lg hover:bg-kin-accent/20 text-kin-muted hover:text-kin-accent transition cursor-pointer"
                               title="Download file"
                             >
                               <Download className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           ) : (
                             <button
                               type="button"

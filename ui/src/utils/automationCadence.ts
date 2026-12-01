@@ -127,23 +127,25 @@ export function translateCronToEnglish(cron: string): string {
   }
 
   // Once every hour at specific minute
-  if (min !== '*' && !min.includes('/') && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+  if (/^\d{1,2}$/.test(min) && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
     return `Hourly at minute :${min.padStart(2, '0')}`;
   }
 
   // Daily at fixed hour and minute
-  if (!min.includes('*') && !min.includes('/') && !hour.includes('*') && !hour.includes('/')) {
-    const h = parseInt(hour, 10);
-    const m = parseInt(min, 10);
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    const displayHour = h % 12 === 0 ? 12 : h % 12;
-    const timeStr = `${displayHour}:${m.toString().padStart(2, '0')} ${ampm}`;
+  if (/^\d{1,2}$/.test(min) && /^\d{1,2}$/.test(hour)) {
+    const h = Number(hour);
+    const m = Number(min);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const ampm = h >= 12 ? 'PM' : 'AM';
+      const displayHour = h % 12 === 0 ? 12 : h % 12;
+      const timeStr = `${displayHour}:${m.toString().padStart(2, '0')} ${ampm}`;
 
-    if (dom === '*' && mon === '*') {
-      if (dow === '*') return `Daily at ${timeStr}`;
-      if (dow === '1-5') return `Weekdays (Mon-Fri) at ${timeStr}`;
-      if (dow === '0' || dow === '7') return `Sundays at ${timeStr}`;
-      if (dow === '6') return `Saturdays at ${timeStr}`;
+      if (dom === '*' && mon === '*') {
+        if (dow === '*') return `Daily at ${timeStr}`;
+        if (dow === '1-5') return `Weekdays (Mon-Fri) at ${timeStr}`;
+        if (dow === '0' || dow === '7') return `Sundays at ${timeStr}`;
+        if (dow === '6') return `Saturdays at ${timeStr}`;
+      }
     }
   }
 

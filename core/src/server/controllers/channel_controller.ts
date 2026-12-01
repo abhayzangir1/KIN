@@ -10,6 +10,67 @@ import { safeJsonParseObject } from '../../storage/db.js';
 import { BaseController } from './base_controller.js';
 
 export class ChannelController extends BaseController {
+  private activeBtwAbortControllers: Set<AbortController> = new Set();
+
+  public clearActiveControllers(): void {
+    for (const ctrl of Array.from(this.activeBtwAbortControllers)) {
+      try {
+        ctrl.abort('shutdown');
+      } catch {}
+    }
+    this.activeBtwAbortControllers.clear();
+  }
+
+  private resolveUploadedAttachmentPath(projectId: string, rawFilename: string): string | null {
+    const trimmed = (rawFilename || '').trim();
+    if (!trimmed || trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+      return null;
+    }
+    const baseName = path.basename(trimmed);
+    if (!baseName || baseName === '.' || baseName === '..') {
+      return null;
+    }
+    const safeName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    const project = this.workspaceRepo.getProject(projectId);
+    const uploadsDir = path.join(project?.repoPath || process.cwd(), '.kin', 'uploads');
+    if (!fs.existsSync(uploadsDir)) {
+      return null;
+    }
+
+    let canonicalUploads: string;
+    try {
+      canonicalUploads = fs.realpathSync(uploadsDir);
+    } catch {
+      return null;
+    }
+
+    const files = fs.readdirSync(canonicalUploads);
+    const matchedFile = files.find((f) => {
+      if (f === baseName || f === safeName) return true;
+      const m = f.match(/^upl-\d+-[a-zA-Z0-9]+-(.+)$/);
+      return Boolean(m && (m[1] === baseName || m[1] === safeName));
+    });
+    if (!matchedFile) {
+      return null;
+    }
+
+    const diskPath = path.join(canonicalUploads, matchedFile);
+    try {
+      const canonicalDisk = fs.realpathSync(diskPath);
+      if (!isPathWithinRoot(canonicalDisk, canonicalUploads)) {
+        return null;
+      }
+      const stat = fs.statSync(canonicalDisk);
+      if (!stat.isFile()) {
+        return null;
+      }
+      return canonicalDisk;
+    } catch {
+      return null;
+    }
+  }
+
   public async handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -469,24 +530,18 @@ export class ChannelController extends BaseController {
         }
         const attachmentMatches = Array.from(effectiveContent.matchAll(/\[📎\s*([^\]]+)\]/g));
         if (attachmentMatches.length > 0) {
-          const project = this.workspaceRepo.getProject(targetProjectId);
-          const uploadsDir = path.join(project?.repoPath || process.cwd(), '.kin', 'uploads');
-          if (fs.existsSync(uploadsDir)) {
-            const files = fs.readdirSync(uploadsDir);
-            for (const match of attachmentMatches) {
-              const rawFilename = match[1].trim();
-              const matchedFile = files.find((f) => f === rawFilename || f.endsWith(`-${rawFilename}`) || f.includes(rawFilename));
-              if (matchedFile) {
-                const diskPath = path.join(uploadsDir, matchedFile);
-                try {
-                  const stat = fs.statSync(diskPath);
-                  let preview = '';
-                  if (stat.size < 64000) {
-                    preview = `\n[File Content Preview]:\n${fs.readFileSync(diskPath, 'utf-8').slice(0, 4000)}`;
-                  }
-                  effectiveContent += `\n\n[System Attachment: '${rawFilename}' resolved on disk at: ${diskPath} (${stat.size} bytes)]${preview}`;
-                } catch (err) { console.debug("[channel_controller] Suppressed exception in catch block:", err); }
-              }
+          for (const match of attachmentMatches) {
+            const rawFilename = match[1].trim();
+            const diskPath = this.resolveUploadedAttachmentPath(targetProjectId, rawFilename);
+            if (diskPath) {
+              try {
+                const stat = fs.statSync(diskPath);
+                let preview = '';
+                if (stat.size < 64000) {
+                  preview = `\n[File Content Preview]:\n${fs.readFileSync(diskPath, 'utf-8').slice(0, 4000)}`;
+                }
+                effectiveContent += `\n\n[System Attachment: '${rawFilename}' resolved on disk at: ${diskPath} (${stat.size} bytes)]${preview}`;
+              } catch (err) { console.debug("[channel_controller] Suppressed exception in catch block:", err); }
             }
           }
         }
@@ -566,7 +621,10 @@ export class ChannelController extends BaseController {
           this.sendJson(res, 201, { message: formattedUserMsg, triggeredCount: 1, sideQuery: true });
 
           // Non-blocking parallel execution on dedicated fast path
-          (async () => {
+          const btwAbort = new AbortController();
+          this.activeBtwAbortControllers.add(btwAbort);
+          const btwTask = (async () => {
+            if (this.db.closed || this.isStopping) return;
             if (!btwQuery) {
               if (boss) {
                 const helpMsg = this.channelService.sendMessage({
@@ -601,8 +659,13 @@ export class ChannelController extends BaseController {
 
               // Check if OpenRouter is active in BYOK credentials and cloud egress is permitted
               const cloudEgressAllowed = Boolean(this.server?.egressConsent?.masterEgressEnabled);
-              const openRouterKey = cloudEgressAllowed ? this.modelGateway.resolveApiKey('openrouter') : undefined;
+              const openRouterKey = cloudEgressAllowed ? this.modelGateway.resolveApiKey('openrouter', 'system') : undefined;
               const ollamaInfo = await this.getLocalOllamaModels();
+              if (this.db.closed || this.isStopping || !this.workspaceRepo.getChannel(channelId)) return;
+
+              const timeoutMs = (process.env.VITEST || process.env.NODE_ENV === 'test') ? 1500 : 8000;
+              let timeoutId: NodeJS.Timeout | null = null;
+              let timedOut = false;
 
               try {
                 const fastModelPromise = (async () => {
@@ -614,13 +677,15 @@ export class ChannelController extends BaseController {
                         { role: 'user', content: btwQuery },
                       ],
                       maxTokens: 512,
+                      signal: btwAbort.signal,
+                      callerAgentId: 'system',
                     });
                     if (!orRes.isError && orRes.content) {
                       return { content: orRes.content, model: 'openrouter/qwen/qwen3.8-27b:free' };
                     }
                   }
 
-                  if (ollamaInfo.online) {
+                  if (ollamaInfo.online && !btwAbort.signal.aborted) {
                     const res = await this.modelGateway.invoke({
                       modelId: answeringAgent.activeModelId,
                       messages: [
@@ -628,6 +693,8 @@ export class ChannelController extends BaseController {
                         { role: 'user', content: btwQuery },
                       ],
                       maxTokens: 512,
+                      signal: btwAbort.signal,
+                      callerAgentId: 'system',
                     });
                     if (!res.isError && res.content) {
                       return { content: res.content, model: answeringAgent.activeModelId };
@@ -636,16 +703,31 @@ export class ChannelController extends BaseController {
                   return null;
                 })();
 
-                const timeoutMs = (process.env.VITEST || process.env.NODE_ENV === 'test') ? 1500 : 8000;
-                const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs));
+                const timeoutPromise = new Promise<null>((resolve) => {
+                  timeoutId = setTimeout(() => {
+                    timedOut = true;
+                    btwAbort.abort('btw_timeout');
+                    resolve(null);
+                  }, timeoutMs);
+                  if (typeof (timeoutId as any).unref === 'function') {
+                    (timeoutId as any).unref();
+                  }
+                });
                 const fastResult = await Promise.race([fastModelPromise, timeoutPromise]);
-                if (fastResult) {
+                if (fastResult && !timedOut) {
                   answer = fastResult.content;
                   modelUsed = fastResult.model;
                 }
               } catch (err: any) {
                 console.warn('[KIN CORE] Fast-path /btw model invocation fallback:', err?.message);
+              } finally {
+                if (timeoutId) {
+                  clearTimeout(timeoutId);
+                  timeoutId = null;
+                }
               }
+
+              if (this.db.closed || this.isStopping || !this.workspaceRepo.getChannel(channelId)) return;
 
               if (!answer) {
                 answer = `The quick query "${btwQuery}" could not be completed because the model is currently unavailable or the request timed out. Please check model provider configuration and try again.`;
@@ -670,7 +752,14 @@ export class ChannelController extends BaseController {
                 metadata: { isSideQuery: true, modelUsed },
               });
             }
-          })().catch((err) => console.error('[KIN CORE] /btw fast-path execution error:', err));
+          })()
+            .catch((err) => console.error('[KIN CORE] /btw fast-path execution error:', err))
+            .finally(() => {
+              this.activeBtwAbortControllers.delete(btwAbort);
+              btwAbort.abort('btw_finished');
+              this.inFlightExecutions.delete(btwTask);
+            });
+          this.inFlightExecutions.add(btwTask);
 
           return;
         }
@@ -1536,8 +1625,6 @@ export class ChannelController extends BaseController {
             // Determine active step for execution directive
             const activeStep = phaseSteps[0];
 
-            const planDirectiveText = `[PLAN EXECUTION DIRECTIVE]: Begin executing Phase 1: "${activeStep}" for objective "${objective}". Review requirements, execute tasks, and coordinate deliverables.`;
-
             // Trigger autonomous execution of Phase 1 milestone wired to active task with authentic LLM formulation
             const executionDirective = {
               id: `msg-plan-exec-${now}`,
@@ -1877,14 +1964,9 @@ export class ChannelController extends BaseController {
               const attachMatch = target.match(/\[📎\s*([^\]]+)\]/);
               if (attachMatch) {
                 const rawName = attachMatch[1].trim();
-                const project = this.workspaceRepo.getProject(targetProjectId);
-                const uploadsDir = path.join(project?.repoPath || process.cwd(), '.kin', 'uploads');
-                if (fs.existsSync(uploadsDir)) {
-                  const files = fs.readdirSync(uploadsDir);
-                  const matchedFile = files.find((f) => f === rawName || f.endsWith(`-${rawName}`) || f.includes(rawName));
-                  if (matchedFile) {
-                    target = path.join(uploadsDir, matchedFile);
-                  }
+                const resolvedAttach = this.resolveUploadedAttachmentPath(targetProjectId, rawName);
+                if (resolvedAttach) {
+                  target = resolvedAttach;
                 }
               }
 
@@ -2496,6 +2578,7 @@ Format strictly as JSON:
                   temperature: 0.3,
                   maxTokens: 1024,
                   signal: AbortSignal.timeout(3000),
+                  callerAgentId: 'system',
                 });
                 const rawJson = (modelRes.content || '').replace(/^```json\s*|\s*```$/gi, '').trim();
                 const match = rawJson.match(/\[\s*\{[\s\S]*\}\s*\]/);
@@ -2635,7 +2718,16 @@ Format strictly as JSON:
               content: summary,
               productivityScore: 100,
             });
-            this.broadcastEvent('channel:message', { message: reply, channelId });
+            this.broadcastEvent('message:created', {
+              id: reply.id,
+              channelId: reply.channelId,
+              senderId: reply.senderId,
+              senderName: boss.displayName.replace(/^@/, ''),
+              senderType: 'agent',
+              content: reply.content,
+              createdAt: reply.createdAt,
+              productivityScore: reply.productivityScore,
+            });
           }
           return;
         }

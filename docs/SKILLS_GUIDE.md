@@ -99,17 +99,26 @@ To import a skill directory from local disk or repository:
 /skills import ./path/to/custom-skill-folder
 ```
 
+### Deleting a Skill
+```text
+/skills delete <idOrName>
+```
+*(Alias: `/skills remove <idOrName>`.)*
+
 ### API Endpoints
 You can manage skills programmatically via KIN's REST API:
 - `GET /api/skills` — List all registered skills.
 - `POST /api/skills` — Register a new skill.
-- `PUT /api/skills/:id` — Update or enable/disable a skill.
+- `PATCH` / `PUT /api/skills/:id` — Update or enable/disable a skill.
 - `DELETE /api/skills/:id` — Remove a skill from the database.
+- `POST /api/skills/import` — Import a skill package or JSON bundle.
+- `GET /api/skills/:id/export` & `GET /api/skills/export-all` — Export skill definitions.
+- `GET /api/skills/:id/versions` & `POST /api/skills/:id/rollback` — Inspect or rollback skill revisions.
 
 ---
 
 ## 5. Security & Isolation Considerations
-- **Execution Trust**: Handlers execute with the same privileges as the KIN daemon. Never import untrusted skill bundles without reviewing their source code and tool requirements.
+- **Execution Trust**: Skill and custom tool handlers execute inside an isolated QuickJS-WASM worker sandbox (`worker_quickjs.ts`) with memory/timeout limits and no Node `require()` access, though imported skills can instruct agents to invoke granted tools and should be reviewed before import.
 - **Capability Scoping**: Skills only gain access to tools explicitly declared in `required_tools` and permitted by the agent's definition and the active project security policy.
 
 ---
@@ -144,7 +153,7 @@ Agents invoke `create_tool` through `ToolGateway`:
     },
     "required": ["data"]
   },
-  "code": "const crypto = require('crypto');\nmodule.exports = async function(args) {\n  return { hash: crypto.createHash('sha256').update(args.data).digest('hex') };\n};",
+  "handlerCode": "module.exports = async function(args) {\n  const text = String(args.data || '');\n  return { length: text.length, byteLength: Buffer.from(text).byteLength };\n};",
   "forceCreation": false
 }
 ```

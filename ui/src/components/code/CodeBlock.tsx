@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Copy, Check, Terminal, FileCode, CheckCircle2, AlertTriangle, Play, ShieldAlert, Hash } from 'lucide-react';
 import { useKinStore } from '../../store/kinStore.js';
 
@@ -123,9 +123,14 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
     /rm\s+-rf|git\s+reset\s+--hard|format\s+|del\s+\/s|drop\s+database|mkfs/i.test(code);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   const handleExecute = async () => {
@@ -150,23 +155,23 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
     }
   };
 
-  const tokens = tokenize(code, language);
-  const lines = code.split('\n');
+  const tokens = useMemo(() => tokenize(code, language), [code, language]);
+  const lines = useMemo(() => code.split('\n'), [code]);
 
   return (
     <div className="my-3 rounded-xl border border-kin-border bg-kin-surface/95 overflow-hidden shadow-xs transition-colors">
       {/* Header Bar */}
       <div className="flex items-center justify-between px-3.5 py-1.5 bg-kin-card/80 border-b border-kin-border text-[11px] font-mono select-none">
-        <div className="flex items-center space-x-2 text-slate-600 dark:text-slate-300">
+        <div className="flex items-center space-x-2 text-kin-muted">
           {isShellCommand ? (
             <Terminal className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
           ) : (
             <FileCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
           )}
-          <span className="font-semibold uppercase text-[10px] tracking-wider text-slate-700 dark:text-slate-200">
+          <span className="font-semibold uppercase text-[10px] tracking-wider text-kin-text">
             {language || 'text'}
           </span>
-          <span className="text-[10px] text-slate-400 dark:text-slate-500 font-sans">
+          <span className="text-[10px] text-kin-subtle font-sans">
             ({lines.length} {lines.length === 1 ? 'line' : 'lines'})
           </span>
         </div>
@@ -178,8 +183,8 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
             onClick={() => setShowLineNumbers(!showLineNumbers)}
             className={`p-1 rounded text-[10px] font-mono transition ${
               showLineNumbers
-                ? 'bg-slate-200 dark:bg-kin-card text-slate-800 dark:text-slate-200'
-                : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                ? 'bg-kin-surface text-kin-text border border-kin-border'
+                : 'text-kin-subtle hover:text-kin-text'
             }`}
             title="Toggle Line Numbers"
           >
@@ -214,7 +219,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
           <button
             type="button"
             onClick={handleCopy}
-            className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 dark:bg-kin-card dark:hover:bg-kin-cardHover text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-kin-border text-[10px] font-medium transition cursor-pointer flex items-center space-x-1"
+            className="px-2 py-0.5 rounded bg-kin-surface hover:bg-kin-cardHover text-kin-text border border-kin-border text-[10px] font-medium transition cursor-pointer flex items-center space-x-1"
             title="Copy code to clipboard"
           >
             {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
@@ -226,27 +231,27 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
       {/* Code Area with Syntax Tokens */}
       <div className="flex overflow-x-auto text-[11px] font-mono leading-relaxed select-text p-3">
         {showLineNumbers && (
-          <div className="select-none text-slate-400 dark:text-slate-600 text-right pr-3.5 border-r border-slate-200 dark:border-kin-border/40 font-mono shrink-0">
+          <div className="select-none text-kin-subtle text-right pr-3.5 border-r border-kin-border/40 font-mono shrink-0">
             {lines.map((_, idx) => (
               <div key={idx}>{idx + 1}</div>
             ))}
           </div>
         )}
-        <div className="pl-3.5 whitespace-pre flex-1 font-mono text-slate-800 dark:text-[#e6edf3]">
+        <div className="pl-3.5 whitespace-pre flex-1 font-mono text-kin-text">
           {tokens.map((token, idx) => {
             let colorClass = '';
             if (token.type === 'keyword') {
-              colorClass = 'text-purple-600 dark:text-[#ff7b72] font-semibold';
+              colorClass = 'text-purple-600 dark:text-rose-400 font-semibold';
             } else if (token.type === 'string') {
-              colorClass = 'text-emerald-600 dark:text-[#a5d6ff]';
+              colorClass = 'text-emerald-600 dark:text-sky-300';
             } else if (token.type === 'comment') {
-              colorClass = 'text-slate-400 dark:text-[#8b949e] italic';
+              colorClass = 'text-kin-muted italic';
             } else if (token.type === 'number') {
-              colorClass = 'text-amber-600 dark:text-[#79c0ff]';
+              colorClass = 'text-amber-600 dark:text-sky-400';
             } else if (token.type === 'function') {
-              colorClass = 'text-blue-600 dark:text-[#d2a8ff]';
+              colorClass = 'text-blue-600 dark:text-purple-400';
             } else if (token.type === 'punctuation') {
-              colorClass = 'text-slate-500 dark:text-[#c9d1d9]';
+              colorClass = 'text-kin-muted';
             }
             return (
               <span key={idx} className={colorClass}>
@@ -264,16 +269,16 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
         >
-          <div className="w-full max-w-lg bg-white dark:bg-[#161b22] border border-slate-300 dark:border-kin-border rounded-xl shadow-2xl p-5 space-y-4">
-            <div className="flex items-center space-x-2.5 pb-2 border-b border-slate-200 dark:border-kin-border">
+          <div className="w-full max-w-lg bg-kin-surface border border-kin-border rounded-xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-center space-x-2.5 pb-2 border-b border-kin-border">
               <div className="p-2 rounded-lg bg-cyan-100 dark:bg-cyan-950/60 text-cyan-600 dark:text-cyan-400">
                 <Terminal className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                <h3 className="text-sm font-semibold text-kin-text">
                   Terminal Command Execution Preview
                 </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-kin-muted">
                   Review parameters before dispatching to the host terminal session
                 </p>
               </div>
@@ -281,16 +286,16 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
 
             {/* Target Path */}
             <div className="space-y-1 text-xs">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">Target Working Directory:</span>
-              <div className="p-2 rounded bg-slate-100 dark:bg-[#0d1117] border border-slate-200 dark:border-kin-border font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
+              <span className="font-semibold text-kin-text">Target Working Directory:</span>
+              <div className="p-2 rounded bg-kin-card border border-kin-border font-mono text-[11px] text-kin-text break-all">
                 {activeProject?.repoPath || 'Workspace Root (Jail Directory)'}
               </div>
             </div>
 
             {/* Command preview */}
             <div className="space-y-1 text-xs">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">Command:</span>
-              <pre className="p-2.5 rounded bg-slate-100 dark:bg-[#0d1117] border border-slate-200 dark:border-kin-border font-mono text-[11px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all">
+              <span className="font-semibold text-kin-text">Command:</span>
+              <pre className="p-2.5 rounded bg-kin-card border border-kin-border font-mono text-[11px] text-kin-text whitespace-pre-wrap break-all">
                 {code}
               </pre>
             </div>
@@ -309,11 +314,11 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language = '', code }) => 
             )}
 
             {/* Actions */}
-            <div className="flex items-center justify-end space-x-2.5 pt-2 border-t border-slate-200 dark:border-kin-border">
+            <div className="flex items-center justify-end space-x-2.5 pt-2 border-t border-kin-border">
               <button
                 type="button"
                 onClick={() => setShowPreviewModal(false)}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-kin-border text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-kin-card transition"
+                className="px-3 py-1.5 rounded-lg border border-kin-border text-xs text-kin-muted hover:text-kin-text hover:bg-kin-card transition"
               >
                 Cancel
               </button>

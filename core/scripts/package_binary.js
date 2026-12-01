@@ -52,6 +52,7 @@ try {
 
 const nativeTriple = rustcHost || targetTriple;
 const tauriBinaryNames = new Set([
+  `kin-core${binaryExt}`,
   `kin-core-${nativeTriple}${binaryExt}`,
   `kin-core-${targetTriple}${binaryExt}`,
 ]);
@@ -59,6 +60,25 @@ const coreBinaryNames = new Set([
   `kin-core${binaryExt}`,
   `kin-core-${nativeTriple}${binaryExt}`,
 ]);
+
+function pruneStaleBinaries(dir, allowedNames) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!entry.name.startsWith('kin-core')) continue;
+    if (allowedNames.has(entry.name)) continue;
+    const stalePath = path.join(dir, entry.name);
+    try {
+      fs.unlinkSync(stalePath);
+      console.log(`[KIN PACKAGE] Pruned stale sidecar binary: ${stalePath}`);
+    } catch (err) {
+      console.warn(`[KIN PACKAGE] Could not prune stale binary ${entry.name}:`, err.message);
+    }
+  }
+}
+
+pruneStaleBinaries(tauriBinariesDir, tauriBinaryNames);
+pruneStaleBinaries(coreBinariesDir, coreBinaryNames);
 
 console.log(`[KIN PACKAGE] Target binary variants:`, {
   tauri: Array.from(tauriBinaryNames),

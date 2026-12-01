@@ -28,7 +28,7 @@ If you encounter unexpected behavior:
   - *Windows*: `netstat -ano | findstr :54321` and terminate the conflicting PID with `taskkill /F /PID <pid>`.
   - *macOS/Linux*: `lsof -i :54321` and `kill -9 <pid>`.
   - Alternatively, launch on a custom port: `KIN_PORT=54322 npm run daemon --workspace=core`.
-- **IPC Token Mismatch**: If `KIN_IPC_TOKEN` was set on the daemon but not provided to the UI, the frontend will receive HTTP 401 Unauthorized. Ensure your environment variables match or reload the UI so it receives the negotiated session token.
+- **IPC Token Mismatch**: Loopback IPC authentication uses the token persisted on disk at `<dataDir>/ipc_auth.token` (or `<dataDir>/.kin/ipc_auth.token`, rather than an environment variable). If the frontend receives HTTP 401 Unauthorized because the token is stale or mismatched, restart the daemon/UI or reload the UI so it reads the active `<dataDir>/ipc_auth.token`.
 
 ---
 

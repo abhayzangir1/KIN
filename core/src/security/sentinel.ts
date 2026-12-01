@@ -7,7 +7,6 @@
 import { AutonomyMode, RiskLevel } from '../domain/types.js';
 import { PolicyEngine, ActionEvaluationRequest, PolicyEvaluationResult } from '../policy/policy_engine.js';
 import { SecretBroker } from './secret_broker.js';
-import { EventLedger } from './event_ledger.js';
 import * as crypto from 'node:crypto';
 
 function canonicalJson(obj: any): string {

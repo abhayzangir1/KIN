@@ -29,9 +29,14 @@ export const ThinkingAccordion: React.FC<ThinkingAccordionProps> = ({
   // When streaming finishes, keep the final duration visible
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(thinking);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(thinking)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   if (!thinking && !isStreaming) return null;
@@ -42,19 +47,19 @@ export const ThinkingAccordion: React.FC<ThinkingAccordionProps> = ({
       <button
         type="button"
         onClick={() => setIsExpanded(!isExpanded)}
-        className="w-full px-3.5 py-2 flex items-center justify-between bg-kin-card/80 hover:bg-kin-cardHover text-indigo-400 font-mono text-[11px] transition cursor-pointer select-none"
+        className="w-full px-3.5 py-2 flex items-center justify-between bg-kin-card/80 hover:bg-kin-cardHover text-indigo-600 dark:text-indigo-400 font-mono text-[11px] transition cursor-pointer select-none"
       >
         <div className="flex items-center space-x-2">
           <div className="relative">
-            <Brain className={`w-3.5 h-3.5 text-indigo-400 ${isStreaming ? 'animate-pulse' : ''}`} />
+            <Brain className={`w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 ${isStreaming ? 'animate-pulse' : ''}`} />
             {isStreaming && (
               <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-cyan-400 rounded-full animate-ping" />
             )}
           </div>
-          <span className="font-semibold text-white">
+          <span className="font-semibold text-kin-text">
             {isStreaming ? 'Reasoning Engine Active' : 'Internal Chain-of-Thought'}
           </span>
-          <span className="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] border border-indigo-800/40">
+          <span className="px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] border border-indigo-500/30">
             {isStreaming ? `${elapsedSeconds}s thinking...` : 'Complete'}
           </span>
         </div>
@@ -64,10 +69,10 @@ export const ThinkingAccordion: React.FC<ThinkingAccordionProps> = ({
             <button
               type="button"
               onClick={handleCopy}
-              className="px-1.5 py-0.5 rounded hover:bg-indigo-900/40 text-indigo-300 text-[10px] flex items-center space-x-1"
+              className="px-1.5 py-0.5 rounded hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-[10px] flex items-center space-x-1"
               title="Copy reasoning trace"
             >
-              {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
           )}

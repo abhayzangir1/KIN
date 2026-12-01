@@ -20,7 +20,7 @@ trigger_patterns:
 
 # Research Analyzer Skill
 
-> Example only. The included implementation returns fixed “verified” findings without fetching or analyzing a source. Do not present its output as research evidence.
+> Example only. The included implementation returns a scaffold placeholder payload (`status: 'scaffold'`, `isSampleScaffold: true`, and sample strings prompting connection to browser/model tools) without fetching or analyzing a source. Do not present its output as research evidence.
 
 This skill guides specialist agents through systematic web research, specification extraction, and executive synthesis.
 

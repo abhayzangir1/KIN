@@ -14,13 +14,22 @@ const moduleDir = typeof import.meta !== 'undefined' && (import.meta as any)?.ur
   : (typeof __dirname !== 'undefined' ? __dirname : process.cwd());
 
 // Automatically load .env if available
-const envCandidates = [
-  path.resolve(process.cwd(), '.env'),
-  path.resolve(process.cwd(), '..', '.env'),
-  path.resolve(moduleDir, '../../.env'),
-  path.resolve(moduleDir, '../.env'),
-  path.resolve(getDataDirectory(), '.env'),
-];
+const dataDirEnv = path.resolve(getDataDirectory(), '.env');
+const envCandidates = process.env.KIN_DATA_DIR
+  ? [
+      dataDirEnv,
+      path.resolve(process.cwd(), '.env'),
+      path.resolve(process.cwd(), '..', '.env'),
+      path.resolve(moduleDir, '../../.env'),
+      path.resolve(moduleDir, '../.env'),
+    ]
+  : [
+      path.resolve(process.cwd(), '.env'),
+      path.resolve(process.cwd(), '..', '.env'),
+      path.resolve(moduleDir, '../../.env'),
+      path.resolve(moduleDir, '../.env'),
+      dataDirEnv,
+    ];
 for (const envPath of envCandidates) {
   if (fs.existsSync(envPath)) {
     try {
@@ -96,7 +105,7 @@ server.start().then((actualPort) => {
     if (fs.existsSync(tp)) {
       const tok = fs.readFileSync(tp, 'utf8').trim();
       if (tok) {
-        console.log(`[KIN CORE] Browser UI (authenticated): http://127.0.0.1:${actualPort}/?token=${tok}`);
+        console.log(`[KIN CORE] Browser UI (authenticated): http://127.0.0.1:${actualPort} (authenticated via ${path.basename(tp)})`);
         break;
       }
     }

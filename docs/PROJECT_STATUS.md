@@ -1,6 +1,6 @@
 # KIN Project Status & Verification Audit
 
-**Updated:** 2026-11-25  
+**Updated:** 2026-11-29  
 **Scope:** Source-level inventory and live runtime verification report of this repository.
 
 ---
@@ -31,7 +31,7 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 ### 2. Hybrid Model Gateway & Instant Switching
 - **Local Ollama Integration**: Auto-detects local Ollama on port `11434` (`gemma4:e2b`, `qwen2.5-coder:3b`, `nomic-embed-text`) with zero API costs.
 - **NVIDIA NIM Enterprise Cloud**: Full environment key support for `NVIDIA_NIM_API_KEY`, supporting Nemotron, Llama 3.1/3.3 (70B & 8B), and DeepSeek R1 models with reasoning token streaming and automated 429 exponential backoff (`core/test/nvidia_nim_provider.test.ts`, 9/9 passed).
-- **OpenRouter & Cloud BYOK**: Live discovery querying 470+ cloud models with dedicated **Free Tier** filtering (`nvidia/nemotron-3.5-lightning:free`, `liquid/lfm-2.5-2.6b:free`, `dots-studio/dots-3-note-preview:free`).
+- **OpenRouter & Cloud BYOK**: Live model catalog discovery with dedicated **Free Tier** filtering (`nvidia/nemotron-3.5-lightning:free`, `liquid/lfm-2.5-2.6b:free`, `dots-studio/dots-3-note-preview:free`).
 - **Instant Auto-Persistence**: Selecting any model in Agent Inspector or Swarm Map updates `agent_identities.active_model_id` in SQLite immediately with visual Saved feedback.
 
 ### 3. Autonomous Quota Guard & Recovery
@@ -46,7 +46,7 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 - **Browser Automation**: Full Puppeteer Chromium controller (`GET /api/browser/status`, `POST /api/browser/navigate`, `POST /api/browser/act`, `POST /api/browser/inspect`, `POST /api/browser/screenshot`, `POST /api/browser/close`) with SSRF metadata blocking.
 
 ### 5. Production Packaging & Embedded Web Serving
-- **Node SEA Desktop Sidecar**: Single-executable binary packaging via Node Single Executable Applications (`package_binary.js`), embedding current SQLite schemas and migrations into `src-tauri/binaries/kin-core.exe`.
+- **Node SEA Desktop Sidecar**: Single-executable binary packaging via Node Single Executable Applications (`core/scripts/package_binary.js`), embedding current SQLite schemas, `worker_quickjs.cjs`, and `ui/dist/**` into `src-tauri/binaries/kin-core-<target-triple><ext>` (and `kin-core<ext>`) as well as `core/binaries/`.
 - **Embedded Web Serving**: `CoreServer` directly serves pre-compiled `ui/dist` assets on `http://127.0.0.1:54321` with SPA routing and cache headers, allowing zero-dependency production web deployment without Vite dev server.
 - **Frontend Connection Resilience**: Live connection health banner and automatic exponential backoff retry in `App.tsx` and `kinStore.ts` gracefully recover UI state whenever backend restarts.
 
@@ -67,10 +67,9 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 ## 🧪 Verification & Test Results
 
 ### Automated Test Suite
-- **Core Test Suite (`npm test --workspace=core`)**:
-  - **91 Core Test Files**: All 91 passed deterministically without regressions.
-  - **1,264 Core Tests (+ UI Suite)**: 1,264 core tests + 3 UI tests passing (0 failed, 0 skipped, 0 regressions).
-  - Full regression coverage spans all production layers: cold boot, health telemetry, static asset serving, task lease contention, message ingestion fencing, atomic CAS approval gates, SHA-256 EventLedger cryptographic integrity, NVIDIA NIM streaming backoff, Workspace Trust quarantine, QuickJS-WASM sandboxing, and MCP 2026-07-28 runtime validation.
+- **Monorepo Vitest Suite (`npm test`)**:
+  - **94 Core Test Files (`1,355` core tests passed)** and **5 UI Test Files (`32` UI tests passed)** = **`1,387` JS/TS tests passed** (0 failed, 0 skipped).
+  - Full regression coverage spans all production layers: cold boot, health telemetry, static asset serving (`X-Content-Type-Options: nosniff` + `Vary: Origin`), default-deny cloud egress (`masterEgressEnabled: false`), task lease contention, message ingestion fencing, atomic CAS approval gates, SHA-256 EventLedger cryptographic integrity, NVIDIA NIM streaming backoff, Workspace Trust quarantine, QuickJS-WASM sandboxing, and MCP runtime validation.
   - Zero mock data or synthetic score facades: dynamic rubric evaluation from database records, authentic credential-gated model discovery, and centralized fallback model configuration (`DEFAULT_FALLBACK_MODEL_ID`).
   - Cross-project DAG isolation: child task advancement strictly queries parent goal project identity and origin channel.
   - `tool_engine_adversarial.test.ts` explicitly verifies:
@@ -86,18 +85,18 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
   - Test suites utilize isolated temporary directories in the system temp directory to prevent any dirty git working tree artifacts.
 
 ### Native Desktop & Production Builds
-- `cargo test --manifest-path src-tauri/Cargo.toml`: Succeeded (15/15 tests passed).
+- `cargo test --manifest-path src-tauri/Cargo.toml`: Succeeded (`60/60` tests passed across `src/lib.rs`, `src/main.rs`, `ipc_adversarial.rs`, `jail_adversarial.rs`, `supervisor_adversarial.rs`, and `window_state_adversarial.rs`).
 - `cargo check --manifest-path src-tauri/Cargo.toml`: Succeeded with 0 warnings/errors.
 - `npm run typecheck`: Succeeded with zero diagnostic errors across `@kin/core` and `@kin/ui`.
-- `npm run build`: Succeeded with zero errors (1,964 Vite modules transformed into production assets).
-- `npm run build:binary`: Succeeded, producing native sidecar binary `binaries/kin-core.exe`.
+- `npm run build`: Succeeded with zero errors (Vite production bundle + TypeScript core compilation).
+- `npm run build:binary` (`node core/scripts/package_binary.js`): Succeeded, producing `src-tauri/binaries/kin-core-<target-triple><ext>`, `src-tauri/binaries/kin-core<ext>`, and matching `core/binaries/` artifacts plus `schema.sql`.
 
 ### Multi-Platform CI/CD & Packaging
-- `.github/workflows/ci.yml`: Automated quality gates across Windows, Ubuntu, and macOS.
-- `.github/workflows/release.yml`: Automated packaging producing NSIS `.exe`, WiX `.msi`, `.AppImage`, `.deb`, and `.dmg` bundles with cryptographic `SHA256SUMS.txt`.
+- `.github/workflows/ci.yml`: Automated 6-gate quality pipeline across Windows, Ubuntu, and macOS (running `npm test` for both `@kin/core` and `@kin/ui`, `cargo test`, and isolated Gate 6 SEA binary health + `/` `nosniff` verification).
+- `.github/workflows/release.yml`: Automated packaging via `tauri-apps/tauri-action@v0` producing Windows NSIS `.exe` / WiX `.msi`, macOS Apple Silicon `aarch64.dmg`, and Linux `amd64` / `arm64` `.AppImage` / `.deb` bundles with cryptographic `SHA256SUMS.txt`.
 - Native one-click installers: `scripts/install.ps1` (Windows), `scripts/install.sh` (Linux), `scripts/install-mac.sh` (macOS).
 
-### Live Runtime Verification in `D:\testkin`
-- Successfully deployed and executed live agent turns strictly inside `D:\testkin` (isolated from KIN monorepo).
-- Verified `@Boss` intake, active model acknowledgement (`nvidia/nemotron-3.5-lightning:free`), and structured test plan generation.
+### Live Runtime Verification (Isolated External Workspace)
+- Deployed and executed live agent turns in an isolated temporary workspace outside the KIN monorepo, plus isolated `%TEMP%` Node SEA smoke checks (`KIN_DB_PATH=:memory:`, `KIN_PORT=54399`) verifying `GET /api/health` (`200`) and `GET /` (`200` + `X-Content-Type-Options: nosniff`).
+- Verified `@Boss` intake, model assignment, and structured plan/task generation.
 - Real-time DOM inspection and high-DPI screenshot verification across Workbench, Swarm Map, Settings Modal, Agent Inspector, ADR Register, and Desktop Control.

@@ -44,7 +44,7 @@ export class DynamicHiringService {
     params: Record<string, any>,
     context: HiringExecutionContext,
     db?: KinDatabase,
-    agentRepo?: AgentRepository
+    _agentRepo?: AgentRepository
   ): HiringProposal {
     const rawName = params.displayName || params.name || params.agentName || params.roleTitle;
     const role = params.roleTitle || params.role || 'Specialist';
@@ -69,7 +69,7 @@ export class DynamicHiringService {
     }
 
     // 2. Resolve caller model or fallbacks
-    const resolvedModel = this.resolveModel(params, context, db, agentRepo);
+    const resolvedModel = this.resolveModel(params, context, db);
 
     // 3. Attenuation: A hired agent cannot possess capabilities exceeding their hiring agent
     const capabilities = this.attenuateCapabilities(params.capabilities, context.agentId, db);
@@ -106,145 +106,148 @@ export class DynamicHiringService {
     proposal: HiringProposal,
     context: HiringExecutionContext,
     db: KinDatabase,
-    agentRepo?: AgentRepository
+    _agentRepo?: AgentRepository
   ): any {
     const projectId = context.projectId || 'proj-kin';
     const now = Date.now();
-    const primaryChannelId = proposal.channelIds[0] || context.channelId || 'chan-general';
 
-    // Verify parent agent if present
-    let verifiedParentId: string | null = null;
-    if (proposal.parentAgentId) {
-      const parentRow = db.queryOne<{ id: string }>(
-        'SELECT id FROM agent_identities WHERE id = ?',
-        proposal.parentAgentId
-      );
-      if (parentRow) {
-        verifiedParentId = proposal.parentAgentId;
+    const { agentId, verifiedParentId } = db.transactionSync(() => {
+      // Verify parent agent if present
+      let resolvedParentId: string | null = null;
+      if (proposal.parentAgentId) {
+        const parentRow = db.queryOne<{ id: string }>(
+          'SELECT id FROM agent_identities WHERE id = ?',
+          proposal.parentAgentId
+        );
+        if (parentRow) {
+          resolvedParentId = proposal.parentAgentId;
+        }
       }
-    }
 
-    // Check project capacity limit for non-ephemeral specialists
-    if (!proposal.isEphemeral) {
-      const countRow = db.queryOne<{ count: number }>(
-        'SELECT COUNT(*) as count FROM agent_identities WHERE project_id = ? AND is_ephemeral = 0',
-        projectId
-      );
-      if (countRow && countRow.count >= this.MAX_PROJECT_SPECIALISTS) {
-        throw new Error(`Specialist capacity limit reached for project '${projectId}' (limit: ${this.MAX_PROJECT_SPECIALISTS}).`);
+      // Check project capacity limit for non-ephemeral specialists
+      if (!proposal.isEphemeral) {
+        const countRow = db.queryOne<{ count: number }>(
+          'SELECT COUNT(*) as count FROM agent_identities WHERE project_id = ? AND is_ephemeral = 0',
+          projectId
+        );
+        if (countRow && countRow.count >= this.MAX_PROJECT_SPECIALISTS) {
+          throw new Error(`Specialist capacity limit reached for project '${projectId}' (limit: ${this.MAX_PROJECT_SPECIALISTS}).`);
+        }
       }
-    }
 
-    // Check for existing identity
-    const existing = db.queryOne<{
-      id: string;
-      definition_id: string;
-      display_name: string;
-      active_model_id: string;
-      parent_agent_id: string | null;
-    }>(
-      `SELECT id, definition_id, display_name, active_model_id, parent_agent_id FROM agent_identities 
-       WHERE project_id = ? AND display_name = ? COLLATE NOCASE`,
-      projectId,
-      proposal.displayName
-    );
+      // Check for existing identity
+      const existing = db.queryOne<{
+        id: string;
+        definition_id: string;
+        display_name: string;
+        active_model_id: string;
+        parent_agent_id: string | null;
+      }>(
+        `SELECT id, definition_id, display_name, active_model_id, parent_agent_id FROM agent_identities 
+         WHERE project_id = ? AND display_name = ? COLLATE NOCASE`,
+        projectId,
+        proposal.displayName
+      );
 
-    let agentId = existing?.id || `agent-${now}-${crypto.randomBytes(3).toString('hex')}`;
-    let defId = existing?.definition_id || `def-${now}-${crypto.randomBytes(3).toString('hex')}`;
+      const resolvedAgentId = existing?.id || `agent-${now}-${crypto.randomBytes(3).toString('hex')}`;
+      const defId = existing?.definition_id || `def-${now}-${crypto.randomBytes(3).toString('hex')}`;
 
-    if (existing) {
-      if (verifiedParentId && !existing.parent_agent_id) {
+      if (existing) {
+        if (resolvedParentId && !existing.parent_agent_id) {
+          db.execute(
+            'UPDATE agent_identities SET parent_agent_id = ?, updated_at = ? WHERE id = ?',
+            resolvedParentId,
+            now,
+            resolvedAgentId
+          );
+        }
+        for (const chId of proposal.channelIds) {
+          db.execute(
+            `INSERT OR IGNORE INTO channel_members (channel_id, agent_id, joined_at) VALUES (?, ?, ?)`,
+            chId,
+            resolvedAgentId,
+            now
+          );
+        }
+      } else {
+        // Ensure workspace and project records exist
         db.execute(
-          'UPDATE agent_identities SET parent_agent_id = ?, updated_at = ? WHERE id = ?',
-          verifiedParentId,
+          `INSERT OR IGNORE INTO workspaces (id, name, root_path, default_autonomy_mode, created_at, updated_at)
+           VALUES (?, ?, ?, 'AUTO', ?, ?)`,
+          'ws-default',
+          'Default Workspace',
+          context.worktreeRoot || '.',
           now,
-          agentId
-        );
-      }
-      for (const chId of proposal.channelIds) {
-        db.execute(
-          `INSERT OR IGNORE INTO channel_members (channel_id, agent_id, joined_at) VALUES (?, ?, ?)`,
-          chId,
-          agentId,
           now
         );
-      }
-    } else {
-      // Ensure workspace and project records exist
-      db.execute(
-        `INSERT OR IGNORE INTO workspaces (id, name, root_path, default_autonomy_mode, created_at, updated_at)
-         VALUES (?, ?, ?, 'AUTO', ?, ?)`,
-        'ws-default',
-        'Default Workspace',
-        context.worktreeRoot || '.',
-        now,
-        now
-      );
-      db.execute(
-        `INSERT OR IGNORE INTO projects (id, workspace_id, name, repo_path, settings_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, '{}', ?, ?)`,
-        projectId,
-        'ws-default',
-        projectId,
-        context.worktreeRoot || '.',
-        now,
-        now
-      );
-
-      for (const chId of proposal.channelIds) {
         db.execute(
-          `INSERT OR IGNORE INTO channels (id, project_id, name, is_private, created_at)
-           VALUES (?, ?, ?, 0, ?)`,
-          chId,
+          `INSERT OR IGNORE INTO projects (id, workspace_id, name, repo_path, settings_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, '{}', ?, ?)`,
           projectId,
-          chId.replace(/^chan-/, ''),
+          'ws-default',
+          projectId,
+          context.worktreeRoot || '.',
+          now,
           now
         );
-      }
 
-      db.execute(
-        `INSERT INTO agent_definitions (id, name, role, system_prompt, default_model_id, domain_authority_json, capabilities_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        defId,
-        proposal.displayName.replace(/^@/, ''),
-        proposal.roleTitle,
-        proposal.systemPrompt,
-        proposal.suggestedModel,
-        JSON.stringify(proposal.domainAuthority),
-        JSON.stringify(proposal.capabilities),
-        now
-      );
+        for (const chId of proposal.channelIds) {
+          db.execute(
+            `INSERT OR IGNORE INTO channels (id, project_id, name, is_private, created_at)
+             VALUES (?, ?, ?, 0, ?)`,
+            chId,
+            projectId,
+            chId.replace(/^chan-/, ''),
+            now
+          );
+        }
 
-      const projRow = db.queryOne<{ workspace_id: string }>(
-        'SELECT workspace_id FROM projects WHERE id = ?',
-        projectId
-      );
-      const effectiveWsId = projRow?.workspace_id || 'ws-default';
-
-      db.execute(
-        `INSERT INTO agent_identities (id, workspace_id, project_id, definition_id, parent_agent_id, display_name, active_model_id, is_orchestrator, is_ephemeral, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-        agentId,
-        effectiveWsId,
-        projectId,
-        defId,
-        verifiedParentId,
-        proposal.displayName,
-        proposal.suggestedModel,
-        proposal.isEphemeral ? 1 : 0,
-        now,
-        now
-      );
-
-      for (const chId of proposal.channelIds) {
         db.execute(
-          `INSERT OR IGNORE INTO channel_members (channel_id, agent_id, joined_at) VALUES (?, ?, ?)`,
-          chId,
-          agentId,
+          `INSERT INTO agent_definitions (id, name, role, system_prompt, default_model_id, domain_authority_json, capabilities_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          defId,
+          proposal.displayName.replace(/^@/, ''),
+          proposal.roleTitle,
+          proposal.systemPrompt,
+          proposal.suggestedModel,
+          JSON.stringify(proposal.domainAuthority),
+          JSON.stringify(proposal.capabilities),
           now
         );
+
+        const projRow = db.queryOne<{ workspace_id: string }>(
+          'SELECT workspace_id FROM projects WHERE id = ?',
+          projectId
+        );
+        const effectiveWsId = projRow?.workspace_id || 'ws-default';
+
+        db.execute(
+          `INSERT INTO agent_identities (id, workspace_id, project_id, definition_id, parent_agent_id, display_name, active_model_id, is_orchestrator, is_ephemeral, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+          resolvedAgentId,
+          effectiveWsId,
+          projectId,
+          defId,
+          resolvedParentId,
+          proposal.displayName,
+          proposal.suggestedModel,
+          proposal.isEphemeral ? 1 : 0,
+          now,
+          now
+        );
+
+        for (const chId of proposal.channelIds) {
+          db.execute(
+            `INSERT OR IGNORE INTO channel_members (channel_id, agent_id, joined_at) VALUES (?, ?, ?)`,
+            chId,
+            resolvedAgentId,
+            now
+          );
+        }
       }
-    }
+
+      return { agentId: resolvedAgentId, verifiedParentId: resolvedParentId };
+    });
 
     return {
       id: agentId,
@@ -353,8 +356,7 @@ export class DynamicHiringService {
   private static resolveModel(
     params: Record<string, any>,
     context: HiringExecutionContext,
-    db?: KinDatabase,
-    agentRepo?: AgentRepository
+    db?: KinDatabase
   ): string {
     let callerModelId: string | undefined;
     if (context.agentId && db) {

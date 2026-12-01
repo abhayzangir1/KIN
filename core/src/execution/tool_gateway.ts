@@ -13,7 +13,7 @@ import * as dns from 'node:dns';
 import { v4 as uuidv4 } from 'uuid';
 import { AutonomyMode, RiskLevel, AgentIdentity } from '../domain/types.js';
 import { MemoryRepository } from '../domain/memory_repository.js';
-import { AgentRepository, DEFAULT_FALLBACK_MODEL_ID } from '../domain/agent_repository.js';
+import { AgentRepository } from '../domain/agent_repository.js';
 import { DesktopController } from '../computer/desktop_controller.js';
 import { BrowserController, WebStepAction } from '../browser/browser_controller.js';
 import { FinancialSafetyShield } from '../policy/financial_safety.js';
@@ -31,10 +31,17 @@ import { Sentinel } from '../security/sentinel.js';
 import { HookRegistry } from '../policy/hook_registry.js';
 import { SecretBroker } from '../security/secret_broker.js';
 import { ExecutionNodeRouter, ExecutionNodeInfo } from './execution_node.js';
-import { EventLedger } from '../security/event_ledger.js';
 import { OutputSpiller } from '../context/output_spiller.js';
 import { DynamicHiringService, HiringProposal } from '../kernel/dynamic_hiring.js';
 import { parseUnifiedDiff } from '../domain/diff_parser.js';
+import { assertEgressAllowed, type EgressConsentSettings } from '../security/egress_policy.js';
+import {
+  decodeIpv6Mapped as sharedDecodeIpv6Mapped,
+  isMetadataServiceHost as sharedIsMetadataServiceHost,
+  isPrivateOrLoopbackHost as sharedIsPrivateOrLoopbackHost,
+  normalizeHostname as sharedNormalizeHostname,
+} from '../security/ssrf_guard.js';
+import { getDataDirectory } from '../storage/data_directory.js';
 
 export { DynamicHiringService, HiringProposal };
 
@@ -141,6 +148,8 @@ export class ToolGateway {
   private mcpClient?: McpClientManager;
   private memoryRepo?: MemoryRepository;
   private agentRepo?: AgentRepository;
+  private egressConsentResolver?: () => EgressConsentSettings | undefined;
+  private allowPrivateNetworkInTests: boolean = false;
   private agentHiredCallback?: (agent: any, channelId?: string) => void;
   private directMessageCallback?: (params: {
     senderAgentId: string;
@@ -250,9 +259,13 @@ export class ToolGateway {
     mcpClient?: McpClientManager;
     memoryRepo?: MemoryRepository;
     agentRepo?: AgentRepository;
+    egressConsentResolver?: () => EgressConsentSettings | undefined;
+    allowPrivateNetworkInTests?: boolean;
   }) {
     this.desktopController = options?.desktopController ?? new DesktopController();
-    this.browserController = options?.browserController ?? new BrowserController();
+    this.browserController =
+      options?.browserController ??
+      new BrowserController({ egressConsentResolver: options?.egressConsentResolver });
     this.financialSafety = options?.financialSafety ?? new FinancialSafetyShield();
     this.policyEngine = options?.policyEngine ?? Sentinel.getInstance().getPolicyEngine();
     this.scheduler = options?.scheduler;
@@ -263,6 +276,17 @@ export class ToolGateway {
     this.mcpClient = options?.mcpClient;
     this.memoryRepo = options?.memoryRepo ?? (this.db ? new MemoryRepository(this.db) : undefined);
     this.agentRepo = options?.agentRepo ?? (this.db ? new AgentRepository(this.db) : undefined);
+    this.egressConsentResolver = options?.egressConsentResolver;
+    this.allowPrivateNetworkInTests = Boolean(options?.allowPrivateNetworkInTests);
+  }
+
+  public setEgressConsentResolver(resolver?: () => EgressConsentSettings | undefined): void {
+    this.egressConsentResolver = resolver;
+    this.browserController.setEgressConsentResolver(resolver);
+  }
+
+  public setAllowPrivateNetworkInTests(allow: boolean): void {
+    this.allowPrivateNetworkInTests = Boolean(allow);
   }
 
   public setToolEngine(toolEngine: ToolEngine): void {
@@ -454,7 +478,7 @@ export class ToolGateway {
    * Authoritative specification of all active tools available to the multi-agent workforce.
    * Deterministically exported for compilation into Block 2 of LLM context.
    */
-  public getToolSchemas(): ToolDefinitionSchema[] {
+  public getToolSchemas(projectId?: string): ToolDefinitionSchema[] {
     const schemas: ToolDefinitionSchema[] = [
       {
         name: 'readFile',
@@ -1016,6 +1040,15 @@ export class ToolGateway {
         const activeSkills = this.skillEngine.listSkills('active');
         for (const s of activeSkills) {
           if (s.skillType === 'tool_extension' && s.parameters) {
+            if (this.toolEngine) {
+              const { scoped, foreign } = this.resolveSkillBackingTool(s.name, projectId);
+              if (foreign) {
+                continue;
+              }
+              if (scoped && scoped.status !== 'active') {
+                continue;
+              }
+            }
             schemas.push({
               name: `skill__${s.name.replace(/[^a-zA-Z0-9_]/g, '_')}`,
               description: s.description || s.instructions.slice(0, 200),
@@ -1060,7 +1093,7 @@ export class ToolGateway {
 
     if (this.toolEngine) {
       try {
-        const activeCustomTools = this.toolEngine.listTools(undefined, 'active');
+        const activeCustomTools = this.toolEngine.listTools(projectId, 'active');
         for (const ct of activeCustomTools) {
           const safeName = ct.name.replace(/[^a-zA-Z0-9_]/g, '_');
           schemas.push({
@@ -1079,7 +1112,7 @@ export class ToolGateway {
    * Returns a compact <= 22 base toolset for LLM context efficiency while keeping
    * extended tools discoverable via search_tools and dynamic skill__/mcp__ tools active.
    */
-  public getCompactToolSchemas(): ToolDefinitionSchema[] {
+  public getCompactToolSchemas(projectId?: string): ToolDefinitionSchema[] {
     const CORE_TOOL_NAMES = new Set([
       'readFile',
       'writeFile',
@@ -1104,7 +1137,7 @@ export class ToolGateway {
       'run_workflow',
       'awaitBoardWakeup',
     ]);
-    return this.getToolSchemas().filter(
+    return this.getToolSchemas(projectId).filter(
       (s) => CORE_TOOL_NAMES.has(s.name) || s.name.startsWith('skill__') || s.name.startsWith('mcp__') || s.name.startsWith('custom__')
     );
   }
@@ -1365,60 +1398,57 @@ export class ToolGateway {
     }
   }
 
+  private resolveSkillBackingTool(
+    rawSkillName: string,
+    projectId?: string
+  ): { scoped?: any; foreign?: any; existingSkill?: any } {
+    const existingSkill = this.skillEngine ? this.skillEngine.getSkill(rawSkillName) : undefined;
+    if (!this.toolEngine) {
+      return { existingSkill };
+    }
+    const candidates = new Set<string>([rawSkillName]);
+    if (existingSkill?.name) {
+      candidates.add(existingSkill.name);
+    }
+    if (rawSkillName.includes('_')) {
+      candidates.add(rawSkillName.replace(/_/g, '-'));
+    } else if (rawSkillName.includes('-')) {
+      candidates.add(rawSkillName.replace(/-/g, '_'));
+    }
+
+    for (const cand of candidates) {
+      const scoped = this.toolEngine.getTool(cand, projectId);
+      if (scoped) {
+        return { scoped, existingSkill };
+      }
+    }
+
+    if (projectId) {
+      for (const cand of candidates) {
+        const anyTool = this.toolEngine.getTool(cand);
+        if (anyTool && anyTool.projectId && anyTool.projectId !== projectId) {
+          return { foreign: anyTool, existingSkill };
+        }
+      }
+    }
+
+    return { existingSkill };
+  }
+
   public static normalizeHostname(rawHostname: string): string {
-    return (rawHostname || '').toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    return sharedNormalizeHostname(rawHostname);
   }
 
   public static decodeIpv6Mapped(host: string): string {
-    if (!host.startsWith('::ffff:')) return host;
-    const rem = host.slice(7);
-    if (rem.includes('.')) return rem;
-    const parts = rem.split(':');
-    if (parts.length === 2) {
-      const high = parseInt(parts[0], 16);
-      const low = parseInt(parts[1], 16);
-      if (!isNaN(high) && !isNaN(low)) {
-        return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
-      }
-    }
-    return rem;
+    return sharedDecodeIpv6Mapped(host);
   }
 
   public static isMetadataService(rawHostname: string): boolean {
-    const host = ToolGateway.normalizeHostname(rawHostname);
-    if (!host) return false;
-    if (
-      host === 'metadata' ||
-      host === 'metadata.google.internal' ||
-      host === '169.254.169.254' ||
-      host === '100.100.100.200' ||
-      host === 'fd00:ec2::254'
-    ) {
-      return true;
-    }
-    if (/^169\.254\./.test(host)) return true;
-    if (host.startsWith('::ffff:')) {
-      const decoded = ToolGateway.decodeIpv6Mapped(host);
-      if (/^169\.254\./.test(decoded) || decoded === '100.100.100.200') return true;
-    }
-    return false;
+    return sharedIsMetadataServiceHost(rawHostname);
   }
 
   public static isPrivateOrLoopback(rawHostname: string): boolean {
-    let host = ToolGateway.normalizeHostname(rawHostname);
-    if (!host) return true;
-    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-      return true;
-    }
-    if (host.startsWith('::ffff:')) {
-      host = ToolGateway.decodeIpv6Mapped(host);
-    }
-    if (host === '::1' || host === '::' || /^0\./.test(host) || host === '0.0.0.0') return true;
-    if (/^127\./.test(host)) return true;
-    if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host)) return true;
-    if (/^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./.test(host)) return true;
-    if (/^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host)) return true;
-    return false;
+    return sharedIsPrivateOrLoopbackHost(rawHostname);
   }
 
   public static isSsrfTarget(rawHostname: string): boolean {
@@ -1680,6 +1710,8 @@ export class ToolGateway {
       const cRes = await this.toolEngine.executeCustomTool(rawCustomName, params, {
         runId: context.runId,
         agentId: context.agentId,
+        channelId: context.channelId,
+        projectId: context.projectId,
         worktreeRoot: context.worktreeRoot,
       });
       return {
@@ -1693,12 +1725,34 @@ export class ToolGateway {
     // Dynamic Executable Skill Tool Invocation (skill__<name> or skill_<name>)
     if (toolName.startsWith('skill__') || toolName.startsWith('skill_')) {
       const rawSkillName = toolName.startsWith('skill__') ? toolName.slice(7) : toolName.slice(6);
-      if (this.toolEngine?.getTool(rawSkillName)) {
-        const cRes = await this.toolEngine.executeCustomTool(rawSkillName, params, {
-          runId: context.runId,
-          agentId: context.agentId,
-          worktreeRoot: context.worktreeRoot,
-        });
+      const execContext = {
+        runId: context.runId,
+        agentId: context.agentId,
+        channelId: context.channelId,
+        projectId: context.projectId,
+        worktreeRoot: context.worktreeRoot,
+      };
+      const { scoped: backingTool, foreign: foreignTool, existingSkill } = this.resolveSkillBackingTool(
+        rawSkillName,
+        context.projectId
+      );
+      if (foreignTool) {
+        return {
+          success: false,
+          error: `Skill '${rawSkillName}' is scoped to project '${foreignTool.projectId}' and cannot be executed from project '${context.projectId}'.`,
+          riskLevel: risk,
+        };
+      }
+      if (backingTool) {
+        if (backingTool.status !== 'active') {
+          return {
+            success: false,
+            requiresApproval: backingTool.status === 'candidate',
+            error: `Tool '${backingTool.name}' is currently in '${backingTool.status}' status and cannot be executed without operator approval.`,
+            riskLevel: risk,
+          };
+        }
+        const cRes = await this.toolEngine!.executeCustomTool(backingTool.name, params, execContext);
         return {
           success: cRes.success,
           output: cRes.output as T,
@@ -1709,7 +1763,20 @@ export class ToolGateway {
       if (!this.skillEngine) {
         throw new Error('SkillEngine is not configured in ToolGateway.');
       }
-      const sRes = await this.skillEngine.executeSkill(rawSkillName, params);
+      if (existingSkill && existingSkill.handlerCode && existingSkill.status === 'candidate') {
+        return {
+          success: false,
+          requiresApproval: true,
+          error: `Skill '${existingSkill.name}' is currently in 'candidate' status and cannot be executed without operator approval.`,
+          riskLevel: risk,
+        };
+      }
+      const sRes = await this.skillEngine.executeSkill(rawSkillName, params, {
+        agentId: context.agentId,
+        runId: context.runId,
+        channelId: context.channelId,
+        projectId: context.projectId,
+      });
       return {
         success: sRes.success,
         output: sRes.output as T,
@@ -1733,10 +1800,11 @@ export class ToolGateway {
               handlerCode: params.handlerCode || params.code,
               forceCreation: Boolean(params.forceCreation),
               rationale: params.rationale,
+              projectId: context.projectId,
               agentId: context.agentId,
               runId: context.runId,
             },
-            this.getToolSchemas()
+            this.getToolSchemas(context.projectId)
           );
 
           if (res.status === 'duplicate_advisory') {
@@ -1771,6 +1839,8 @@ export class ToolGateway {
           const cRes = await this.toolEngine.executeCustomTool(targetTool, toolArgs, {
             runId: context.runId,
             agentId: context.agentId,
+            channelId: context.channelId,
+            projectId: context.projectId,
             worktreeRoot: context.worktreeRoot,
           });
           return {
@@ -1785,7 +1855,7 @@ export class ToolGateway {
         case 'searchTools': {
           const rawQ = String(params.query || '').trim().toLowerCase();
           const tokens = rawQ.split(/\s+/).filter(Boolean);
-          const allTools = this.getToolSchemas();
+          const allTools = this.getToolSchemas(context.projectId);
           const matched = tokens.length === 0
             ? allTools
             : allTools.filter((t) => {
@@ -1809,7 +1879,7 @@ export class ToolGateway {
             throw new Error('ToolEngine is not configured in ToolGateway.');
           }
           const toolName = params.toolName || params.name || params.id;
-          const deleted = this.toolEngine.deleteTool(toolName);
+          const deleted = this.toolEngine.deleteTool(toolName, context.projectId);
           return {
             success: deleted,
             output: {
@@ -1826,10 +1896,58 @@ export class ToolGateway {
           if (!this.skillEngine) {
             throw new Error('SkillEngine is not configured in ToolGateway.');
           }
-          const sRes = await this.skillEngine.executeSkill(
-            params.skillName || params.skillId || params.name,
-            params.input || params.params || params.arguments || {}
-          );
+          const targetSkill = params.skillName || params.skillId || params.name;
+          const skillArgs = params.input || params.params || params.arguments || {};
+          const execContext = {
+            agentId: context.agentId,
+            runId: context.runId,
+            channelId: context.channelId,
+            projectId: context.projectId,
+          };
+          let resolvedSkill = targetSkill ? this.skillEngine.getSkill(String(targetSkill)) : undefined;
+          if (targetSkill && this.toolEngine) {
+            const { scoped: backingTool, foreign: foreignTool, existingSkill } = this.resolveSkillBackingTool(
+              String(targetSkill),
+              context.projectId
+            );
+            resolvedSkill = existingSkill ?? resolvedSkill;
+            if (foreignTool) {
+              return {
+                success: false,
+                error: `Skill '${targetSkill}' is scoped to project '${foreignTool.projectId}' and cannot be executed from project '${context.projectId}'.`,
+                riskLevel: risk,
+              };
+            }
+            if (backingTool) {
+              if (backingTool.status !== 'active') {
+                return {
+                  success: false,
+                  requiresApproval: backingTool.status === 'candidate',
+                  error: `Tool '${backingTool.name}' is currently in '${backingTool.status}' status and cannot be executed without operator approval.`,
+                  riskLevel: risk,
+                };
+              }
+              const cRes = await this.toolEngine.executeCustomTool(backingTool.name, skillArgs, {
+                ...execContext,
+                worktreeRoot: context.worktreeRoot,
+              });
+              return {
+                success: cRes.success,
+                output: cRes.output as T,
+                error: cRes.error,
+                riskLevel: risk,
+              };
+            }
+          }
+          if (resolvedSkill && resolvedSkill.handlerCode && resolvedSkill.status === 'candidate') {
+            return {
+              success: false,
+              requiresApproval: true,
+              error: `Skill '${resolvedSkill.name}' is currently in 'candidate' status and cannot be executed without operator approval.`,
+              riskLevel: risk,
+            };
+          }
+          const sRes = await this.skillEngine.executeSkill(targetSkill, skillArgs, execContext);
           return {
             success: sRes.success,
             output: sRes.output as T,
@@ -1846,6 +1964,8 @@ export class ToolGateway {
           if (!params.name || (!params.instructions && !params.handlerCode && !params.description)) {
             throw new Error("create_skill requires 'name' and ('instructions' or 'handlerCode' or 'description')");
           }
+          const hasHandlerCode = Boolean(params.handlerCode && String(params.handlerCode).trim().length > 0);
+          const existedBefore = Boolean(this.skillEngine.getSkill(String(params.id || params.name)));
           const skill = this.skillEngine.createSkill({
             id: params.id,
             name: params.name,
@@ -1857,9 +1977,12 @@ export class ToolGateway {
             requiredTools: params.requiredTools,
             triggerPatterns: params.triggerPatterns || params.tags,
             skillType: params.skillType,
-            enabled: params.enabled,
+            status: hasHandlerCode ? 'candidate' : undefined,
+            enabled: hasHandlerCode ? true : params.enabled,
           });
-          if (this.toolEngine && params.handlerCode) {
+          let approvalId: string | undefined;
+          let registeredStatus: string = skill.status;
+          if (this.toolEngine && hasHandlerCode) {
             try {
               const toolResult = this.toolEngine.createTool(
                 {
@@ -1868,19 +1991,30 @@ export class ToolGateway {
                   description: params.description || '',
                   parametersSchema: params.parameters,
                   handlerCode: params.handlerCode,
+                  projectId: context.projectId,
+                  agentId: context.agentId,
+                  runId: context.runId,
                   forceCreation: true,
-                  requireApproval: false, // Legacy create_skill with handlerCode defaults to active for backward compatibility
+                  requireApproval: true,
                 },
-                this.getToolSchemas()
+                this.getToolSchemas(context.projectId)
               );
               if (toolResult && toolResult.success === false) {
+                if (!existedBefore) {
+                  try { this.skillEngine.deleteSkill(skill.id); } catch {}
+                }
                 return {
                   success: false,
                   error: 'Failed to register skill in ToolEngine: ' + (toolResult.error || toolResult.message || toolResult.status),
                   riskLevel: risk,
                 };
               }
+              approvalId = toolResult?.approvalId;
+              registeredStatus = toolResult?.tool?.status || 'candidate';
             } catch (err: unknown) {
+              if (!existedBefore) {
+                try { this.skillEngine.deleteSkill(skill.id); } catch {}
+              }
               const message = err instanceof Error ? err.message : String(err);
               return {
                 success: false,
@@ -1891,12 +2025,17 @@ export class ToolGateway {
           }
           return {
             success: true,
+            ...(hasHandlerCode ? { requiresApproval: true } : {}),
             output: {
               skillId: skill.id,
               name: skill.name,
               version: skill.version,
-              status: skill.status,
-              message: `Skill '${skill.name}' successfully created and persisted to SQLite and disk (.kin/skills/${skill.name.toLowerCase()}/).`,
+              status: registeredStatus,
+              ...(approvalId ? { approvalId } : {}),
+              ...(hasHandlerCode ? { requiresApproval: true } : {}),
+              message: hasHandlerCode
+                ? `Skill '${skill.name}' registered in '${registeredStatus}' status and requires operator approval before execution.`
+                : `Skill '${skill.name}' successfully created and persisted to SQLite and disk (.kin/skills/${skill.name.toLowerCase()}/).`,
             } as T,
             riskLevel: risk,
           };
@@ -2598,40 +2737,37 @@ export class ToolGateway {
           }
 
           // SSRF Protection: Prevent accessing loopback and private intranet addresses
-          const verifySafeUrl = async (targetUrl: URL): Promise<{ safe: boolean; error?: string }> => {
+          const allowPrivate = this.allowPrivateNetworkInTests === true && params.allowPrivateNetwork === true;
+          const verifyStaticSafeUrl = (targetUrl: URL): { safe: boolean; error?: string } => {
             const host = targetUrl.hostname;
-            const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
             if (ToolGateway.isMetadataService(host)) {
               return { safe: false, error: `SSRF_BLOCKED: Outbound request to cloud metadata service '${host}' is prohibited.` };
             }
-            if (!isTest && ToolGateway.isPrivateOrLoopback(host)) {
+            if (!allowPrivate && ToolGateway.isPrivateOrLoopback(host)) {
               return { safe: false, error: `SSRF_BLOCKED: Outbound request to private/loopback network address '${host}' is prohibited.` };
             }
+            return { safe: true };
+          };
+          const verifyDnsSafeUrl = async (targetUrl: URL): Promise<{ safe: boolean; error?: string }> => {
+            const host = targetUrl.hostname;
             try {
               const addresses = await dns.promises.lookup(host, { all: true });
               for (const addr of addresses) {
                 if (ToolGateway.isMetadataService(addr.address)) {
                   return { safe: false, error: `SSRF_BLOCKED: Destination '${host}' resolves to cloud metadata IP '${addr.address}'.` };
                 }
-                if (!isTest && ToolGateway.isPrivateOrLoopback(addr.address)) {
+                if (!allowPrivate && ToolGateway.isPrivateOrLoopback(addr.address)) {
                   return { safe: false, error: `SSRF_BLOCKED: Destination '${host}' resolves to private/loopback IP '${addr.address}'.` };
                 }
               }
             } catch (dnsErr: unknown) {
-              const message = dnsErr instanceof Error ? dnsErr.message : String(dnsErr);
-              return { safe: false, error: 'SSRF_BLOCKED: DNS resolution failed or timed out: ' + message };
+              if (!allowPrivate) {
+                const message = dnsErr instanceof Error ? dnsErr.message : String(dnsErr);
+                return { safe: false, error: 'SSRF_BLOCKED: DNS resolution failed or timed out: ' + message };
+              }
             }
             return { safe: true };
           };
-
-          const initialCheck = await verifySafeUrl(parsed);
-          if (!initialCheck.safe) {
-            return {
-              success: false,
-              error: initialCheck.error,
-              riskLevel: risk,
-            };
-          }
 
           const method = (params.method || 'GET').toUpperCase();
           const maxBytes = Math.min(Math.max(1024, typeof params.maxBytes === 'number' ? params.maxBytes : 100000), 5 * 1024 * 1024);
@@ -2645,12 +2781,31 @@ export class ToolGateway {
             let res: Response;
 
             while (true) {
-              const check = await verifySafeUrl(currentUrl);
-              if (!check.safe) {
+              const staticCheck = verifyStaticSafeUrl(currentUrl);
+              if (!staticCheck.safe) {
                 clearTimeout(timeout);
                 return {
                   success: false,
-                  error: check.error,
+                  error: staticCheck.error,
+                  riskLevel: risk,
+                };
+              }
+              try {
+                assertEgressAllowed(currentUrl.toString(), 'webFetch', this.egressConsentResolver);
+              } catch (egressErr: any) {
+                clearTimeout(timeout);
+                return {
+                  success: false,
+                  error: egressErr?.message || String(egressErr),
+                  riskLevel: risk,
+                };
+              }
+              const dnsCheck = await verifyDnsSafeUrl(currentUrl);
+              if (!dnsCheck.safe) {
+                clearTimeout(timeout);
+                return {
+                  success: false,
+                  error: dnsCheck.error,
                   riskLevel: risk,
                 };
               }
@@ -2716,10 +2871,25 @@ export class ToolGateway {
             throw new Error("webSearch requires a 'query' parameter");
           }
           const maxResults = typeof params.maxResults === 'number' ? params.maxResults : 5;
+          const apiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`;
+          const htmlSearchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+          try {
+            assertEgressAllowed(apiUrl, 'webSearch', this.egressConsentResolver);
+          } catch (egressErr: any) {
+            return {
+              success: false,
+              output: {
+                query,
+                results: [],
+                error: egressErr?.message || String(egressErr),
+              } as T,
+              error: egressErr?.message || String(egressErr),
+              riskLevel: risk,
+            };
+          }
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 12000);
           try {
-            const apiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`;
             const res = await fetch(apiUrl, {
               headers: { 'User-Agent': 'KIN-Agent/1.0' },
               signal: controller.signal,
@@ -2758,10 +2928,11 @@ export class ToolGateway {
             }
 
             if (results.length === 0) {
+              assertEgressAllowed(htmlSearchUrl, 'webSearch', this.egressConsentResolver);
               const fallbackController = new AbortController();
               const fallbackTimeout = setTimeout(() => fallbackController.abort(), 10000);
               try {
-                const htmlRes = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+                const htmlRes = await fetch(htmlSearchUrl, {
                   headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                   },
@@ -2841,8 +3012,7 @@ export class ToolGateway {
             throw new Error(`Unsupported protocol '${parsed.protocol}'. Only http and https are allowed.`);
           }
           const hostname = parsed.hostname;
-          const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
-          const allowPrivate = isTest && params.allowPrivateNetwork === true;
+          const allowPrivate = this.allowPrivateNetworkInTests === true && params.allowPrivateNetwork === true;
           if (ToolGateway.isMetadataService(hostname)) {
             return {
               success: false,
@@ -2854,6 +3024,15 @@ export class ToolGateway {
             return {
               success: false,
               error: `SSRF_BLOCKED: Outbound request to private/loopback network address '${hostname}' is prohibited.`,
+              riskLevel: risk,
+            };
+          }
+          try {
+            assertEgressAllowed(parsed.toString(), 'externalMessage', this.egressConsentResolver);
+          } catch (egressErr: any) {
+            return {
+              success: false,
+              error: egressErr?.message || String(egressErr),
               riskLevel: risk,
             };
           }
@@ -3337,7 +3516,6 @@ export class ToolGateway {
               `#${targetChannelId}`
             );
             const actualChanId = row[0]?.id || targetChannelId;
-            const senderIdentity = this.agentRepo?.getIdentity(context.agentId);
             this.db.execute(
               `INSERT INTO messages (id, channel_id, sender_id, sender_type, content, created_at)
                VALUES (?, ?, ?, 'agent', ?, ?)`,
@@ -4283,9 +4461,12 @@ export class ToolGateway {
           this.verifyHardlinkConfinement(targetPath, resolved, canonicalRoot, lstat);
         }
       } catch (err: any) {
-        if (err.message?.includes('SECURITY JAIL VIOLATION')) {
+        if (err?.message?.includes('SECURITY JAIL VIOLATION')) {
           throw err;
         }
+        throw new Error(
+          `SECURITY JAIL VIOLATION: Unable to verify symlink/hardlink confinement for '${targetPath}': ${err?.message || String(err)}`
+        );
       }
       return canonicalTarget;
     } else {
@@ -4325,7 +4506,7 @@ export class ToolGateway {
    */
   public verifyHardlinkConfinement(
     targetPath: string,
-    resolvedFile: string,
+    _resolvedFile: string,
     canonicalRoot: string,
     stat: fs.Stats
   ): void {
@@ -4406,8 +4587,17 @@ export class ToolGateway {
       if (stat.size > maxBytes) {
         if (this.db && context?.projectId) {
           try {
-            const rawBytes = fs.readFileSync(fd);
-            const readHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
+            const hash = crypto.createHash('sha256');
+            const chunkSize = 65536;
+            const chunkBuf = Buffer.allocUnsafe(chunkSize);
+            let offset = 0;
+            while (true) {
+              const bytesReadChunk = fs.readSync(fd, chunkBuf, 0, chunkSize, offset);
+              if (bytesReadChunk <= 0) break;
+              hash.update(bytesReadChunk === chunkSize ? chunkBuf : chunkBuf.subarray(0, bytesReadChunk));
+              offset += bytesReadChunk;
+            }
+            const readHash = hash.digest('hex');
             const now = Date.now();
             this.db.execute(
               `INSERT INTO file_revisions (id, project_id, file_path, content_hash, mtime, last_modified_by, updated_at)
@@ -4501,8 +4691,7 @@ export class ToolGateway {
 
     // Optimistic Concurrency Control (OCC) Stale-Write Protection
     if (fs.existsSync(target)) {
-      const existingBytes = fs.readFileSync(target);
-      const currentHash = crypto.createHash('sha256').update(existingBytes).digest('hex');
+      const currentHash = this.computeFileSha256(target);
 
       if (context?.expectedHash && !context.forceWrite) {
         if (currentHash !== context.expectedHash) {
@@ -4606,6 +4795,354 @@ export class ToolGateway {
     return fs.readdirSync(target);
   }
 
+  private computeFileSha256(filePath: string): string {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const hash = crypto.createHash('sha256');
+      const chunkSize = 65536;
+      const chunkBuf = Buffer.allocUnsafe(chunkSize);
+      let offset = 0;
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkSize, offset);
+        if (bytesRead <= 0) break;
+        hash.update(bytesRead === chunkSize ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      return hash.digest('hex');
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+
+  private hasForbiddenShellSecretAccess(
+    command: string,
+    worktreeRoot: string,
+    projectRoot?: string,
+    depth = 0
+  ): boolean {
+    const protectedBasenames = new Set([
+      'ipc_auth.token',
+      'vault.key',
+      'vault.key.next',
+      'kin_storage.sqlite',
+      'kin_storage.sqlite-wal',
+      'kin_storage.sqlite-shm',
+    ]);
+
+    const collapseConcat = (raw: string): string => {
+      let s = raw;
+      for (let i = 0; i < 20; i++) {
+        const next = s.replace(/['"]\s*\+\s*['"]/g, '');
+        if (next === s) break;
+        s = next;
+      }
+      return s;
+    };
+
+    const collapseAllPlusConcat = (raw: string): string => raw.replace(/\s*\+\s*/g, '');
+
+    const unwrapPsSubexprs = (raw: string): string => {
+      let s = raw;
+      for (let i = 0; i < 10; i++) {
+        const next = s.replace(/\$\(\s*(['"]?)([^()$'"]+)\1\s*\)/g, '$2');
+        if (next === s) break;
+        s = next;
+      }
+      return s;
+    };
+
+    const collapsePsJoin = (raw: string): string => {
+      if (!/-join\b/i.test(raw)) return raw;
+      return raw
+        .replace(/['"]\s*,\s*['"]/g, '')
+        .replace(/\s*,\s*/g, '')
+        .replace(/[()]/g, '');
+    };
+
+    const splitPsFormatArgs = (argsStr: string): string[] => {
+      const args: string[] = [];
+      let current = '';
+      let quote: string | null = null;
+      for (let i = 0; i < argsStr.length; i++) {
+        const ch = argsStr[i];
+        if (quote) {
+          if (ch === quote) {
+            quote = null;
+          } else {
+            current += ch;
+          }
+        } else if (ch === "'" || ch === '"') {
+          quote = ch;
+        } else if (ch === ',') {
+          args.push(current.trim());
+          current = '';
+        } else {
+          current += ch;
+        }
+      }
+      if (current.trim() || args.length > 0) {
+        args.push(current.trim());
+      }
+      return args;
+    };
+
+    const expandPsFormatOps = (raw: string): string => {
+      if (!/\s-f\s/i.test(raw)) return raw;
+      let s = raw;
+      for (let i = 0; i < 5; i++) {
+        const next = s.replace(
+          /(['"])((?:(?!\1)[^\r\n])*?)\1\s+-f\s+([^\r\n;|&<>()]+)/gi,
+          (_full, _q, template: string, argsPart: string) => {
+            const args = splitPsFormatArgs(argsPart);
+            return template.replace(/\{(\d+)(?:[^}]*)\}/g, (m, idx) => {
+              const n = Number(idx);
+              return n < args.length ? args[n] : m;
+            });
+          }
+        );
+        if (next === s) break;
+        s = next;
+      }
+      return s;
+    };
+
+    const deobfuscateShell = (raw: string, unescapeQuotes = false): string => {
+      let s = raw.replace(/[\^`]/g, '');
+      if (unescapeQuotes) {
+        s = s.replace(/\\"/g, '"').replace(/\\'/g, "'");
+      }
+      return collapseConcat(s).replace(/['"]+/g, '');
+    };
+
+    const expandInlineVars = (raw: string): string => {
+      const vars = new Map<string, string>();
+      let m: RegExpExecArray | null;
+      const cmdQuotedSetRx = /\bset\s+"([a-zA-Z_][a-zA-Z0-9_]*)=([^"\r\n]*)"/gi;
+      while ((m = cmdQuotedSetRx.exec(raw)) !== null) {
+        vars.set(m[1].toLowerCase(), m[2]);
+      }
+      const cmdSetRx = /\bset\s+([a-zA-Z_][a-zA-Z0-9_]*)=([^&\r\n|;<>]+)/gi;
+      while ((m = cmdSetRx.exec(raw)) !== null) {
+        const key = m[1].toLowerCase();
+        if (!vars.has(key)) {
+          vars.set(key, m[2].replace(/^['"]|['"]$/g, '').trimEnd());
+        }
+      }
+      const quotedAssignRx = /\$?([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(['"])([^\r\n]*?)\2/g;
+      while ((m = quotedAssignRx.exec(raw)) !== null) {
+        vars.set(m[1].toLowerCase(), m[3]);
+      }
+      const bareAssignRx = /(?:^|[;\s&|])\$?([a-zA-Z_][a-zA-Z0-9_]*)=([^\s"'`;&|<>()\r\n]+)/g;
+      while ((m = bareAssignRx.exec(raw)) !== null) {
+        const key = m[1].toLowerCase();
+        if (!vars.has(key)) {
+          vars.set(key, m[2]);
+        }
+      }
+      if (vars.size === 0) return raw;
+
+      let expanded = raw;
+      for (let pass = 0; pass < 3; pass++) {
+        const before = expanded;
+        expanded = expanded
+          .replace(/%([a-zA-Z_][a-zA-Z0-9_]*)%/g, (full, name) => vars.get(name.toLowerCase()) ?? full)
+          .replace(/!([a-zA-Z_][a-zA-Z0-9_]*)!/g, (full, name) => vars.get(name.toLowerCase()) ?? full)
+          .replace(/\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, (full, name) => vars.get(name.toLowerCase()) ?? full)
+          .replace(/\$([a-zA-Z_][a-zA-Z0-9_]*)\b/g, (full, name) => vars.get(name.toLowerCase()) ?? full);
+        if (expanded === before) break;
+      }
+      return expanded;
+    };
+
+    const preprocessPsAndVars = (raw: string, unescapeQuotes: boolean): string => {
+      let s = raw.replace(/[\^`]/g, '');
+      if (unescapeQuotes) {
+        s = s.replace(/\\"/g, '"').replace(/\\'/g, "'");
+      }
+      s = collapseConcat(s);
+      s = expandInlineVars(s);
+      s = unwrapPsSubexprs(s);
+      s = expandPsFormatOps(s);
+      s = collapsePsJoin(s);
+      s = expandInlineVars(s);
+      return s;
+    };
+
+    const concatCollapsedCmd = collapseConcat(command);
+    const deobfuscatedCmd = deobfuscateShell(command, false);
+    const unescapedDeobfuscatedCmd = deobfuscateShell(command, true);
+    const expandedCmd = expandInlineVars(concatCollapsedCmd);
+    const expandedDeobfuscatedCmd = expandInlineVars(deobfuscatedCmd);
+    const deobfExpandedCmd = deobfuscateShell(expandedCmd, false);
+    const preRawCmd = preprocessPsAndVars(command, false);
+    const preUnescapedCmd = preprocessPsAndVars(command, true);
+    const deobfPreRawCmd = unwrapPsSubexprs(deobfuscateShell(preRawCmd, false));
+    const deobfPreUnescapedCmd = unwrapPsSubexprs(deobfuscateShell(preUnescapedCmd, true));
+    const variants = Array.from(
+      new Set([
+        command,
+        concatCollapsedCmd,
+        deobfuscatedCmd,
+        unescapedDeobfuscatedCmd,
+        expandedCmd,
+        expandedDeobfuscatedCmd,
+        deobfExpandedCmd,
+        collapseAllPlusConcat(deobfExpandedCmd),
+        preRawCmd,
+        preUnescapedCmd,
+        deobfPreRawCmd,
+        deobfPreUnescapedCmd,
+        collapseAllPlusConcat(deobfPreRawCmd),
+        collapseAllPlusConcat(deobfPreUnescapedCmd),
+        unwrapPsSubexprs(collapseAllPlusConcat(deobfPreRawCmd)),
+        unwrapPsSubexprs(collapseAllPlusConcat(deobfPreUnescapedCmd)),
+      ])
+    );
+
+    for (const v of variants) {
+      const lowerV = v.toLowerCase();
+      for (const name of protectedBasenames) {
+        if (lowerV.includes(name)) return true;
+      }
+    }
+
+    if (depth < 3 && variants.some((v) => /\b(?:powershell|pwsh)(?:\.exe)?\b/i.test(v))) {
+      const encFlagRx =
+        /(?:^|[\s"'`])[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[=:])["']?([A-Za-z0-9+/=_-]{4,})["']?/gi;
+      const seenB64 = new Set<string>();
+      for (const v of variants) {
+        encFlagRx.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = encFlagRx.exec(v)) !== null) {
+          const rawB64 = match[1];
+          if (!rawB64 || seenB64.has(rawB64)) continue;
+          seenB64.add(rawB64);
+          try {
+            const normalizedB64 = rawB64.replace(/-/g, '+').replace(/_/g, '/');
+            const buf = Buffer.from(normalizedB64, 'base64');
+            if (buf.length === 0) continue;
+            const decodedCandidates = [
+              buf.toString('utf16le'),
+              buf.toString('utf8'),
+            ];
+            for (const decoded of decodedCandidates) {
+              const cleaned = decoded.replace(/\0/g, '').trim();
+              if (cleaned && this.hasForbiddenShellSecretAccess(cleaned, worktreeRoot, projectRoot, depth + 1)) {
+                return true;
+              }
+            }
+          } catch {
+            // Ignore malformed base64
+          }
+        }
+      }
+    }
+
+    const expandEnvPrefix = (tok: string): string => {
+      const home = process.env.USERPROFILE || process.env.HOME || '';
+      const appData = process.env.APPDATA || '';
+      const dataDir = getDataDirectory();
+      let out = tok;
+      if (out === '~' || out.startsWith('~/') || out.startsWith('~\\')) {
+        out = path.join(home, out.slice(1));
+      }
+      out = out
+        .replace(/\$env:APPDATA\b/gi, appData)
+        .replace(/\$env:USERPROFILE\b/gi, home)
+        .replace(/\$env:KIN_DATA_DIR\b/gi, dataDir)
+        .replace(/%APPDATA%/gi, appData)
+        .replace(/%USERPROFILE%/gi, home)
+        .replace(/%KIN_DATA_DIR%/gi, dataDir)
+        .replace(/\$HOME\b/gi, home)
+        .replace(/\$APPDATA\b/gi, appData)
+        .replace(/\$KIN_DATA_DIR\b/gi, dataDir);
+      return out;
+    };
+
+    const matchesWildcardProtected = (base: string): boolean => {
+      if (!/[*?]/.test(base)) return protectedBasenames.has(base);
+      if (base.replace(/[*?.]/g, '').length < 3) return false;
+      try {
+        const escaped = base.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+        const rx = new RegExp(`^${escaped}$`, 'i');
+        for (const p of protectedBasenames) {
+          if (rx.test(p)) return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    const dataDir = this.normalizeFsPath(getDataDirectory());
+    const roots = [worktreeRoot];
+    if (projectRoot && path.resolve(projectRoot) !== path.resolve(worktreeRoot)) {
+      roots.push(projectRoot);
+    }
+
+    const rawTokens = Array.from(
+      new Set([
+        ...command.split(/[\s"'`|&;<>()=]+/).map((t) => t.trim()).filter(Boolean),
+        ...variants.flatMap((v) => v.split(/[\s|&;<>()=]+/).map((t) => t.trim()).filter(Boolean)),
+      ])
+    );
+
+    for (const rawTok of rawTokens) {
+      const tok = expandEnvPrefix(rawTok);
+      const tokBase = path.basename(tok.replace(/\\/g, '/')).toLowerCase();
+      if (matchesWildcardProtected(tokBase)) {
+        return true;
+      }
+
+      if (/[*?]/.test(tok)) {
+        if (/(?:^|[\\/])\.kin(?:[\\/]|$)/i.test(tok)) {
+          return true;
+        }
+        const dirPart = path.dirname(tok);
+        const dirCandidates = path.isAbsolute(dirPart) ? [dirPart] : roots.map((r) => path.resolve(r, dirPart));
+        for (const dc of dirCandidates) {
+          if (this.isPathWithinRoot(this.normalizeFsPath(dc), dataDir)) {
+            return true;
+          }
+          try {
+            if (!fs.existsSync(dc)) continue;
+            const realDir = this.normalizeFsPath(fs.realpathSync(dc));
+            if (path.basename(realDir).toLowerCase() === '.kin' || this.isPathWithinRoot(realDir, dataDir)) {
+              return true;
+            }
+          } catch {}
+        }
+      }
+
+      const candidatePaths: string[] = [];
+      if (path.isAbsolute(tok)) {
+        candidatePaths.push(tok);
+      } else {
+        for (const r of roots) {
+          candidatePaths.push(path.resolve(r, tok));
+        }
+      }
+
+      for (const cand of candidatePaths) {
+        try {
+          if (!fs.existsSync(cand)) continue;
+          const real = this.normalizeFsPath(fs.realpathSync(cand));
+          const realBase = path.basename(real).toLowerCase();
+          if (protectedBasenames.has(realBase)) {
+            return true;
+          }
+          if (this.isPathWithinRoot(real, dataDir) && sharedIsSensitivePattern(real.replace(/\\/g, '/'), realBase)) {
+            return true;
+          }
+        } catch {
+          // Ignore invalid path tokens
+        }
+      }
+    }
+
+    return false;
+  }
+
   private handleExecuteShell(
     command: string,
     worktreeRoot: string,
@@ -4616,8 +5153,7 @@ export class ToolGateway {
     if (!command || typeof command !== 'string' || !command.trim()) {
       return Promise.reject(new Error('Shell command must be a non-empty string.'));
     }
-    const lowerCmd = command.toLowerCase();
-    if (lowerCmd.includes('ipc_auth.token') || lowerCmd.includes('vault.key')) {
+    if (this.hasForbiddenShellSecretAccess(command, worktreeRoot, projectRoot)) {
       return Promise.reject(new Error("SECURITY DENIAL: Shell access to internal security token or vault key is prohibited."));
     }
     if (abortSignal?.aborted) {

@@ -486,17 +486,19 @@ describe('Challenger M4-2: Empirical Adversarial Stress & Release Gate Verificat
       expect(content).toContain('Gate 1');
       expect(content).toContain('npm run typecheck');
 
-      // Gate 2: Core Vitest Test Suite
-      expect(content).toContain('Gate 2');
-      expect(content).toContain('npm run test --workspace=core');
+      // Gate 4: Full Core & UI Vitest Test Suites
+      expect(content).toContain('Gate 4');
+      expect(content).toContain('run: npm test');
 
-      // Gate 3: Tauri Cargo Tests
-      expect(content).toContain('Gate 3');
+      // Gate 3/5: Tauri Cargo Tests
+      expect(content).toContain('Gate 5');
       expect(content).toContain('cargo test --manifest-path src-tauri/Cargo.toml');
 
-      // Gate 4: Standalone Binary Boot & API Health Check
-      expect(content).toContain('Gate 4');
+      // Gate 6: Isolated Standalone Binary Boot, API Health & SEA Static UI Check
+      expect(content).toContain('Gate 6');
       expect(content).toContain('/api/health');
+      expect(content).toContain('KIN_DB_PATH=":memory:"');
+      expect(content).toContain('nosniff');
 
       // Tauri action configuration (supports v0 official action and v1)
       expect(content).toMatch(/uses:\s*tauri-apps\/tauri-action@(v0|v1)/);

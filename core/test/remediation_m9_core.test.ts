@@ -46,15 +46,32 @@ describe('Milestone 9: Core Subsystem Remediations Verification Suite', () => {
 
     // Use an unresolvable test hostname guaranteed to throw in DNS resolution
     const fakeDomainUrl = 'http://nonexistent-internal-gateway.invalid-domain-test:8080/data';
-    const result = await gateway.executeTool<any>(
+
+    // With default masterEgressEnabled: false, egress gate blocks before DNS resolution
+    const egressBlocked = await gateway.executeTool<any>(
       'fetch_url',
       { url: fakeDomainUrl },
       { agentId: 'agent-boss' }
     );
+    expect(egressBlocked.success).toBe(false);
+    expect(egressBlocked.error).toContain('EGRESS_BLOCKED');
 
-    expect(result.success).toBe(false);
-    expect(result.error).toBeDefined();
-    expect(result.error).toContain('SSRF_BLOCKED: DNS resolution failed or timed out');
+    // When masterEgressEnabled is consented, DNS lookup executes and fails closed with SSRF_BLOCKED
+    const origMaster = server.egressConsent.masterEgressEnabled;
+    server.egressConsent.masterEgressEnabled = true;
+    try {
+      const result = await gateway.executeTool<any>(
+        'fetch_url',
+        { url: fakeDomainUrl },
+        { agentId: 'agent-boss' }
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBeDefined();
+      expect(result.error).toContain('SSRF_BLOCKED: DNS resolution failed or timed out');
+    } finally {
+      server.egressConsent.masterEgressEnabled = origMaster;
+    }
   });
 
   // --------------------------------------------------------------------------

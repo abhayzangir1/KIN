@@ -36,18 +36,19 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
 
   // Restore and persist widths in localStorage
   useEffect(() => {
+    if (typeof localStorage === 'undefined') return;
     try {
       const savedSidebar = localStorage.getItem(`kin_sidebar_width_${activeProjectId || 'default'}`);
-      if (savedSidebar) {
+      if (savedSidebar !== null) {
         const val = parseInt(savedSidebar, 10);
-        if (!isNaN(val) && val >= 180 && val <= 500) {
+        if (!isNaN(val) && (val === 0 || (val >= 180 && val <= 480))) {
           setSidebarWidth(val);
         }
       }
       const savedInspector = localStorage.getItem(`kin_inspector_width_${activeProjectId || 'default'}`);
-      if (savedInspector) {
+      if (savedInspector !== null) {
         const val = parseInt(savedInspector, 10);
-        if (!isNaN(val) && val >= 250 && val <= 650) {
+        if (!isNaN(val) && val >= 280 && val <= 720) {
           setInspectorWidth(val);
         }
       }
@@ -63,27 +64,29 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       if (isDraggingLeft) {
-        const newWidth = Math.max(180, Math.min(500, e.clientX));
+        const newWidth = Math.max(180, Math.min(480, e.clientX));
         latestLeftWidth.current = newWidth;
         setSidebarWidth(newWidth);
       }
       if (isDraggingRight) {
-        const newWidth = Math.max(250, Math.min(650, window.innerWidth - e.clientX));
+        const newWidth = Math.max(280, Math.min(720, window.innerWidth - e.clientX));
         latestRightWidth.current = newWidth;
         setInspectorWidth(newWidth);
       }
     };
 
     const handleMouseUp = () => {
-      if (isDraggingLeft) {
-        try {
-          localStorage.setItem(`kin_sidebar_width_${activeProjectId || 'default'}`, String(latestLeftWidth.current));
-        } catch {}
-      }
-      if (isDraggingRight) {
-        try {
-          localStorage.setItem(`kin_inspector_width_${activeProjectId || 'default'}`, String(latestRightWidth.current));
-        } catch {}
+      if (typeof localStorage !== 'undefined') {
+        if (isDraggingLeft) {
+          try {
+            localStorage.setItem(`kin_sidebar_width_${activeProjectId || 'default'}`, String(latestLeftWidth.current));
+          } catch {}
+        }
+        if (isDraggingRight) {
+          try {
+            localStorage.setItem(`kin_inspector_width_${activeProjectId || 'default'}`, String(latestRightWidth.current));
+          } catch {}
+        }
       }
       setIsDraggingLeft(false);
       setIsDraggingRight(false);
@@ -102,39 +105,57 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
   return (
     <div className="flex flex-1 overflow-hidden min-h-0 relative select-none">
       {/* Pane 1 & 2: Navigation, Channels & Specialist Coworkers */}
-      <ErrorBoundary name="Sidebar Channels & Coworkers">
-        <Sidebar />
-      </ErrorBoundary>
+      {sidebarWidth > 0 && (
+        <>
+          <ErrorBoundary name="Sidebar Channels & Coworkers">
+            <Sidebar />
+          </ErrorBoundary>
 
-      {/* Left Resizable Divider Handle */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize navigation sidebar"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          setIsDraggingLeft(true);
-        }}
-        onDoubleClick={() => {
-          setSidebarWidth(260);
-          try {
-            localStorage.setItem(`kin_sidebar_width_${activeProjectId || 'default'}`, '260');
-          } catch {}
-        }}
-        className={`relative w-1 hover:w-1.5 cursor-col-resize z-20 shrink-0 transition-all duration-150 select-none group flex items-center justify-center ${
-          isDraggingLeft
-            ? 'bg-emerald-400 w-1.5 shadow-[0_0_8px_#34d399]'
-            : 'bg-kin-border hover:bg-emerald-500/80'
-        }`}
-        title="Drag to resize sidebar (Double-click to reset)"
-      >
-        <div className="absolute inset-y-0 -left-1.5 -right-1.5 w-4 cursor-col-resize" />
-      </div>
+          {/* Left Resizable Divider Handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize navigation sidebar"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsDraggingLeft(true);
+            }}
+            onDoubleClick={() => {
+              setSidebarWidth(260);
+              if (typeof localStorage !== 'undefined') {
+                try {
+                  localStorage.setItem(`kin_sidebar_width_${activeProjectId || 'default'}`, '260');
+                } catch {}
+              }
+            }}
+            className={`relative w-1 hover:w-1.5 cursor-col-resize z-20 shrink-0 transition-all duration-150 select-none group flex items-center justify-center ${
+              isDraggingLeft
+                ? 'bg-emerald-400 w-1.5 shadow-[0_0_8px_#34d399]'
+                : 'bg-kin-border hover:bg-emerald-500/80'
+            }`}
+            title="Drag to resize sidebar (Double-click to reset)"
+          >
+            <div className="absolute inset-y-0 -left-1.5 -right-1.5 w-4 cursor-col-resize" />
+          </div>
+        </>
+      )}
 
       {/* Pane 3: Central Execution Canvas & Timeline */}
-      <ErrorBoundary name="Central Execution Workspace">
-        <CenterView />
-      </ErrorBoundary>
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        <ErrorBoundary name="Central Execution Workspace">
+          <CenterView />
+        </ErrorBoundary>
+        {!isArtifactPaneOpen && (
+          <button
+            type="button"
+            onClick={() => setIsArtifactPaneOpen(true)}
+            className="absolute top-14 right-4 z-20 px-3 py-1 rounded-full bg-kin-surface/95 border border-kin-border text-xs font-semibold text-cyan-400 hover:bg-kin-cardHover shadow-md backdrop-blur-xs cursor-pointer"
+            title="Open Artifacts & Review Pane"
+          >
+            Artifacts
+          </button>
+        )}
+      </div>
 
       {/* Pane 4: Right Inspector & Telemetry */}
       {isInspectorOpen && !isCompact && (
@@ -150,9 +171,11 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
             }}
             onDoubleClick={() => {
               setInspectorWidth(390);
-              try {
-                localStorage.setItem(`kin_inspector_width_${activeProjectId || 'default'}`, '390');
-              } catch {}
+              if (typeof localStorage !== 'undefined') {
+                try {
+                  localStorage.setItem(`kin_inspector_width_${activeProjectId || 'default'}`, '390');
+                } catch {}
+              }
             }}
             className={`relative w-1 hover:w-1.5 cursor-col-resize z-20 shrink-0 transition-all duration-150 select-none group flex items-center justify-center ${
               isDraggingRight
@@ -174,16 +197,6 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
       <ErrorBoundary name="Artifact Side Pane">
         <ArtifactSidePane isOpen={isArtifactPaneOpen} onClose={() => setIsArtifactPaneOpen(false)} />
       </ErrorBoundary>
-      {!isArtifactPaneOpen && (
-        <button
-          type="button"
-          onClick={() => setIsArtifactPaneOpen(true)}
-          className="fixed bottom-4 left-4 z-30 px-3 py-1.5 rounded-full bg-kin-surface border border-kin-border text-xs font-semibold text-cyan-400 hover:bg-kin-cardHover shadow-lg cursor-pointer"
-          title="Open Artifacts & Review Pane"
-        >
-          Artifacts
-        </button>
-      )}
     </div>
   );
 };

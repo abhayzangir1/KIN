@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useKinStore } from '../store/kinStore.js';
 
@@ -15,16 +15,20 @@ export interface KeyboardShortcutOptions {
  * - Cmd/Ctrl+B: Toggle Navigation Sidebar
  * - Cmd/Ctrl+I: Toggle Agent Inspector Pane
  * - Cmd/Ctrl+M: Toggle Swarm Map Topology
- * - Escape: Hierarchical dismiss (Modals -> Takeover Pause -> Deselect Agent)
+ * - Escape: Hierarchical dismiss (ConfirmDialog -> Modals -> Takeover Pause -> Deselect Agent)
  */
 export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
   const isCommandPaletteOpen = Boolean(options?.isCommandPaletteOpen);
   const onToggleCommandPalette = options?.onToggleCommandPalette;
   const onCloseCommandPalette = options?.onCloseCommandPalette;
   const {
+    confirmDialog,
+    closeConfirmDialog,
     isModelSelectorOpen,
     openModelSelector,
     closeModelSelector,
+    isAddProviderModalOpen,
+    closeAddProviderModal,
     sidebarWidth,
     setSidebarWidth,
     toggleInspector,
@@ -42,15 +46,39 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
     setNewGoalModalOpen,
     isNewTaskModalOpen,
     setNewTaskModalOpen,
+    isSkillsModalOpen,
+    setSkillsModalOpen,
+    isConnectorsModalOpen,
+    setConnectorsModalOpen,
+    isAutomationsModalOpen,
+    setAutomationsModalOpen,
+    isDesktopControlModalOpen,
+    setDesktopControlModalOpen,
+    isDecisionsModalOpen,
+    setDecisionsModalOpen,
+    isAgentSettingsModalOpen,
+    closeAgentSettings,
+    isWorkforceModalOpen,
+    setWorkforceModalOpen,
+    isOnboardingWizardOpen,
+    setOnboardingWizardOpen,
+    previewFile,
+    closeFilePreview,
+    modelUnavailableNotice,
+    dismissModelUnavailableNotice,
     selectedAgentId,
     setSelectedAgentId,
     activeTakeover,
     pauseAgent,
   } = useKinStore(
     useShallow((s) => ({
+      confirmDialog: s.confirmDialog,
+      closeConfirmDialog: s.closeConfirmDialog,
       isModelSelectorOpen: s.isModelSelectorOpen,
       openModelSelector: s.openModelSelector,
       closeModelSelector: s.closeModelSelector,
+      isAddProviderModalOpen: s.isAddProviderModalOpen,
+      closeAddProviderModal: s.closeAddProviderModal,
       sidebarWidth: s.sidebarWidth,
       setSidebarWidth: s.setSidebarWidth,
       toggleInspector: s.toggleInspector,
@@ -68,6 +96,26 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
       setNewGoalModalOpen: s.setNewGoalModalOpen,
       isNewTaskModalOpen: s.isNewTaskModalOpen,
       setNewTaskModalOpen: s.setNewTaskModalOpen,
+      isSkillsModalOpen: s.isSkillsModalOpen,
+      setSkillsModalOpen: s.setSkillsModalOpen,
+      isConnectorsModalOpen: s.isConnectorsModalOpen,
+      setConnectorsModalOpen: s.setConnectorsModalOpen,
+      isAutomationsModalOpen: s.isAutomationsModalOpen,
+      setAutomationsModalOpen: s.setAutomationsModalOpen,
+      isDesktopControlModalOpen: s.isDesktopControlModalOpen,
+      setDesktopControlModalOpen: s.setDesktopControlModalOpen,
+      isDecisionsModalOpen: s.isDecisionsModalOpen,
+      setDecisionsModalOpen: s.setDecisionsModalOpen,
+      isAgentSettingsModalOpen: s.isAgentSettingsModalOpen,
+      closeAgentSettings: s.closeAgentSettings,
+      isWorkforceModalOpen: s.isWorkforceModalOpen,
+      setWorkforceModalOpen: s.setWorkforceModalOpen,
+      isOnboardingWizardOpen: s.isOnboardingWizardOpen,
+      setOnboardingWizardOpen: s.setOnboardingWizardOpen,
+      previewFile: s.previewFile,
+      closeFilePreview: s.closeFilePreview,
+      modelUnavailableNotice: s.modelUnavailableNotice,
+      dismissModelUnavailableNotice: s.dismissModelUnavailableNotice,
       selectedAgentId: s.selectedAgentId,
       setSelectedAgentId: s.setSelectedAgentId,
       activeTakeover: s.activeTakeover,
@@ -75,9 +123,14 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
     }))
   );
 
+  const lastNonZeroSidebarWidthRef = useRef<number>(sidebarWidth > 0 ? sidebarWidth : 260);
   useEffect(() => {
-    let lastNonZeroSidebarWidth = sidebarWidth > 0 ? sidebarWidth : 260;
+    if (sidebarWidth > 0) {
+      lastNonZeroSidebarWidthRef.current = sidebarWidth;
+    }
+  }, [sidebarWidth]);
 
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
       const modifier = isMac ? e.metaKey : e.ctrlKey;
@@ -108,10 +161,10 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
       if (modifier && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         if (sidebarWidth > 0) {
-          lastNonZeroSidebarWidth = sidebarWidth;
+          lastNonZeroSidebarWidthRef.current = sidebarWidth;
           setSidebarWidth(0);
         } else {
-          setSidebarWidth(lastNonZeroSidebarWidth || 260);
+          setSidebarWidth(lastNonZeroSidebarWidthRef.current || 260);
         }
         return;
       }
@@ -132,12 +185,31 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
 
       // 5. Escape: Hierarchical Dismissal
       if (e.key === 'Escape') {
+        if (confirmDialog?.isOpen) {
+          e.preventDefault();
+          closeConfirmDialog();
+          return;
+        }
         if (isCommandPaletteOpen) {
           e.preventDefault();
           onCloseCommandPalette?.();
           return;
         }
-        // Modal priority
+        if (previewFile) {
+          e.preventDefault();
+          closeFilePreview();
+          return;
+        }
+        if (modelUnavailableNotice) {
+          e.preventDefault();
+          dismissModelUnavailableNotice();
+          return;
+        }
+        if (isAddProviderModalOpen) {
+          e.preventDefault();
+          closeAddProviderModal();
+          return;
+        }
         if (isSwarmMapOpen) {
           e.preventDefault();
           setSwarmMapOpen(false);
@@ -178,6 +250,46 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
           setNewTaskModalOpen(false);
           return;
         }
+        if (isSkillsModalOpen) {
+          e.preventDefault();
+          setSkillsModalOpen(false);
+          return;
+        }
+        if (isConnectorsModalOpen) {
+          e.preventDefault();
+          setConnectorsModalOpen(false);
+          return;
+        }
+        if (isAutomationsModalOpen) {
+          e.preventDefault();
+          setAutomationsModalOpen(false);
+          return;
+        }
+        if (isDesktopControlModalOpen) {
+          e.preventDefault();
+          setDesktopControlModalOpen(false);
+          return;
+        }
+        if (isDecisionsModalOpen) {
+          e.preventDefault();
+          setDecisionsModalOpen(false);
+          return;
+        }
+        if (isAgentSettingsModalOpen) {
+          e.preventDefault();
+          closeAgentSettings();
+          return;
+        }
+        if (isWorkforceModalOpen) {
+          e.preventDefault();
+          setWorkforceModalOpen(false);
+          return;
+        }
+        if (isOnboardingWizardOpen) {
+          e.preventDefault();
+          setOnboardingWizardOpen(false);
+          return;
+        }
 
         // Active Machine Takeover Pause
         if (activeTakeover && !isInInput) {
@@ -200,9 +312,13 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    confirmDialog?.isOpen,
+    closeConfirmDialog,
     isModelSelectorOpen,
     openModelSelector,
     closeModelSelector,
+    isAddProviderModalOpen,
+    closeAddProviderModal,
     sidebarWidth,
     setSidebarWidth,
     toggleInspector,
@@ -220,6 +336,26 @@ export function useKeyboardShortcuts(options?: KeyboardShortcutOptions) {
     setNewGoalModalOpen,
     isNewTaskModalOpen,
     setNewTaskModalOpen,
+    isSkillsModalOpen,
+    setSkillsModalOpen,
+    isConnectorsModalOpen,
+    setConnectorsModalOpen,
+    isAutomationsModalOpen,
+    setAutomationsModalOpen,
+    isDesktopControlModalOpen,
+    setDesktopControlModalOpen,
+    isDecisionsModalOpen,
+    setDecisionsModalOpen,
+    isAgentSettingsModalOpen,
+    closeAgentSettings,
+    isWorkforceModalOpen,
+    setWorkforceModalOpen,
+    isOnboardingWizardOpen,
+    setOnboardingWizardOpen,
+    previewFile,
+    closeFilePreview,
+    modelUnavailableNotice,
+    dismissModelUnavailableNotice,
     selectedAgentId,
     setSelectedAgentId,
     activeTakeover,

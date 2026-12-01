@@ -3,7 +3,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import * as childProcess from 'node:child_process';
-import { Channel, Task } from '../../domain/types.js';
 import { OAuthHandler } from '../../api/oauth_handler.js';
 import { CredentialScanner } from '../../security/credential_scanner.js';
 import { ToolGateway } from '../../execution/tool_gateway.js';
@@ -15,13 +14,245 @@ import { HardwareProfiler } from '../../evaluation/hardware_profiler.js';
 import { BaseController } from './base_controller.js';
 
 export class SystemController extends BaseController {
+  private static readonly MAX_HOST_CRED_CACHE_SIZE = 100;
+  private static readonly VALID_PROVIDER_TYPES = new Set([
+    'ollama',
+    'openai',
+    'anthropic',
+    'gemini',
+    'deepseek',
+    'groq',
+    'xai',
+    'azure',
+    'nvidia',
+    'openrouter',
+    'together',
+    'deepinfra',
+    'fireworks',
+    'perplexity',
+    'cerebras',
+    'lmstudio',
+    'vllm',
+    'openai_compatible',
+    'custom',
+  ]);
+
   private scannedHostCredCache = new Map<string, {
     provider: string;
     keyAlias: string;
-    token: string;
+    encryptedToken: string;
     baseUrl?: string;
     expiresAt: number;
   }>();
+
+  private credentialMutationSeq = new Map<string, number>();
+
+  private bumpCredentialMutationSeq(credId: string): number {
+    const next = (this.credentialMutationSeq.get(credId) ?? 0) + 1;
+    this.credentialMutationSeq.set(credId, next);
+    return next;
+  }
+
+  public clearSensitiveCaches(): void {
+    this.scannedHostCredCache.clear();
+  }
+
+  private static isMaskedApiKey(rawKey?: string): boolean {
+    if (!rawKey || typeof rawKey !== 'string') return false;
+    const trimmed = rawKey.trim();
+    return trimmed.includes('...') || trimmed.includes('••••');
+  }
+
+  private maskApiKey(cleanApiKey: string): string {
+    if (cleanApiKey === 'local-no-key') return 'No Key (Local)';
+    if (cleanApiKey.length >= 16) {
+      return `${cleanApiKey.slice(0, 4)}...${cleanApiKey.slice(-4)}`;
+    }
+    if (cleanApiKey.length >= 8) {
+      return `${cleanApiKey.slice(0, 2)}...${cleanApiKey.slice(-2)}`;
+    }
+    return '****...****';
+  }
+
+  private upsertProviderWithBaseUrl(provider: string, keyName: string, baseUrl: string, now: number): void {
+    try {
+      const existingProv = this.db.queryOne<{ id: string }>(
+        'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+        provider
+      );
+      if (existingProv) {
+        this.db.execute(
+          `UPDATE providers SET base_url = ?, api_key_ref = 'managed', is_active = 1 WHERE id = ?`,
+          baseUrl,
+          existingProv.id
+        );
+      } else {
+        this.db.execute(
+          `INSERT INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?)`,
+          provider,
+          keyName || provider,
+          'openai_compatible',
+          baseUrl,
+          'managed',
+          now
+        );
+      }
+    } catch (err) {
+      console.debug('[system_controller] Suppressed exception in catch block:', err);
+    }
+  }
+
+  private reconcileProviderBaseUrl(provider: string): void {
+    try {
+      const existingProv = this.db.queryOne<{ id: string }>(
+        'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+        provider
+      );
+      if (!existingProv) return;
+      const latestCred = this.db.queryOne<{ base_url: string }>(
+        `SELECT base_url FROM managed_credentials
+         WHERE LOWER(TRIM(provider)) = LOWER(TRIM(?))
+           AND is_active = 1
+           AND base_url IS NOT NULL
+           AND TRIM(base_url) != ''
+         ORDER BY updated_at DESC, created_at DESC, rowid DESC
+         LIMIT 1`,
+        provider
+      );
+      this.db.execute(
+        'UPDATE providers SET base_url = ? WHERE id = ?',
+        latestCred?.base_url ? latestCred.base_url.trim() : null,
+        existingProv.id
+      );
+    } catch (err) {
+      console.debug('[system_controller] Suppressed exception in catch block:', err);
+    }
+  }
+
+  private cleanupOrReconcileProviderAfterCredentialRemoval(provider: string): boolean {
+    const remaining = this.db.queryOne<{ count: number }>(
+      'SELECT COUNT(*) as count FROM managed_credentials WHERE LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND is_active = 1',
+      provider
+    );
+    if (!remaining || remaining.count === 0) {
+      this.db.execute('DELETE FROM models WHERE LOWER(TRIM(provider_id)) = LOWER(TRIM(?))', provider);
+      this.db.execute('DELETE FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))', provider);
+      return true;
+    }
+    this.reconcileProviderBaseUrl(provider);
+    return false;
+  }
+
+  private triggerModelDiscovery(
+    provider: string,
+    apiKey: string,
+    baseUrl: string | null,
+    now: number,
+    credId?: string,
+    expectedSeq?: number
+  ): void {
+    const discoveryPromise = (async () => {
+      try {
+        if (this.db.closed || this.isStopping) return;
+        const discovered = await this.modelGateway.fetchProviderModels(provider, apiKey, baseUrl ? { baseUrl } : undefined);
+        if (this.db.closed || this.isStopping) return;
+
+        let persistedCount = 0;
+        let cancelled = false;
+
+        this.db.transactionSync(() => {
+          if (credId) {
+            if (expectedSeq !== undefined && this.credentialMutationSeq.get(credId) !== expectedSeq) {
+              cancelled = true;
+              return;
+            }
+            const activeCred = this.db.queryOne<{
+              id: string;
+              provider: string;
+              base_url: string | null;
+              is_active: number;
+              updated_at: number;
+            }>(
+              'SELECT id, provider, base_url, is_active, updated_at FROM managed_credentials WHERE id = ?',
+              credId
+            );
+            if (
+              !activeCred ||
+              activeCred.is_active !== 1 ||
+              String(activeCred.provider || '').trim().toLowerCase() !== provider ||
+              (activeCred.base_url || null) !== baseUrl ||
+              activeCred.updated_at !== now
+            ) {
+              cancelled = true;
+              return;
+            }
+          } else {
+            const remaining = this.db.queryOne<{ count: number }>(
+              'SELECT COUNT(*) as count FROM managed_credentials WHERE LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND is_active = 1',
+              provider
+            );
+            if (!remaining || remaining.count === 0) {
+              cancelled = true;
+              return;
+            }
+          }
+
+          for (const m of discovered) {
+            if (this.db.closed || this.isStopping) break;
+            try {
+              const rawTargetProvider = String(m.provider || provider).trim().toLowerCase();
+              const existingTargetProv = this.db.queryOne<any>(
+                'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+                rawTargetProvider
+              );
+              const targetProvider = existingTargetProv?.id || rawTargetProvider;
+              if (!existingTargetProv) {
+                try {
+                  this.db.execute(
+                    `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+                     VALUES (?, ?, ?, ?, ?, 1, ?)`,
+                    targetProvider,
+                    targetProvider,
+                    'openai_compatible',
+                    baseUrl || null,
+                    'managed',
+                    now
+                  );
+                } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+              }
+
+              if (this.db.closed || this.isStopping) break;
+              this.db.execute(
+                `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                m.id,
+                targetProvider,
+                m.name,
+                m.contextWindow || 128000,
+                m.maxOutputTokens || 4096,
+                m.supportsTools ? 1 : 0,
+                m.supportsVision ? 1 : 0,
+                now
+              );
+              persistedCount++;
+            } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+          }
+        });
+
+        if (cancelled) return;
+        if (persistedCount > 0 && !this.db.closed && !this.isStopping) {
+          this.broadcastEvent('models:updated', { provider, count: persistedCount });
+        }
+      } catch (err) {
+        console.warn('[KIN CORE] Auto-discovery models warning for ' + provider + ':', err);
+      }
+    })();
+    const wrappedPromise = discoveryPromise.finally(() => {
+      this.inFlightExecutions.delete(wrappedPromise);
+    });
+    this.inFlightExecutions.add(wrappedPromise);
+  }
 
   public async handle(
     req: http.IncomingMessage,
@@ -271,9 +502,18 @@ export class SystemController extends BaseController {
       // 2c. POST /api/models/discover — Live discovery of provider models using API key
       if (req.method === 'POST' && pathname === '/api/models/discover') {
         const body = await this.parseJsonBody<{ provider: string; apiKey?: string; baseUrl?: string; keyAlias?: string }>(req);
-        if (!body.provider) {
+        if (!body.provider || !String(body.provider).trim()) {
           return this.sendJson(res, 400, { error: 'provider is required' });
         }
+        const normProvider = String(body.provider).trim().toLowerCase();
+        const existingProv = this.db.queryOne<any>(
+          'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+          normProvider
+        );
+        const effectiveProviderId = existingProv?.id || normProvider;
+        const effectiveApiKey = SystemController.isMaskedApiKey(body.apiKey)
+          ? undefined
+          : (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined);
         if (body.baseUrl) {
           try {
             const parsedBase = new URL(body.baseUrl);
@@ -286,53 +526,73 @@ export class SystemController extends BaseController {
           } catch (urlErr) {
             return this.sendJson(res, 400, { error: 'Invalid baseUrl URL format' });
           }
-          this.modelGateway.registerCustomProvider(body.provider, body.baseUrl, body.apiKey);
-          if (body.keyAlias && body.keyAlias !== body.provider) {
-            this.modelGateway.registerCustomProvider(body.keyAlias, body.baseUrl, body.apiKey);
+          this.modelGateway.registerCustomProvider(effectiveProviderId, body.baseUrl, undefined);
+          if (effectiveProviderId !== normProvider) {
+            this.modelGateway.registerCustomProvider(normProvider, body.baseUrl, undefined);
+          }
+          if (body.keyAlias && body.keyAlias.trim() && body.keyAlias.trim().toLowerCase() !== normProvider) {
+            this.modelGateway.registerCustomProvider(body.keyAlias.trim(), body.baseUrl, undefined);
           }
         }
-        const discovered = await this.modelGateway.fetchProviderModels(body.provider, body.apiKey, body.baseUrl ? { baseUrl: body.baseUrl } : undefined);
+        const discovered = await this.modelGateway.fetchProviderModels(normProvider, effectiveApiKey, body.baseUrl ? { baseUrl: body.baseUrl } : undefined);
         const now = Date.now();
-        const validTypes = [
-          'ollama', 'openai', 'anthropic', 'gemini', 'deepseek', 'groq', 'xai', 'azure', 'nvidia', 'openrouter',
-          'together', 'deepinfra', 'fireworks', 'perplexity', 'cerebras', 'lmstudio', 'vllm',
-          'openai_compatible', 'custom'
-        ];
-        const pType = validTypes.includes(body.provider.toLowerCase()) ? body.provider.toLowerCase() : (body.baseUrl ? 'openai_compatible' : 'custom');
+        const pType = SystemController.VALID_PROVIDER_TYPES.has(normProvider)
+          ? normProvider
+          : (body.baseUrl ? 'openai_compatible' : 'custom');
         try {
-          this.db.execute(
-            `INSERT OR REPLACE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-             VALUES (?, ?, ?, ?, ?, 1, ?)`,
-            body.provider,
-            body.keyAlias || body.provider,
-            pType,
-            body.baseUrl || null,
-            body.apiKey ? 'managed' : null,
-            now
-          );
+          if (!existingProv) {
+            this.db.execute(
+              `INSERT INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+               VALUES (?, ?, ?, ?, ?, 1, ?)`,
+              effectiveProviderId,
+              body.keyAlias?.trim() || effectiveProviderId,
+              pType,
+              body.baseUrl || null,
+              effectiveApiKey ? 'managed' : null,
+              now
+            );
+          } else {
+            this.db.execute(
+              `UPDATE providers SET name = COALESCE(?, name), provider_type = ?, base_url = COALESCE(?, base_url), api_key_ref = COALESCE(?, api_key_ref), is_active = 1 WHERE id = ?`,
+              body.keyAlias?.trim() || null,
+              pType,
+              body.baseUrl || null,
+              effectiveApiKey ? 'managed' : null,
+              effectiveProviderId
+            );
+          }
         } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
 
         for (const m of discovered) {
           try {
-            if (m.provider && m.provider !== body.provider) {
-              try {
-                this.db.execute(
-                  `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-                   VALUES (?, ?, ?, ?, ?, 1, ?)`,
-                  m.provider,
-                  m.provider,
-                  pType,
-                  body.baseUrl || null,
-                  body.apiKey ? 'managed' : null,
-                  now
-                );
-              } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+            const rawModelProv = m.provider ? String(m.provider).trim().toLowerCase() : normProvider;
+            let modelProviderId = effectiveProviderId;
+            if (rawModelProv && rawModelProv !== normProvider) {
+              const existingModelProv = this.db.queryOne<any>(
+                'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+                rawModelProv
+              );
+              modelProviderId = existingModelProv?.id || rawModelProv;
+              if (!existingModelProv) {
+                try {
+                  this.db.execute(
+                    `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+                     VALUES (?, ?, ?, ?, ?, 1, ?)`,
+                    modelProviderId,
+                    modelProviderId,
+                    pType,
+                    body.baseUrl || null,
+                    effectiveApiKey ? 'managed' : null,
+                    now
+                  );
+                } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+              }
             }
             this.db.execute(
               `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
               m.id,
-              m.provider,
+              modelProviderId,
               m.name,
               m.contextWindow || 128000,
               m.maxOutputTokens || 4096,
@@ -342,16 +602,25 @@ export class SystemController extends BaseController {
             );
           } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
         }
-        this.broadcastEvent('models:updated', { provider: body.provider, count: discovered.length });
+        this.broadcastEvent('models:updated', { provider: effectiveProviderId, count: discovered.length });
         return this.sendJson(res, 200, { success: true, count: discovered.length, models: discovered });
       }
 
       // 2e. POST /api/models/verify-key — Authoritative live verification of provider API key
       if (req.method === 'POST' && pathname === '/api/models/verify-key') {
         const body = await this.parseJsonBody<{ provider: string; apiKey?: string; baseUrl?: string }>(req);
-        if (!body.provider) {
+        if (!body.provider || !String(body.provider).trim()) {
           return this.sendJson(res, 400, { error: 'provider is required' });
         }
+        const normProvider = String(body.provider).trim().toLowerCase();
+        const existingProv = this.db.queryOne<any>(
+          'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+          normProvider
+        );
+        const effectiveProviderId = existingProv?.id || normProvider;
+        const effectiveApiKey = SystemController.isMaskedApiKey(body.apiKey)
+          ? undefined
+          : (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined);
         if (body.baseUrl) {
           try {
             const parsedBase = new URL(body.baseUrl);
@@ -365,16 +634,54 @@ export class SystemController extends BaseController {
             return this.sendJson(res, 400, { error: 'Invalid baseUrl URL format' });
           }
         }
-        const verification = await this.modelGateway.verifyProviderConnection(body.provider, body.apiKey, body.baseUrl);
+        const verification = await this.modelGateway.verifyProviderConnection(normProvider, effectiveApiKey, body.baseUrl);
         if (verification.working && verification.models.length > 0) {
           const now = Date.now();
+          if (!existingProv) {
+            const pType = SystemController.VALID_PROVIDER_TYPES.has(normProvider)
+              ? normProvider
+              : (body.baseUrl ? 'openai_compatible' : 'custom');
+            try {
+              this.db.execute(
+                `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+                 VALUES (?, ?, ?, ?, ?, 1, ?)`,
+                effectiveProviderId,
+                effectiveProviderId,
+                pType,
+                body.baseUrl || null,
+                effectiveApiKey ? 'managed' : null,
+                now
+              );
+            } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+          }
           for (const m of verification.models) {
             try {
+              const rawModelProv = m.provider ? String(m.provider).trim().toLowerCase() : normProvider;
+              let modelProviderId = effectiveProviderId;
+              if (rawModelProv && rawModelProv !== normProvider) {
+                const existingModelProv = this.db.queryOne<any>(
+                  'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+                  rawModelProv
+                );
+                modelProviderId = existingModelProv?.id || rawModelProv;
+                if (!existingModelProv) {
+                  this.db.execute(
+                    `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
+                     VALUES (?, ?, ?, ?, ?, 1, ?)`,
+                    modelProviderId,
+                    modelProviderId,
+                    'openai_compatible',
+                    body.baseUrl || null,
+                    effectiveApiKey ? 'managed' : null,
+                    now
+                  );
+                }
+              }
               this.db.execute(
                 `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
                 m.id,
-                m.provider || body.provider,
+                modelProviderId,
                 m.name || m.id,
                 m.contextWindow || 128000,
                 m.maxOutputTokens || 4096,
@@ -384,17 +691,20 @@ export class SystemController extends BaseController {
               );
             } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
           }
-          this.broadcastEvent('models:updated', { provider: body.provider, count: verification.models.length });
+          this.broadcastEvent('models:updated', { provider: effectiveProviderId, count: verification.models.length });
         } else if (!verification.working) {
           try {
             const remainingActive = this.db.queryOne<any>(
-              'SELECT COUNT(*) as count FROM managed_credentials WHERE provider = ? AND is_active = 1',
-              body.provider
+              'SELECT COUNT(*) as count FROM managed_credentials WHERE LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND is_active = 1',
+              normProvider
             );
             if (!remainingActive || remainingActive.count === 0) {
-              this.db.execute('DELETE FROM models WHERE provider_id = ?', body.provider);
-              this.modelGateway.invalidateProvider(body.provider);
-              this.broadcastEvent('models:updated', { provider: body.provider, count: 0 });
+              this.db.execute('DELETE FROM models WHERE LOWER(TRIM(provider_id)) = LOWER(TRIM(?))', normProvider);
+              this.modelGateway.invalidateProvider(normProvider);
+              if (effectiveProviderId !== normProvider) {
+                this.modelGateway.invalidateProvider(effectiveProviderId);
+              }
+              this.broadcastEvent('models:updated', { provider: effectiveProviderId, count: 0 });
             }
           } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
         }
@@ -402,7 +712,7 @@ export class SystemController extends BaseController {
           success: verification.working,
           working: verification.working,
           valid: verification.valid,
-          provider: body.provider,
+          provider: effectiveProviderId,
           message: verification.message,
           modelCount: verification.modelCount,
           models: verification.models,
@@ -425,40 +735,87 @@ export class SystemController extends BaseController {
             return this.sendJson(res, 400, { error: 'Invalid baseUrl format.' });
           }
         }
+        if (SystemController.isMaskedApiKey(body.apiKey)) {
+          return this.sendJson(res, 400, { error: 'Masked placeholder API key is not permitted. Please supply the full API key.' });
+        }
+        const cleanCustomKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : null;
         const trimmed = body.modelId.trim();
         const slashIdx = trimmed.indexOf('/');
-        const detectedProvider = slashIdx !== -1 ? trimmed.substring(0, slashIdx).toLowerCase() : (body.provider || 'custom');
+        const detectedProvider = slashIdx !== -1
+          ? trimmed.substring(0, slashIdx).trim().toLowerCase()
+          : (String(body.provider || 'custom').trim().toLowerCase() || 'custom');
         const modelName = body.name?.trim() || trimmed;
         const now = Date.now();
-        const validTypes = ['ollama', 'openai', 'anthropic', 'gemini', 'deepseek', 'groq', 'xai', 'azure', 'nvidia', 'openrouter', 'openai_compatible', 'custom'];
-        const providerType = validTypes.includes(detectedProvider) ? detectedProvider : 'custom';
+        const providerType = SystemController.VALID_PROVIDER_TYPES.has(detectedProvider) ? detectedProvider : 'custom';
 
-        const existingProv = this.db.queryOne<any>('SELECT id, base_url, api_key_ref FROM providers WHERE id = ?', detectedProvider);
+        const existingProv = this.db.queryOne<any>('SELECT id, base_url, api_key_ref FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))', detectedProvider);
+        const effectiveProviderId = existingProv ? existingProv.id : detectedProvider;
         if (!existingProv) {
           this.db.execute(
             `INSERT INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
              VALUES (?, ?, ?, ?, ?, 1, ?)`,
-            detectedProvider,
-            detectedProvider,
+            effectiveProviderId,
+            effectiveProviderId,
             providerType,
             body.baseUrl || null,
-            body.apiKey || null,
+            cleanCustomKey ? 'managed' : null,
             now
           );
-        } else if (body.baseUrl || body.apiKey) {
+        } else if (body.baseUrl || cleanCustomKey) {
           this.db.execute(
             `UPDATE providers SET base_url = COALESCE(?, base_url), api_key_ref = COALESCE(?, api_key_ref), is_active = 1 WHERE id = ?`,
             body.baseUrl || null,
-            body.apiKey || null,
-            detectedProvider
+            cleanCustomKey ? 'managed' : null,
+            effectiveProviderId
           );
+        }
+
+        if (cleanCustomKey) {
+          const encryptedKey = SecretVault.getInstance().encrypt(cleanCustomKey);
+          const masked = this.maskApiKey(cleanCustomKey);
+          const fingerprint = crypto.createHash('sha256').update(cleanCustomKey).digest('hex');
+          const existingCred = this.db.queryOne<any>(
+            'SELECT id FROM managed_credentials WHERE (key_fingerprint = ? OR LOWER(TRIM(provider)) = LOWER(TRIM(?))) AND is_active = 1 LIMIT 1',
+            fingerprint,
+            effectiveProviderId
+          );
+          if (existingCred) {
+            this.bumpCredentialMutationSeq(existingCred.id);
+            this.db.execute(
+              `UPDATE managed_credentials SET secret_hash = ?, masked_key = ?, key_fingerprint = ?, base_url = COALESCE(?, base_url), updated_at = ? WHERE id = ?`,
+              encryptedKey,
+              masked,
+              fingerprint,
+              body.baseUrl || null,
+              now,
+              existingCred.id
+            );
+          } else {
+            this.db.execute(
+              `INSERT INTO managed_credentials (id, provider, key_alias, secret_hash, masked_key, key_fingerprint, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, is_active, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              `cred-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              effectiveProviderId,
+              `${effectiveProviderId}-custom`,
+              encryptedKey,
+              masked,
+              fingerprint,
+              body.baseUrl || null,
+              JSON.stringify(['*']),
+              5000000,
+              0,
+              1,
+              now,
+              now
+            );
+          }
         }
 
         this.db.execute(
           `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           trimmed,
-          detectedProvider,
+          effectiveProviderId,
           modelName,
           body.contextWindow || 128000,
           4096,
@@ -467,15 +824,19 @@ export class SystemController extends BaseController {
           now
         );
         if (body.baseUrl) {
-          const endpointName = detectedProvider === 'custom' ? (slashIdx !== -1 ? trimmed.substring(slashIdx + 1) : modelName) : detectedProvider;
-          this.modelGateway.registerCustomProvider(endpointName, body.baseUrl, body.apiKey);
-          this.modelGateway.registerCustomProvider('custom', body.baseUrl, body.apiKey);
-          this.modelGateway.registerCustomProvider(detectedProvider, body.baseUrl, body.apiKey);
+          this.syncModelGatewayProviders();
+          const endpointName = detectedProvider === 'custom' ? (slashIdx !== -1 ? trimmed.substring(slashIdx + 1) : modelName) : effectiveProviderId;
+          this.modelGateway.registerCustomProvider(endpointName, body.baseUrl, undefined);
+          this.modelGateway.registerCustomProvider('custom', body.baseUrl, undefined);
+          this.modelGateway.registerCustomProvider(effectiveProviderId, body.baseUrl, undefined);
+          if (effectiveProviderId !== detectedProvider) {
+            this.modelGateway.registerCustomProvider(detectedProvider, body.baseUrl, undefined);
+          }
         }
         const customModel = {
           id: trimmed,
           name: modelName,
-          provider: detectedProvider,
+          provider: effectiveProviderId,
           contextWindow: body.contextWindow || 128000,
           isCustom: true,
           configured: true,
@@ -527,7 +888,10 @@ export class SystemController extends BaseController {
         if (!decision.allowed) {
           return this.sendJson(res, 403, { error: decision.reason });
         }
-        const result = await this.modelGateway.invoke(cleanPayload);
+        const result = await this.modelGateway.invoke({
+          ...cleanPayload,
+          callerAgentId: 'operator',
+        });
         return this.sendJson(res, 200, result);
       }
 
@@ -1991,10 +2355,13 @@ export class SystemController extends BaseController {
       // 70. POST /api/settings/credentials — Add managed credential (BYOK)
       if (req.method === 'POST' && pathname === '/api/settings/credentials') {
         const body = await this.parseJsonBody<any>(req);
-        const provider = body.provider;
+        const provider = typeof body.provider === 'string'
+          ? body.provider.trim().toLowerCase()
+          : String(body.provider ?? '').trim().toLowerCase();
         const keyName = body.keyName || body.keyAlias || body.key;
         let apiKey = body.apiKey || body.secret || body.value;
-        const baseUrl = (body.baseUrl || body.endpointUrl || body.base_url || '').trim() || null;
+        const rawBaseUrl = body.baseUrl ?? body.endpointUrl ?? body.base_url;
+        const baseUrl = rawBaseUrl ? String(rawBaseUrl).trim() || null : null;
         if (baseUrl) {
           try {
             const parsedUrl = new URL(baseUrl);
@@ -2020,6 +2387,9 @@ export class SystemController extends BaseController {
 
         // Prevent duplicate keys via deterministic SHA-256 fingerprint check
         const cleanApiKey = String(apiKey).trim();
+        if (SystemController.isMaskedApiKey(cleanApiKey)) {
+          return this.sendJson(res, 400, { error: 'Masked placeholder API key cannot be saved. Please enter the full API key.' });
+        }
         const fingerprint = cleanApiKey === 'local-no-key'
           ? crypto.createHash('sha256').update(`local:${baseUrl || 'default'}:${provider}:${keyName}`).digest('hex')
           : crypto.createHash('sha256').update(cleanApiKey).digest('hex');
@@ -2057,13 +2427,8 @@ export class SystemController extends BaseController {
 
         const now = Date.now();
         const credId = `cred-${now}-${Math.random().toString(36).slice(2, 6)}`;
-        const masked = cleanApiKey === 'local-no-key'
-          ? 'No Key (Local)'
-          : cleanApiKey.length >= 16
-            ? `${cleanApiKey.slice(0, 4)}...${cleanApiKey.slice(-4)}`
-            : cleanApiKey.length >= 8
-              ? `${cleanApiKey.slice(0, 2)}...${cleanApiKey.slice(-2)}`
-              : '****...****';
+        const mutationSeq = this.bumpCredentialMutationSeq(credId);
+        const masked = this.maskApiKey(cleanApiKey);
 
         const encryptedKey = SecretVault.getInstance().encrypt(cleanApiKey);
 
@@ -2086,18 +2451,7 @@ export class SystemController extends BaseController {
         );
 
         if (baseUrl) {
-          try {
-            this.db.execute(
-              `INSERT OR REPLACE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-               VALUES (?, ?, ?, ?, ?, 1, ?)`,
-              provider,
-              keyName || provider,
-              'openai_compatible',
-              baseUrl,
-              'managed',
-              now
-            );
-          } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+          this.upsertProviderWithBaseUrl(provider, keyName, baseUrl, now);
         }
         this.syncModelGatewayProviders();
 
@@ -2124,54 +2478,7 @@ export class SystemController extends BaseController {
         this.broadcastEvent('credential:created', credential);
 
         // Automatically trigger live model discovery for the newly added provider key
-        const discoveryPromise = (async () => {
-          try {
-            if (this.db.closed || this.isStopping) return;
-            const discovered = await this.modelGateway.fetchProviderModels(provider, apiKey, baseUrl ? { baseUrl } : undefined);
-            if (this.db.closed || this.isStopping) return;
-            for (const m of discovered) {
-              if (this.db.closed || this.isStopping) break;
-              try {
-                const targetProvider = m.provider || provider;
-                try {
-                  this.db.execute(
-                    `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-                     VALUES (?, ?, ?, ?, ?, 1, ?)`,
-                    targetProvider,
-                    targetProvider,
-                    'openai_compatible',
-                    baseUrl,
-                    'managed',
-                    now
-                  );
-                } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-
-                if (this.db.closed || this.isStopping) break;
-                this.db.execute(
-                  `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                  m.id,
-                  targetProvider,
-                  m.name,
-                  m.contextWindow || 128000,
-                  m.maxOutputTokens || 4096,
-                  m.supportsTools ? 1 : 0,
-                  m.supportsVision ? 1 : 0,
-                  now
-                );
-              } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-            }
-            if (discovered.length > 0 && !this.db.closed && !this.isStopping) {
-              this.broadcastEvent('models:updated', { provider, count: discovered.length });
-            }
-          } catch (err) {
-            console.warn('[KIN CORE] Auto-discovery models warning for ' + provider + ':', err);
-          }
-        })();
-        const wrappedPromise = discoveryPromise.finally(() => {
-          this.inFlightExecutions.delete(wrappedPromise);
-        });
-        this.inFlightExecutions.add(wrappedPromise);
+        this.triggerModelDiscovery(provider, cleanApiKey, baseUrl, now, credId, mutationSeq);
 
         return this.sendJson(res, 201, { success: true, credential });
       }
@@ -2187,9 +2494,21 @@ export class SystemController extends BaseController {
         }
 
         const now = Date.now();
-        const provider = body.provider || existing.provider;
+        const prevProvider = String(existing.provider || '').trim().toLowerCase();
+        const rawProvider = body.provider ? String(body.provider).trim().toLowerCase() : '';
+        const provider = rawProvider || prevProvider;
         const keyName = body.keyName || body.keyAlias || body.key || existing.key_alias;
-        const baseUrl = body.baseUrl !== undefined ? (String(body.baseUrl).trim() || null) : (body.endpointUrl !== undefined ? (String(body.endpointUrl).trim() || null) : (existing.base_url || null));
+        const hasExplicitBaseUrl =
+          body.baseUrl !== undefined || body.endpointUrl !== undefined || body.base_url !== undefined;
+        const rawBaseUrlInput =
+          body.baseUrl !== undefined
+            ? body.baseUrl
+            : body.endpointUrl !== undefined
+              ? body.endpointUrl
+              : body.base_url;
+        const baseUrl = hasExplicitBaseUrl
+          ? (rawBaseUrlInput === null ? null : (String(rawBaseUrlInput).trim() || null))
+          : (existing.base_url || null);
         if (baseUrl) {
           try {
             const parsedUrl = new URL(baseUrl);
@@ -2207,7 +2526,8 @@ export class SystemController extends BaseController {
         let maskedKey = existing.masked_key || '****...****';
         let keyFingerprint = existing.key_fingerprint;
         const apiKey = (body.apiKey || body.secret || body.value || '').trim();
-        if (apiKey && apiKey !== '****...****' && !apiKey.includes('...')) {
+        const hasNewRealApiKey = Boolean(apiKey && !SystemController.isMaskedApiKey(apiKey));
+        if (hasNewRealApiKey) {
           const fingerprint = apiKey === 'local-no-key'
             ? crypto.createHash('sha256').update(`local:${baseUrl || existing.base_url || 'default'}:${provider}:${keyName}`).digest('hex')
             : crypto.createHash('sha256').update(apiKey).digest('hex');
@@ -2240,44 +2560,51 @@ export class SystemController extends BaseController {
           }
           keyFingerprint = fingerprint;
           encryptedKey = SecretVault.getInstance().encrypt(apiKey);
-          maskedKey = apiKey === 'local-no-key'
-            ? 'No Key (Local)'
-            : apiKey.length >= 16
-              ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}`
-              : apiKey.length >= 8
-                ? `${apiKey.slice(0, 2)}...${apiKey.slice(-2)}`
-                : '****...****';
+          maskedKey = this.maskApiKey(apiKey);
         }
 
-        this.db.execute(
-          `UPDATE managed_credentials 
-           SET provider = ?, key_alias = ?, secret_hash = ?, masked_key = ?, key_fingerprint = ?, base_url = ?, scoped_grants_json = ?, max_spend_tokens = ?, updated_at = ?
-           WHERE id = ?`,
-          provider,
-          keyName,
-          encryptedKey,
-          maskedKey,
-          keyFingerprint,
-          baseUrl,
-          JSON.stringify(scopedAgentIds),
-          monthlyQuotaTokens,
-          now,
-          credId
-        );
+        let prevProviderCleared = false;
+        this.db.transactionSync(() => {
+          this.db.execute(
+            `UPDATE managed_credentials 
+             SET provider = ?, key_alias = ?, secret_hash = ?, masked_key = ?, key_fingerprint = ?, base_url = ?, scoped_grants_json = ?, max_spend_tokens = ?, updated_at = ?
+             WHERE id = ?`,
+            provider,
+            keyName,
+            encryptedKey,
+            maskedKey,
+            keyFingerprint,
+            baseUrl,
+            JSON.stringify(scopedAgentIds),
+            monthlyQuotaTokens,
+            now,
+            credId
+          );
 
-        if (baseUrl) {
-          try {
-            this.db.execute(
-              `INSERT OR REPLACE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-               VALUES (?, ?, ?, ?, ?, 1, ?)`,
-              provider,
-              keyName || provider,
-              'openai_compatible',
-              baseUrl,
-              'managed',
-              now
-            );
-          } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+          if (baseUrl) {
+            this.upsertProviderWithBaseUrl(provider, keyName, baseUrl, now);
+          } else if (hasExplicitBaseUrl || provider !== prevProvider) {
+            this.reconcileProviderBaseUrl(provider);
+          }
+          if (prevProvider && prevProvider !== provider) {
+            prevProviderCleared = this.cleanupOrReconcileProviderAfterCredentialRemoval(prevProvider);
+          }
+        });
+
+        const mutationSeq = this.bumpCredentialMutationSeq(credId);
+
+        const endpointChanged = baseUrl !== (existing.base_url || null) || provider !== prevProvider;
+        if (endpointChanged) {
+          this.modelGateway.invalidateProvider(provider);
+          if (prevProvider && prevProvider !== provider) {
+            this.modelGateway.invalidateProvider(prevProvider);
+          }
+          if (existing.key_alias) {
+            this.modelGateway.invalidateProvider(existing.key_alias);
+          }
+        }
+        if (prevProviderCleared) {
+          this.broadcastEvent('models:updated', { provider: prevProvider, count: 0 });
         }
         this.syncModelGatewayProviders();
 
@@ -2303,47 +2630,13 @@ export class SystemController extends BaseController {
 
         this.broadcastEvent('credential:updated', updatedCred);
 
-        if (apiKey && apiKey !== '****...****' && !apiKey.includes('...')) {
-          (async () => {
-            try {
-              const discovered = await this.modelGateway.fetchProviderModels(provider, apiKey, baseUrl ? { baseUrl } : undefined);
-              for (const m of discovered) {
-                try {
-                  if (m.provider && m.provider !== provider) {
-                    try {
-                      this.db.execute(
-                        `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-                         VALUES (?, ?, ?, ?, ?, 1, ?)`,
-                        m.provider,
-                        m.provider,
-                        'openai_compatible',
-                        baseUrl || null,
-                        'managed',
-                        now
-                      );
-                    } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-                  }
-                  this.db.execute(
-                    `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                    m.id,
-                    m.provider,
-                    m.name,
-                    m.contextWindow || 128000,
-                    m.maxOutputTokens || 4096,
-                    m.supportsTools ? 1 : 0,
-                    m.supportsVision ? 1 : 0,
-                    now
-                  );
-                } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-              }
-              if (discovered.length > 0) {
-                this.broadcastEvent('models:updated', { provider, count: discovered.length });
-              }
-            } catch (err) {
-              console.warn('[KIN CORE] Auto-discovery models warning for ' + provider + ':', err);
-            }
-          })();
+        if (hasNewRealApiKey) {
+          this.triggerModelDiscovery(provider, apiKey, baseUrl, now, credId, mutationSeq);
+        } else if (endpointChanged && existing.secret_hash) {
+          const decryptedExisting = SecretVault.getInstance().decrypt(existing.secret_hash);
+          if (decryptedExisting) {
+            this.triggerModelDiscovery(provider, decryptedExisting, baseUrl, now, credId, mutationSeq);
+          }
         }
 
         return this.sendJson(res, 200, { success: true, credential: updatedCred });
@@ -2353,18 +2646,25 @@ export class SystemController extends BaseController {
       const credDeleteMatch = pathname.match(/^\/api\/settings\/credentials\/([^/]+)$/);
       if (req.method === 'DELETE' && credDeleteMatch) {
         const credId = credDeleteMatch[1];
-        const existingCred = this.db.queryOne<any>('SELECT provider, key_alias, base_url FROM managed_credentials WHERE id = ?', credId);
-        this.db.execute('DELETE FROM managed_credentials WHERE id = ?', credId);
-        if (existingCred?.provider) {
-          const remaining = this.db.queryOne<any>(
-            'SELECT COUNT(*) as count FROM managed_credentials WHERE provider = ? AND is_active = 1',
-            existingCred.provider
-          );
-          if (!remaining || remaining.count === 0) {
-            this.db.execute('DELETE FROM models WHERE provider_id = ?', existingCred.provider);
-            this.db.execute('DELETE FROM providers WHERE id = ?', existingCred.provider);
+        let existingCred: any;
+        let normProvider = '';
+        let noRemainingForProvider = false;
+        this.db.transactionSync(() => {
+          this.bumpCredentialMutationSeq(credId);
+          existingCred = this.db.queryOne<any>('SELECT provider, key_alias, base_url FROM managed_credentials WHERE id = ?', credId);
+          this.db.execute('DELETE FROM managed_credentials WHERE id = ?', credId);
+          if (existingCred?.provider) {
+            normProvider = String(existingCred.provider).trim().toLowerCase();
+            noRemainingForProvider = this.cleanupOrReconcileProviderAfterCredentialRemoval(normProvider);
+          }
+        });
+        if (normProvider) {
+          this.modelGateway.invalidateProvider(normProvider);
+          if (existingCred.provider !== normProvider) {
             this.modelGateway.invalidateProvider(existingCred.provider);
-            this.broadcastEvent('models:updated', { provider: existingCred.provider, count: 0 });
+          }
+          if (noRemainingForProvider) {
+            this.broadcastEvent('models:updated', { provider: normProvider, count: 0 });
           }
         }
         if (existingCred?.key_alias) {
@@ -2390,10 +2690,15 @@ export class SystemController extends BaseController {
         }
         const discovered = discoveredRaw.map((c: any) => {
           if (c.id && c.token) {
+            while (this.scannedHostCredCache.size >= SystemController.MAX_HOST_CRED_CACHE_SIZE) {
+              const oldestKey = this.scannedHostCredCache.keys().next().value;
+              if (oldestKey === undefined) break;
+              this.scannedHostCredCache.delete(oldestKey);
+            }
             this.scannedHostCredCache.set(c.id, {
               provider: c.provider,
               keyAlias: c.keyAlias || `${c.provider}-detected`,
-              token: c.token,
+              encryptedToken: SecretVault.getInstance().encrypt(c.token),
               baseUrl: c.baseUrl,
               expiresAt: now + 5 * 60 * 1000,
             });
@@ -2407,9 +2712,17 @@ export class SystemController extends BaseController {
       // 71c. POST /api/settings/credentials/import-discovered — Import detected credential into SQLite
       if (req.method === 'POST' && (pathname === '/api/settings/credentials/import-discovered' || pathname === '/api/credentials/import-discovered')) {
         const body = await this.parseJsonBody<any>(req);
-        const cached = body.id ? this.scannedHostCredCache.get(body.id) : undefined;
-        const provider = cached?.provider || body.provider;
-        const token = cached?.token || body.token;
+        const now = Date.now();
+        let cached = body.id ? this.scannedHostCredCache.get(body.id) : undefined;
+        if (cached && cached.expiresAt <= now) {
+          if (body.id) this.scannedHostCredCache.delete(body.id);
+          cached = undefined;
+        }
+        const rawProvider = cached?.provider || body.provider;
+        const provider = typeof rawProvider === 'string'
+          ? rawProvider.trim().toLowerCase()
+          : String(rawProvider ?? '').trim().toLowerCase();
+        const token = cached ? SecretVault.getInstance().decrypt(cached.encryptedToken) : body.token;
         const keyAlias = body.keyAlias || cached?.keyAlias || `${provider}-detected`;
         const baseUrl = body.baseUrl || cached?.baseUrl;
         if (!provider || !token) {
@@ -2485,7 +2798,9 @@ export class SystemController extends BaseController {
       if (req.method === 'POST' && pathname === '/api/oauth/github/device') {
         const body = await this.parseJsonBody<{ clientId?: string; scope?: string }>(req).catch(() => ({} as any));
         try {
-          const data = await OAuthHandler.startGitHubDeviceFlow(body?.clientId, body?.scope);
+          const data = await OAuthHandler.startGitHubDeviceFlow(body?.clientId, body?.scope, {
+            egressConsentResolver: () => this.server.egressConsent,
+          });
           return this.sendJson(res, 200, { success: true, ...data });
         } catch (err: any) {
           return this.sendJson(res, 400, { success: false, error: err?.message || String(err) });
@@ -2497,7 +2812,9 @@ export class SystemController extends BaseController {
           return this.sendJson(res, 400, { success: false, error: 'deviceCode is required' });
         }
         try {
-          const data = await OAuthHandler.pollGitHubDeviceToken(body.deviceCode, body.clientId);
+          const data = await OAuthHandler.pollGitHubDeviceToken(body.deviceCode, body.clientId, {
+            egressConsentResolver: () => this.server.egressConsent,
+          });
           if (data?.access_token && this.db) {
             const { CredentialScanner } = await import('../../security/credential_scanner.js');
             const imported = CredentialScanner.importCredential(this.db, {
@@ -2522,7 +2839,9 @@ export class SystemController extends BaseController {
           return this.sendJson(res, 400, { success: false, error: 'resourceUrl is required' });
         }
         try {
-          const meta = await OAuthHandler.discoverOAuthMetadata(body.resourceUrl);
+          const meta = await OAuthHandler.discoverOAuthMetadata(body.resourceUrl, {
+            egressConsentResolver: () => this.server.egressConsent,
+          });
           const auth = meta.authorizationEndpoint && body.clientIdMetadataUrl
             ? OAuthHandler.buildMcpOAuth21AuthUrl({
                 authorizationEndpoint: meta.authorizationEndpoint,

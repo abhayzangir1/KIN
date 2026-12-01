@@ -45,6 +45,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     channels,
     activeChannelId,
     setActiveChannel,
+    setActiveMainView,
     sidebarWidth,
     setSidebarWidth,
     isInspectorOpen,
@@ -63,6 +64,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
       channels: s.channels,
       activeChannelId: s.activeChannelId,
       setActiveChannel: s.setActiveChannel,
+      setActiveMainView: s.setActiveMainView,
       sidebarWidth: s.sidebarWidth,
       setSidebarWidth: s.setSidebarWidth,
       isInspectorOpen: s.isInspectorOpen,
@@ -156,11 +158,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         icon: <FolderKanban className="w-4 h-4 text-emerald-400" />,
         run: () => {
           void setActiveProject(proj.id);
+          setActiveMainView('chat');
         },
       });
     }
 
     for (const ch of channels) {
+      if (ch.id.startsWith('dm-') || ch.channelType === 'direct_message' || ch.isPrivate) continue;
       actions.push({
         id: `channel:${ch.id}`,
         label: `Switch Channel: #${ch.name}`,
@@ -170,6 +174,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         icon: <Hash className="w-4 h-4 text-cyan-400" />,
         run: () => {
           void setActiveChannel(ch.id);
+          setActiveMainView('chat');
         },
       });
     }
@@ -182,6 +187,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     channels,
     activeChannelId,
     setActiveChannel,
+    setActiveMainView,
     sidebarWidth,
     setSidebarWidth,
     isInspectorOpen,

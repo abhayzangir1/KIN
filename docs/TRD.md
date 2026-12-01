@@ -1,16 +1,16 @@
 # KIN technical design and requirements
 ## Proposed architecture and engineering direction
 
-**Date:** 2026-10-17
-**Document Version:** 12.0
-**Status:** Synchronized Technical Requirements & Architecture Specification (Verified v12.0)
+**Date:** 2026-11-29
+**Document Version:** 0.1.4 (`kin-workforce`)
+**Status:** Technical Requirements & Architecture Specification (sections marked target/suggested describe design specifications; implemented behavior is tracked in `PROJECT_STATUS.md`)
 **Platform:** Tauri 2 desktop — Windows, macOS, Linux
 **Runtime model:** Tauri shell + Rust native boundary + local TypeScript/Node core (Modular Local Monolith)
 **Target Runtimes:** Node.js >=22.5.0, TypeScript 5.8+, SQLite 3 (WAL Mode via `node:sqlite`), React 18, Vite 6, Tauri 2, Ollama
 **Persistence:** SQLite 3 (WAL mode) + local filesystem
 **Source strategy:** Native KIN domain, selective reuse/adapters for external runtime patterns
 
-> This document defines the technical architecture, execution flow, IPC contracts, and subsystem requirements for KIN v12.0. For runtime verification records and live coverage status, see [Project Status](PROJECT_STATUS.md).
+> This document defines the technical architecture, execution flow, IPC contracts, and subsystem requirements for `kin-workforce` v0.1.4. For runtime verification records and live coverage status, see [Project Status](PROJECT_STATUS.md).
 
 ---
 
@@ -297,25 +297,29 @@ A source or result used to support a claim.
 
 ## 5.1 Data layout
 
+Resolved via `getDataDirectory()` (`core/src/storage/data_directory.ts`) from `KIN_DATA_DIR`, or the host app-data directory (`%APPDATA%\kin` on Windows, `~/Library/Application Support/kin` on macOS, `$XDG_DATA_HOME/kin` or `~/.local/share/kin` on Linux):
+
 ```text
-$KIN_HOME/
-├── config/
-├── database/
-│   └── kin_storage.sqlite
-├── projects/
-│   └── <project-id>/
-│       ├── workspace/
-│       ├── artifacts/
-│       ├── sessions/
-│       └── cache/
-├── agents/
-├── memory/
-├── skills/
-├── spill/
-├── logs/
-├── models/
-├── plugins/
-└── backups/
+<dataDir>/
+├── kin_storage.sqlite      # Authoritative SQLite WAL DB (overridable via KIN_DB_PATH)
+├── kin_storage.sqlite-wal
+├── kin_storage.sqlite-shm
+├── ipc_auth.token          # Loopback IPC bearer token (also mirrored to .kin/ipc_auth.token)
+├── vault.key               # AES-256-GCM master key (fallback: ~/.kin/vault.key)
+├── browser_profiles/       # Persistent Puppeteer profiles
+├── .kin/
+│   └── master_browser_profile/
+└── spill/                  # Output spill artifacts (overridable via KIN_HOME)
+
+<projectRoot>/.kin/
+├── worktrees/              # Ephemeral task Git worktrees
+├── skills/                 # Project-local skills
+├── mcp.json                # Project-scoped MCP server configuration
+└── uploads/                # Project file attachments
+
+~/.kin/
+├── mcp.json                # Global MCP server configuration
+└── workspace_trust.json    # SHA-256 Workspace Trust approvals
 ```
 
 ## 5.2 Authority
@@ -328,16 +332,16 @@ References connect the two.
 
 ## 5.3 SQLite requirements
 
-Use:
+Implemented schema (`core/src/storage/schema.sql`) comprises **36 tables** (**34 base tables + 2 FTS5 virtual tables** `memories_fts` and `messages_fts`), using:
 
-- WAL mode;
-- foreign keys;
+- WAL mode (`PRAGMA journal_mode = WAL`);
+- foreign keys (`PRAGMA foreign_keys = ON`);
 - transactional writes for related state changes;
 - indexes for task/agent/channel/event lookup;
 - FTS5 for lexical retrieval;
 - optional vector extension for semantic retrieval;
 - schema migrations with versioning;
-- backup/restore support.
+- online backup (`VACUUM INTO`) and staged restore support.
 
 ## 5.4 Authoritative Database Schema & Key Invariants
 
@@ -346,7 +350,7 @@ All system state is persisted in an authoritative local SQLite database running 
 1. **Workspaces & Projects**: Root filesystem paths, default autonomy policies (`AUTO`, `ALWAYS_ASK`, `FULL_ACCESS`).
 2. **Agent Personas & Identities**: System prompts, default and active models, domain authority arrays, capability tags.
 3. **Agent Runs (`agent_runs`)**:
-   - `state CHECK (state IN ('created', 'queued', 'running', 'waiting_for_tool', 'waiting_for_approval', 'waiting_for_agent', 'waiting_for_model', 'recovering', 'quota_paused', 'resuming', 'paused', 'completed', 'failed', 'cancelled'))`
+   - `state CHECK (state IN ('created', 'queued', 'running', 'paused_approval', 'paused_rate_limit', 'paused_user', 'resuming', 'cancelling', 'cancelled', 'completed', 'failed', 'quota_paused', 'interrupted', 'waiting_for_tool', 'waiting_for_approval', 'waiting_for_agent', 'waiting_for_model', 'recovering', 'paused'))`
    - `heartbeat_at INTEGER NOT NULL`: Enforces 15-second heartbeat leases.
    - `quota_resets_at INTEGER`: Stores backoff expiry for paused runs.
    - `interrupted_turn INTEGER DEFAULT 0`: Checkpoint turn marker intended to support recovery; this does not imply lossless replay.
@@ -620,14 +624,19 @@ A routing decision must be auditable enough to explain why an agent was or was n
 
 | Command | Syntax & Delimiters | Behavior | Task Creation |
 |---|---|---|---|
-| `/plan` | `/plan[:\n\s]<objective> [\| step1 \| step2]` | Decomposes objective into milestone DAG tasks in SQLite and begins Phase 1 | Yes (DAG tasks) |
-| `/boost` | `/boost[:\n\s]<target>` | Verifies git working tree, WAL stats, and engages maximum autonomy execution | Yes (Audit task) |
+| `/plan` | `/plan[:\n\s]<objective> [\| step1 \| step2]` | Decomposes objective into milestone phase steps / DAG tasks in SQLite and dispatches `@Boss` | Yes (DAG tasks) |
+| `/boost` | `/boost[:\n\s]<target>` | Injects high-autonomy Boost verification directive into active / `@Boss` execution | No (creates tasks only when combined with `/plan` or `/goal`) |
 | `/teamwork-preview` | `/teamwork-preview[:\n\s]` or `/teamwork` | Discovers all project specialists, active models, channel assignments, and project pulse | No |
 | `/goal` | `/goal[:\n\s]<title> [\| desc] [\| criteria]` | Creates persistent goal milestone and initializes first ready task | Yes (Initial task) |
 | `/btw` | `/btw[:\n\s]<query>` | Ephemeral side-query; runs single-turn inference with `💡 [Side Query / BTW]` badge | No |
 | `/grill-me` | `/grill-me[:\n\s]<topic>` | Interactive architectural interview; renders selectable questionnaire card saving to ADR decisions | Yes (ADR decision) |
-| `/schedule` | `/schedule[:\n\s]<duration> <prompt>` | Non-blocking one-shot timer; wakes agent automatically without polling loop | Yes (Schedule item) |
-| `/routine` | `/routine[:\n\s]<interval\|cron> <prompt>` | Proactive recurring cron or interval routine with automated awakening | Yes (Routine item) |
+| `/schedule` / `/timer` | `/schedule[:\n\s]<duration> <prompt>` | Non-blocking one-shot timer (`createOneShotTimer`); wakes agent via 1s SQLite tick loop | Yes (Schedule item) |
+| `/routine` | `/routine[:\n\s]<interval\|cron> <prompt>` | Registers 5-field cron (`createCronSchedule`) or one-shot duration timer (`createOneShotTimer`) | Yes (Routine item) |
+| `/skills` / `/skill` | `/skills (list\|create\|import\|delete)` or `/skill:<slug>` | Lists, creates, imports, deletes, or invokes registered skills | No |
+| `/mcp` | `/mcp [reload\|inspect <tool>]` | Lists MCP tools/servers, hot-reloads connectors, or inspects a tool schema | No |
+| `/decisions` / `/adr` | `/decisions [propose\|create\|choose ...]` | Lists, proposes, or selects Architectural Decision Records (`decisions` table) | No (ADR record) |
+| `/undo` / `/redo` / `/fork` | `/undo`, `/redo`, `/fork [slug]` | Reverts, restores, or forks the project git worktree branch | No |
+| `/compact` / `/browser` / `/learn` | `/compact`, `/browser [url]`, `/learn [lesson]` | Compacts channel turns, inspects/navigates browser, or lists/stores project rules | No |
 
 > **Concurrency & Input Invariants:**
 > - **Channel Queue Lock (`channelQueues`)**: `isAgentActiveInChannel` evaluates active executions AND queued channel promises, preventing incoming burst messages from stampeding duplicate execution loops before an active execution record is registered.
@@ -1025,8 +1034,8 @@ Do not let content redefine:
 ## 18.1 Key Security Invariants & Protections
 
 1. **Strict Path Jail Confinement & Canonical Symlink Checks**: All file read/write operations and artifact download endpoints (`/api/projects/:id/artifacts/file`) validate canonical realpaths derived from `fs.realpathSync`. Target paths must remain strictly within canonical project boundaries. Symlinks pointing to blocked sensitive patterns (`vault.key`, `ipc_auth.token`, `.env`, `.git/config`, `kin_storage.sqlite*`) are rejected with 403 Forbidden.
-2. **VM Sandbox Timer Isolation**: Custom skills executing in the Node.js VM realm (`skill_engine.ts`) use `safeSetTimeout`, which generates pure numeric IDs stored in an outer host Map. Host `NodeJS.Timeout` objects are never returned across the VM boundary, eliminating constructor traversal to the host `Function` constructor.
-3. **Fail-Closed Sandbox Freezing**: Realm initialization and V8 prototype freezing fail closed: any exception thrown during context freezing triggers an immediate `CRITICAL_SANDBOX_FAILURE` exception, blocking untrusted execution with unfrozen prototypes.
+2. **QuickJS-WASM Worker Sandbox (`worker_quickjs.ts`)**: Both `SkillEngine` (64 MB cap) and `ToolEngine` (128 MB cap) execute untrusted JS handlers inside QuickJS-WASM (`core/src/execution/worker_quickjs.ts`) via `worker_threads` with interrupt timeouts, numeric timer handles, disabled `eval`/`Function`/constructor traversal, and frozen prototypes.
+3. **Default-Deny Cloud Egress & SSRF / Workspace Trust**: `EgressConsentPolicy` (`masterEgressEnabled: false` default in `core/src/security/egress_policy.ts`) blocks outbound network calls across model discovery, inference, OAuth, browser, web tools, and remote MCP unless consented while permitting local loopback/Ollama; `ssrf_guard.ts` blocks private/metadata IPs, and `WorkspaceTrustManager` requires SHA-256 approval for repo-local `.kin/*` and `.kin-plugin/*` configurations.
 4. **Terminal Environment Sanitization**: Terminal subprocesses executed by `core_server.ts` pass sanitized environments via `McpClientManager.sanitizeMcpEnv()`. System secrets (`KIN_VAULT_KEY`, `KIN_IPC_TOKEN`, cloud credentials) are stripped, preventing secret inheritance by child shell processes.
 5. **Constant-Time Sign-Off Token Verification**: Operator task sign-off tokens are verified using `crypto.timingSafeEqual` after buffer length verification, eliminating timing side-channel attacks.
 6. **Strict Loopback CORS Origin Filtering**: Loopback CORS origin checking requires explicit colon/port delimiters (`origin === 'http://localhost' || origin.startsWith('http://localhost:')`), preventing spoofed origins such as `http://localhost.attacker.com` from accessing loopback endpoints.

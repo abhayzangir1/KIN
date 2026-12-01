@@ -1,5 +1,4 @@
 import * as http from 'node:http';
-import * as childProcess from 'node:child_process';
 import type { CoreServer } from '../core_server.js';
 import type { KinDatabase } from '../../storage/db.js';
 import type { WorkspaceRepository } from '../../domain/workspace_repository.js';

@@ -28,9 +28,9 @@ const STAGES: StageColumn[] = [
     id: 'backlog',
     label: 'Backlog',
     statuses: ['backlog'],
-    color: 'text-slate-600 dark:text-slate-400',
-    bgColor: 'bg-slate-50 dark:bg-slate-900/30',
-    borderColor: 'border-slate-300 dark:border-slate-800',
+    color: 'text-kin-muted',
+    bgColor: 'bg-kin-card/60',
+    borderColor: 'border-kin-border',
   },
   {
     id: 'ready',
@@ -156,7 +156,7 @@ export const TaskDagView: React.FC = () => {
   // Prerequisite update handler
   const handleSavePrerequisites = async (taskId: string, newPrereqIds: string[]) => {
     try {
-      const res = await fetch(`/api/tasks/${taskId}`, {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dependsOnTaskIds: newPrereqIds }),
@@ -178,27 +178,27 @@ export const TaskDagView: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-slate-50 dark:bg-[#070b14] overflow-hidden text-xs font-sans">
+    <div className="flex-1 flex flex-col min-h-0 bg-kin-bg overflow-hidden text-xs font-sans">
       {/* Top DAG Navigation & Control Bar */}
-      <div className="flex flex-wrap items-center justify-between px-4 py-2.5 bg-white dark:bg-[#0c1222] border-b border-slate-200 dark:border-slate-800 shadow-xs gap-2">
+      <div className="flex flex-wrap items-center justify-between px-4 py-2.5 bg-kin-surface border-b border-kin-border shadow-xs gap-2">
         <div className="flex items-center space-x-3">
           <div className="flex items-center space-x-1.5 text-blue-600 dark:text-blue-400 font-bold">
             <GitCommit className="w-4 h-4" />
             <span className="text-sm">Task Topological DAG</span>
           </div>
-          <span className="text-[11px] font-mono text-slate-500">
+          <span className="text-[11px] font-mono text-kin-muted">
             {filteredTasks.length} task{filteredTasks.length === 1 ? '' : 's'}
           </span>
         </div>
 
         <div className="flex items-center space-x-2">
           {/* Goal Filter */}
-          <div className="flex items-center space-x-1.5 bg-slate-100 dark:bg-[#060911] border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1">
-            <Filter className="w-3.5 h-3.5 text-slate-400" />
+          <div className="flex items-center space-x-1.5 bg-kin-card border border-kin-border rounded-lg px-2 py-1">
+            <Filter className="w-3.5 h-3.5 text-kin-muted" />
             <select
               value={selectedGoalId}
               onChange={(e) => setSelectedGoalId(e.target.value)}
-              className="bg-transparent text-slate-700 dark:text-slate-200 text-xs focus:outline-none cursor-pointer"
+              className="bg-transparent text-kin-text text-xs focus:outline-none cursor-pointer"
             >
               <option value="all">All Goals & Unassigned</option>
               {goals.map((g) => (
@@ -271,11 +271,11 @@ export const TaskDagView: React.FC = () => {
                 className={`flex flex-col rounded-xl border ${stage.borderColor} ${stage.bgColor} p-2.5 shadow-xs`}
               >
                 {/* Column Header */}
-                <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center justify-between pb-2 mb-2 border-b border-kin-border">
                   <span className={`font-bold uppercase tracking-wider text-[11px] ${stage.color}`}>
                     {stage.label}
                   </span>
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-white dark:bg-black/40 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800">
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-kin-surface text-kin-text border border-kin-border">
                     {stageTasks.length}
                   </span>
                 </div>
@@ -283,7 +283,7 @@ export const TaskDagView: React.FC = () => {
                 {/* Task Cards Column */}
                 <div className="flex-1 space-y-2.5 overflow-y-auto pr-1">
                   {stageTasks.length === 0 ? (
-                    <div className="p-4 text-center text-slate-400 dark:text-slate-600 italic text-[11px]">
+                    <div className="p-4 text-center text-kin-subtle italic text-[11px]">
                       No tasks in this stage.
                     </div>
                   ) : (
@@ -299,16 +299,16 @@ export const TaskDagView: React.FC = () => {
                         <div
                           key={task.id}
                           data-task-id={task.id}
-                          className="p-3 bg-white dark:bg-[#0c1220] border border-slate-200 dark:border-slate-800/80 hover:border-blue-400 dark:hover:border-blue-600 rounded-lg shadow-xs space-y-2 transition cursor-default"
+                          className="p-3 bg-kin-surface border border-kin-border hover:border-blue-500 rounded-lg shadow-xs space-y-2 transition cursor-default"
                         >
                           <div className="flex items-start justify-between gap-1.5">
-                            <span className="font-semibold text-slate-800 dark:text-slate-100 text-xs leading-snug line-clamp-2">
+                            <span className="font-semibold text-kin-text text-xs leading-snug line-clamp-2">
                               {task.title}
                             </span>
                             <button
                               type="button"
                               onClick={() => deleteTask(task.id)}
-                              className="text-slate-400 hover:text-red-500 p-0.5 transition cursor-pointer shrink-0"
+                              className="text-kin-muted hover:text-red-500 p-0.5 transition cursor-pointer shrink-0"
                               title="Delete task"
                             >
                               <Trash2 className="w-3 h-3" />
@@ -316,7 +316,7 @@ export const TaskDagView: React.FC = () => {
                           </div>
 
                           {task.description && (
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                            <p className="text-[11px] text-kin-muted line-clamp-2">
                               {task.description}
                             </p>
                           )}
@@ -332,11 +332,11 @@ export const TaskDagView: React.FC = () => {
                           )}
 
                           {/* Task Action Bar */}
-                          <div className="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800/60 text-[10px] font-mono">
+                          <div className="flex items-center justify-between pt-1 border-t border-kin-border/60 text-[10px] font-mono">
                             <button
                               type="button"
                               onClick={() => setEditingPrereqTask(task)}
-                              className="flex items-center space-x-1 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 transition cursor-pointer"
+                              className="flex items-center space-x-1 text-kin-muted hover:text-blue-600 dark:hover:text-blue-400 transition cursor-pointer"
                               title="Manage prerequisites and dependency links"
                             >
                               <Settings2 className="w-3 h-3" />

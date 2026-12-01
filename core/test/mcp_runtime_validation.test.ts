@@ -137,6 +137,13 @@ describe('MCP Runtime End-to-End Validation', () => {
     const dbPath = path.join(tempDir, 'test.db');
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const actualPort = await server.start();
+    server.workspaceRepo.createProject({
+      id: 'proj-mcp-reload-test',
+      workspaceId: 'ws-default',
+      name: 'MCP Reload Test Project',
+      repoPath: tempDir,
+      createdAt: Date.now(),
+    });
 
     try {
       const reloadRes = await fetch(`http://127.0.0.1:${actualPort}/api/mcp/reload`, {
@@ -472,6 +479,13 @@ describe('MCP Runtime End-to-End Validation', () => {
     const dbPath = path.join(tempDir, 'server_test.db');
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const actualPort = await server.start();
+    server.workspaceRepo.createProject({
+      id: 'proj-mcp-server-test',
+      workspaceId: 'ws-default',
+      name: 'MCP Server Test Project',
+      repoPath: tempDir,
+      createdAt: Date.now(),
+    });
 
     try {
       // 1. Explicitly reload to pick up testServer
@@ -937,6 +951,13 @@ describe('MCP Runtime End-to-End Validation', () => {
     const dbPath = path.join(tempDir, 'reload_test.db');
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const actualPort = await server.start();
+    server.workspaceRepo.createProject({
+      id: 'proj-mcp-hotreload-test',
+      workspaceId: 'ws-default',
+      name: 'MCP Hot Reload Test Project',
+      repoPath: tempDir,
+      createdAt: Date.now(),
+    });
 
     try {
       // 1. Initial reload returns 0 tools

@@ -4,11 +4,13 @@
 // Prevents zombie/orphaned child processes upon app exit or crash.
 // ============================================================================
 
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -196,6 +198,48 @@ pub mod unix_impl {
             }
         }
 
+        /// Clean up any lingering process groups without unconditionally sleeping
+        /// 200ms when the tracked child group has already exited cleanly.
+        pub fn cleanup_remaining_if_any() {
+            let pgids: Vec<i32> = {
+                let mut lock = get_child_pgids().lock().unwrap_or_else(|p| p.into_inner());
+                lock.drain(..).filter(|&p| p > 1).collect()
+            };
+
+            for slot in &ATOMIC_PGIDS {
+                slot.store(0, Ordering::SeqCst);
+            }
+
+            let alive_pgids: Vec<i32> = pgids
+                .into_iter()
+                .filter(|&pgid| unsafe {
+                    if libc::kill(-pgid, 0) == 0 {
+                        true
+                    } else {
+                        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                    }
+                })
+                .collect();
+
+            if alive_pgids.is_empty() {
+                return;
+            }
+
+            for &pgid in &alive_pgids {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(200));
+
+            for &pgid in &alive_pgids {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+
         /// Signal-safe cleanup invoked directly from signal handlers
         pub fn cleanup_signal_safe() {
             // Async-signal-safe: Only atomic operations and libc::kill.
@@ -232,15 +276,47 @@ impl Drop for ProcessSupervisor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    NoChild,
+    AlreadyExited,
+    GracefulExit,
+    ForcedKill,
+}
+
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(5000);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const HEALTH_IO_TIMEOUT: Duration = Duration::from_millis(800);
+const HEALTH_TOTAL_TIMEOUT: Duration = Duration::from_millis(1400);
+const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
+
 static GLOBAL_SUPERVISOR: OnceLock<Mutex<Option<ProcessSupervisor>>> = OnceLock::new();
-static CHILD_STDIN: OnceLock<Mutex<Option<std::process::ChildStdin>>> = OnceLock::new();
+static TRACKED_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static SHUTDOWN_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static SUPERVISOR_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn get_supervisor() -> &'static Mutex<Option<ProcessSupervisor>> {
     GLOBAL_SUPERVISOR.get_or_init(|| Mutex::new(None))
 }
 
+fn get_tracked_child() -> &'static Mutex<Option<Child>> {
+    TRACKED_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn get_shutdown_mutex() -> &'static Mutex<()> {
+    SHUTDOWN_MUTEX.get_or_init(|| Mutex::new(()))
+}
+
 impl ProcessSupervisor {
     pub fn init() -> Result<(), String> {
+        let mut lock = get_supervisor()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lock.is_some() {
+            return Ok(());
+        }
+
         let supervisor = Self {
             #[cfg(windows)]
             win_job: Some(windows_impl::WinJobSupervisor::new()?),
@@ -248,20 +324,124 @@ impl ProcessSupervisor {
             unix_sup: Some(unix_impl::UnixProcessSupervisor::new()),
         };
 
-        let mut lock = get_supervisor().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *lock = Some(supervisor);
         Ok(())
     }
 
-    pub fn shutdown() {
-        crate::log_diagnostic("[KIN SUPERVISOR] ProcessSupervisor shutdown invoked.");
-        if let Some(lock_cell) = CHILD_STDIN.get() {
-            if let Ok(mut guard) = lock_cell.lock() {
-                *guard = None;
+    pub fn track_child(child: Child) {
+        // Strict global lock order: SHUTDOWN_MUTEX -> TRACKED_CHILD.
+        let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let previous = {
+            let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+            guard.replace(child)
+        };
+        if let Some(mut old_child) = previous {
+            crate::log_diagnostic(
+                "[KIN SUPERVISOR] Replacing previously tracked child process; terminating previous handle.",
+            );
+            let _ = Self::terminate_child_gracefully(&mut old_child, Duration::from_millis(500));
+        }
+    }
+
+    pub fn has_tracked_child() -> bool {
+        let guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+        guard.is_some()
+    }
+
+    pub fn terminate_child_gracefully(child: &mut Child, timeout: Duration) -> ShutdownOutcome {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drop(child.stdin.take());
+                crate::log_diagnostic(&format!(
+                    "[KIN SUPERVISOR] Tracked daemon had already exited with status: {:?}",
+                    status
+                ));
+                return ShutdownOutcome::AlreadyExited;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::log_diagnostic(&format!(
+                    "[KIN SUPERVISOR WARNING] try_wait before stdin EOF failed: {}",
+                    e
+                ));
             }
         }
+
+        // Closing stdin pipe signals core/src/start_daemon.ts to trigger CoreServer.stop()
+        drop(child.stdin.take());
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    crate::log_diagnostic(&format!(
+                        "[KIN SUPERVISOR] Daemon exited gracefully after stdin EOF with status: {:?}",
+                        status
+                    ));
+                    return ShutdownOutcome::GracefulExit;
+                }
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(SHUTDOWN_POLL_INTERVAL.min(remaining));
+                }
+                Err(e) => {
+                    crate::log_diagnostic(&format!(
+                        "[KIN SUPERVISOR WARNING] try_wait during graceful shutdown failed: {}",
+                        e
+                    ));
+                    break;
+                }
+            }
+        }
+
+        crate::log_diagnostic(&format!(
+            "[KIN SUPERVISOR WARNING] Daemon did not exit within {:?} after stdin EOF; forcing kill.",
+            timeout
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
+        ShutdownOutcome::ForcedKill
+    }
+
+    pub fn shutdown() {
+        let _ = Self::shutdown_with_timeout(GRACEFUL_SHUTDOWN_TIMEOUT);
+    }
+
+    pub fn shutdown_with_timeout(timeout: Duration) -> ShutdownOutcome {
+        crate::log_diagnostic("[KIN SUPERVISOR] ProcessSupervisor shutdown invoked.");
+        SUPERVISOR_EPOCH.fetch_add(1, Ordering::SeqCst);
+
+        // Strict lock order: SHUTDOWN_MUTEX -> TRACKED_CHILD.
+        // Serializes concurrent callers so a second caller cannot exit app(0) before the
+        // first caller finishes waiting for graceful daemon teardown / WAL checkpoint.
+        let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+
+        let maybe_child = {
+            let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+            guard.take()
+        };
+
+        if let Some(mut child) = maybe_child {
+            let outcome = Self::terminate_child_gracefully(&mut child, timeout);
+            #[cfg(unix)]
+            {
+                if outcome == ShutdownOutcome::ForcedKill {
+                    unix_impl::UnixProcessSupervisor::cleanup();
+                } else {
+                    unix_impl::UnixProcessSupervisor::cleanup_remaining_if_any();
+                }
+            }
+            return outcome;
+        }
+
         #[cfg(unix)]
-        unix_impl::UnixProcessSupervisor::cleanup();
+        unix_impl::UnixProcessSupervisor::cleanup_remaining_if_any();
+
+        ShutdownOutcome::NoChild
     }
 
     #[cfg(windows)]
@@ -286,12 +466,152 @@ impl ProcessSupervisor {
     }
 
     pub fn is_daemon_active(port: u16) -> bool {
-        let addr_str = format!("127.0.0.1:{}", port);
-        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
-        } else {
-            false
+        Self::probe_health_endpoint(port)
+    }
+
+    fn probe_health_endpoint(port: u16) -> bool {
+        if port == 0 {
+            return false;
         }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = match TcpStream::connect_timeout(&addr, HEALTH_CONNECT_TIMEOUT) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let _ = stream.set_read_timeout(Some(HEALTH_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HEALTH_IO_TIMEOUT));
+
+        let request = format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
+            port
+        );
+        if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+
+        let deadline = Instant::now() + HEALTH_TOTAL_TIMEOUT;
+        let mut buf: Vec<u8> = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 2048];
+        let mut header_end: Option<(usize, usize)> = None;
+
+        while header_end.is_none() {
+            if Instant::now() >= deadline || buf.len() >= MAX_HEALTH_RESPONSE_BYTES {
+                return false;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    let allowed = MAX_HEALTH_RESPONSE_BYTES.saturating_sub(buf.len());
+                    if n > allowed {
+                        return false;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    header_end = find_header_end(&buf);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+
+        let (hdr_end, delim_len) = header_end.unwrap();
+        let header_str = match std::str::from_utf8(&buf[..hdr_end]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let meta = match parse_http_response_head(header_str) {
+            Some(m) => m,
+            None => return false,
+        };
+
+        let mut body_raw = buf[hdr_end + delim_len..].to_vec();
+
+        let body_bytes: Vec<u8> = if meta.is_chunked {
+            loop {
+                match try_decode_chunked(&body_raw) {
+                    ChunkedParse::Complete(decoded) => break decoded,
+                    ChunkedParse::Invalid => return false,
+                    ChunkedParse::Incomplete => {
+                        if Instant::now() >= deadline
+                            || hdr_end + delim_len + body_raw.len() >= MAX_HEALTH_RESPONSE_BYTES
+                        {
+                            return false;
+                        }
+                        match stream.read(&mut tmp) {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                let remaining_cap =
+                                    MAX_HEALTH_RESPONSE_BYTES.saturating_sub(hdr_end + delim_len + body_raw.len());
+                                if n > remaining_cap {
+                                    return false;
+                                }
+                                body_raw.extend_from_slice(&tmp[..n]);
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                }
+            }
+        } else if let Some(content_len) = meta.content_length {
+            if content_len > MAX_HEALTH_RESPONSE_BYTES {
+                return false;
+            }
+            while body_raw.len() < content_len {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        let remaining_cap = MAX_HEALTH_RESPONSE_BYTES.saturating_sub(body_raw.len());
+                        let take = n.min(remaining_cap);
+                        body_raw.extend_from_slice(&tmp[..take]);
+                        if take < n && body_raw.len() < content_len {
+                            return false;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            body_raw.truncate(content_len);
+            body_raw
+        } else {
+            loop {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining_cap = MAX_HEALTH_RESPONSE_BYTES.saturating_sub(body_raw.len());
+                        if n > remaining_cap {
+                            return false;
+                        }
+                        body_raw.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            body_raw
+        };
+
+        let val: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+
+        let status_ok = val.get("status").and_then(|v| v.as_str()) == Some("ok");
+        let db_connected = val
+            .get("database")
+            .and_then(|d| d.get("connected"))
+            .and_then(|c| c.as_bool())
+            == Some(true);
+
+        status_ok && db_connected
     }
 
     pub fn resolve_data_dir() -> PathBuf {
@@ -330,11 +650,27 @@ impl ProcessSupervisor {
     pub fn resolve_port() -> u16 {
         std::env::var("KIN_PORT")
             .ok()
-            .and_then(|p| p.parse::<u16>().ok())
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
             .unwrap_or(54321)
     }
 
+    fn clear_and_terminate_tracked_on_abort() {
+        // Strict global lock order: SHUTDOWN_MUTEX -> TRACKED_CHILD.
+        let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let maybe_child = {
+            let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+            guard.take()
+        };
+        if let Some(mut c) = maybe_child {
+            let _ = Self::terminate_child_gracefully(&mut c, Duration::from_millis(500));
+            #[cfg(unix)]
+            unix_impl::UnixProcessSupervisor::cleanup_remaining_if_any();
+        }
+    }
+
     pub fn spawn_core_daemon_if_needed() -> Result<(), String> {
+        let start_epoch = SUPERVISOR_EPOCH.load(Ordering::SeqCst);
         let port = Self::resolve_port();
         if Self::is_daemon_active(port) {
             crate::log_diagnostic(&format!("[KIN SUPERVISOR] Daemon is already active on port {}", port));
@@ -395,6 +731,10 @@ impl ProcessSupervisor {
         }
 
         if let Some(sidecar_path) = found_sidecar {
+            if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+                return Err("Shutdown invoked during daemon startup".to_string());
+            }
+
             println!("[KIN SUPERVISOR] Found standalone sidecar binary at: {:?}", sidecar_path);
             let mut command = Command::new(&sidecar_path);
             command.env("KIN_PORT", port.to_string());
@@ -409,7 +749,7 @@ impl ProcessSupervisor {
                 }
             }
             command.current_dir(&kin_data_dir);
-            command.stdin(std::process::Stdio::piped());
+            command.stdin(Stdio::piped());
 
             #[cfg(windows)]
             {
@@ -423,13 +763,7 @@ impl ProcessSupervisor {
                 command.process_group(0);
             }
 
-            let mut child = command.spawn().map_err(|e| format!("Failed to spawn sidecar daemon: {}", e))?;
-            if let Some(stdin_handle) = child.stdin.take() {
-                let cell = CHILD_STDIN.get_or_init(|| Mutex::new(None));
-                if let Ok(mut guard) = cell.lock() {
-                    *guard = Some(stdin_handle);
-                }
-            }
+            let child = command.spawn().map_err(|e| format!("Failed to spawn sidecar daemon: {}", e))?;
 
             #[cfg(windows)]
             {
@@ -454,11 +788,37 @@ impl ProcessSupervisor {
                 }
             }
 
+            Self::track_child(child);
+            if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+                Self::clear_and_terminate_tracked_on_abort();
+                return Err("Shutdown invoked during daemon startup".to_string());
+            }
+
             // Wait briefly for daemon port to be ready (80 * 300ms = 24s for cold Defender scans)
             for _ in 0..80 {
                 std::thread::sleep(Duration::from_millis(300));
-                if let Ok(Some(status)) = child.try_wait() {
-                    eprintln!("[KIN SUPERVISOR] Sidecar daemon exited prematurely with status: {:?}", status);
+                if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+                    Self::clear_and_terminate_tracked_on_abort();
+                    return Err("Shutdown invoked during daemon startup".to_string());
+                }
+                let exited_prematurely = {
+                    let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+                    match guard.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(Some(status)) => {
+                                eprintln!(
+                                    "[KIN SUPERVISOR] Sidecar daemon exited prematurely with status: {:?}",
+                                    status
+                                );
+                                guard.take();
+                                true
+                            }
+                            _ => false,
+                        },
+                        None => return Err("Shutdown invoked during daemon startup".to_string()),
+                    }
+                };
+                if exited_prematurely {
                     break;
                 }
                 if Self::is_daemon_active(port) {
@@ -468,10 +828,14 @@ impl ProcessSupervisor {
             }
 
             println!("[KIN SUPERVISOR] Sidecar failed to bind to port {}. Falling back to development runner...", port);
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
+            Self::clear_and_terminate_tracked_on_abort();
+            if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+                return Err("Shutdown invoked during daemon startup".to_string());
             }
+        }
+
+        if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+            return Err("Shutdown invoked during daemon startup".to_string());
         }
 
         // 2. Fall back to development start_daemon.js via Node
@@ -532,13 +896,7 @@ impl ProcessSupervisor {
             command.process_group(0);
         }
 
-        let mut child = command.spawn().map_err(|e| format!("Failed to spawn daemon: {}", e))?;
-        if let Some(stdin_handle) = child.stdin.take() {
-            let cell = CHILD_STDIN.get_or_init(|| Mutex::new(None));
-            if let Ok(mut guard) = cell.lock() {
-                *guard = Some(stdin_handle);
-            }
-        }
+        let child = command.spawn().map_err(|e| format!("Failed to spawn daemon: {}", e))?;
 
         #[cfg(windows)]
         {
@@ -563,11 +921,37 @@ impl ProcessSupervisor {
             }
         }
 
+        Self::track_child(child);
+        if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+            Self::clear_and_terminate_tracked_on_abort();
+            return Err("Shutdown invoked during daemon startup".to_string());
+        }
+
         // Wait briefly for daemon port to be ready, actively checking for premature child exit
         for _ in 0..15 {
             std::thread::sleep(Duration::from_millis(300));
-            if let Ok(Some(status)) = child.try_wait() {
-                let err_msg = format!("[KIN SUPERVISOR ERROR] Daemon process exited prematurely with status: {:?}", status);
+            if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
+                Self::clear_and_terminate_tracked_on_abort();
+                return Err("Shutdown invoked during daemon startup".to_string());
+            }
+            let premature_status = {
+                let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+                match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            guard.take();
+                            Some(status)
+                        }
+                        _ => None,
+                    },
+                    None => return Err("Shutdown invoked during daemon startup".to_string()),
+                }
+            };
+            if let Some(status) = premature_status {
+                let err_msg = format!(
+                    "[KIN SUPERVISOR ERROR] Daemon process exited prematurely with status: {:?}",
+                    status
+                );
                 crate::log_diagnostic(&err_msg);
                 eprintln!("{}", err_msg);
                 return Err(err_msg);
@@ -578,20 +962,164 @@ impl ProcessSupervisor {
             }
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
+        let final_status = {
+            let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+            match guard.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        guard.take();
+                        Some(status)
+                    }
+                    _ => None,
+                },
+                None => return Err("Shutdown invoked during daemon startup".to_string()),
+            }
+        };
+        if let Some(status) = final_status {
             let err_msg = format!("[KIN SUPERVISOR ERROR] Daemon process exited with status: {:?}", status);
             crate::log_diagnostic(&err_msg);
             return Err(err_msg);
         }
 
         if !Self::is_daemon_active(port) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let err_msg = format!("[KIN SUPERVISOR ERROR] Daemon failed to bind to port {} within timeout limit", port);
+            Self::clear_and_terminate_tracked_on_abort();
+            let err_msg = format!(
+                "[KIN SUPERVISOR ERROR] Daemon failed to bind to port {} within timeout limit",
+                port
+            );
             crate::log_diagnostic(&err_msg);
             return Err(err_msg);
         }
 
         Ok(())
+    }
+}
+
+struct HttpResponseHead {
+    content_length: Option<usize>,
+    is_chunked: bool,
+}
+
+enum ChunkedParse {
+    Complete(Vec<u8>),
+    Incomplete,
+    Invalid,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn parse_http_response_head(head: &str) -> Option<HttpResponseHead> {
+    let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
+    let status_line = lines.next()?;
+    let mut parts = status_line.split_ascii_whitespace();
+    let version = parts.next()?;
+    let code = parts.next()?;
+    if !version.starts_with("HTTP/1.") || code != "200" {
+        return None;
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = match line.split_once(':') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val_trimmed = value.trim();
+        if name_lower == "transfer-encoding" {
+            if val_trimmed
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .any(|t| t == "chunked")
+            {
+                is_chunked = true;
+            }
+        } else if name_lower == "content-length" {
+            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = val_trimmed.parse::<usize>().ok()?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return None;
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    Some(HttpResponseHead {
+        content_length,
+        is_chunked,
+    })
+}
+
+fn try_decode_chunked(data: &[u8]) -> ChunkedParse {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    loop {
+        let rest = &data[pos..];
+        let line_end = match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(idx) => idx,
+            None => return ChunkedParse::Incomplete,
+        };
+        let size_line = match std::str::from_utf8(&rest[..line_end]) {
+            Ok(s) => s,
+            Err(_) => return ChunkedParse::Invalid,
+        };
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ChunkedParse::Invalid;
+        }
+        let chunk_size = match usize::from_str_radix(hex_part, 16) {
+            Ok(sz) if sz <= MAX_HEALTH_RESPONSE_BYTES => sz,
+            _ => return ChunkedParse::Invalid,
+        };
+        pos += line_end + 2;
+
+        if chunk_size == 0 {
+            // Require terminating CRLF (or trailers ending in CRLFCRLF)
+            let tail = &data[pos..];
+            if tail.starts_with(b"\r\n") {
+                return ChunkedParse::Complete(out);
+            }
+            if tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                return ChunkedParse::Complete(out);
+            }
+            return ChunkedParse::Incomplete;
+        }
+
+        if out.len().saturating_add(chunk_size) > MAX_HEALTH_RESPONSE_BYTES {
+            return ChunkedParse::Invalid;
+        }
+        if data.len() < pos + chunk_size + 2 {
+            return ChunkedParse::Incomplete;
+        }
+        out.extend_from_slice(&data[pos..pos + chunk_size]);
+        if &data[pos + chunk_size..pos + chunk_size + 2] != b"\r\n" {
+            return ChunkedParse::Invalid;
+        }
+        pos += chunk_size + 2;
     }
 }

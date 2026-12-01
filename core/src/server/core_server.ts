@@ -7,11 +7,10 @@
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import * as childProcess from 'node:child_process';
 import * as crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { AgentDefinition, AgentIdentity, Channel, Goal, Task, TaskStatus, Decision, DecisionStatus, AgentEvaluation, ManagedCredential } from '../domain/types.js';
+import { AgentDefinition, AgentIdentity } from '../domain/types.js';
 import { KinDatabase } from '../storage/db.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 import { MigrationRunner } from '../storage/migration_runner.js';
@@ -26,9 +25,8 @@ import { EventLedger } from '../security/event_ledger.js';
 import { Sentinel } from '../security/sentinel.js';
 import { isPathWithinRoot } from '../security/path_jail.js';
 import { LoopBreaker } from '../kernel/loop_breaker.js';
-import { ModelGateway, separateThinkingAndContent } from '../execution/model_gateway.js';
+import { ENV_CAPABLE_PROVIDERS, ModelGateway, resolveProviderEnvApiKey, separateThinkingAndContent } from '../execution/model_gateway.js';
 import { ContextCompiler } from '../context/context_compiler.js';
-import { ContextCompactor } from '../context/context_compactor.js';
 import { ToolGateway, hasDirectMessageCompletionToken } from '../execution/tool_gateway.js';
 import { ToolEngine } from '../execution/tool_engine.js';
 import { SchedulerService } from '../automation/scheduler.js';
@@ -40,28 +38,28 @@ import { DesktopController } from '../computer/desktop_controller.js';
 import { BrowserController } from '../browser/browser_controller.js';
 import { RecoveryEngine } from '../recovery/recovery_engine.js';
 import { FinancialSafetyShield } from '../policy/financial_safety.js';
-import { MemoryRepository, OCCConflictError } from '../domain/memory_repository.js';
+import { MemoryRepository } from '../domain/memory_repository.js';
 import { ComputerSupervisor } from '../computer/computer_supervisor.js';
 import { SecretVault } from '../security/secret_vault.js';
 import { SecretBroker } from '../security/secret_broker.js';
-import { CredentialScanner } from '../security/credential_scanner.js';
 import { OAuthHandler } from '../api/oauth_handler.js';
 import { GoalRepository } from '../domain/goal_repository.js';
 import { WorktreeManager } from '../execution/worktree_manager.js';
 import { type EgressConsentSettings } from '../security/egress_policy.js';
 import { Router } from './router.js';
-import { v4 as uuidv4 } from 'uuid';
 
 export interface CoreServerOptions {
   port?: number;
   dbPath?: string;
   requireIpcAuth?: boolean;
+  defaultRepoPath?: string;
 }
 
 export class CoreServer {
   public router: Router;
   public port: number;
   public requireIpcAuth: boolean;
+  public defaultRepoPath: string;
   public ipcAuthToken: string = '';
   private server?: http.Server;
   public db: KinDatabase;
@@ -179,6 +177,12 @@ export class CoreServer {
     }
     this.port = options.port ?? 54321;
     this.requireIpcAuth = options.requireIpcAuth ?? (this.port !== 0);
+    this.defaultRepoPath = options.defaultRepoPath
+      ? path.resolve(options.defaultRepoPath)
+      : process.env.KIN_DEFAULT_REPO_PATH
+      ? path.resolve(process.env.KIN_DEFAULT_REPO_PATH)
+      : process.cwd();
+    const ipcTokenBaseDir = options.defaultRepoPath ? this.defaultRepoPath : process.cwd();
     const dataDir = getDataDirectory();
     this.dbPath = options.dbPath ?? (process.env.KIN_DB_PATH ? path.resolve(process.env.KIN_DB_PATH) : path.resolve(dataDir, 'kin_storage.sqlite'));
     this.db = new KinDatabase({ dbPath: this.dbPath });
@@ -191,7 +195,7 @@ export class CoreServer {
         const candidateTokenPaths = [
           path.join(dataDir, 'ipc_auth.token'),
           path.join(dataDir, '.kin', 'ipc_auth.token'),
-          path.resolve(process.cwd(), '.kin', 'ipc_auth.token'),
+          path.resolve(ipcTokenBaseDir, '.kin', 'ipc_auth.token'),
         ];
         let foundToken = '';
         for (const cp of candidateTokenPaths) {
@@ -244,7 +248,7 @@ export class CoreServer {
           }
         }
         try {
-          const cwdKin = path.resolve(process.cwd(), '.kin');
+          const cwdKin = path.resolve(ipcTokenBaseDir, '.kin');
           if (!fs.existsSync(cwdKin)) fs.mkdirSync(cwdKin, { recursive: true });
           fs.writeFileSync(path.join(cwdKin, 'ipc_auth.token'), this.ipcAuthToken, { encoding: 'utf-8', mode: 0o600 });
         } catch (err: unknown) {
@@ -285,17 +289,23 @@ export class CoreServer {
       console.debug('[core_server] Suppressed egress consent load error:', e);
     }
 
+    OAuthHandler.setEgressConsentResolver(() => this.egressConsent);
+
     this.modelGateway = new ModelGateway({
       egressConsentResolver: () => this.egressConsent,
       apiKeyResolver: (provider: string, callerAgentId?: string) => {
+        const isTrustedSystem = callerAgentId === 'system' || callerAgentId === 'operator';
+        const normalizedCaller = typeof callerAgentId === 'string' ? callerAgentId.trim() : '';
+        let anyRowMatched = false;
         try {
           const rows = this.db.query<any>(
             `SELECT id, provider, key_alias, secret_hash, scoped_grants_json, max_spend_tokens, current_spend_tokens 
              FROM managed_credentials 
-             WHERE (provider = ? OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
+             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
              ORDER BY CASE WHEN id = ? THEN 1 WHEN key_alias = ? OR LOWER(key_alias) = LOWER(?) THEN 2 ELSE 3 END, updated_at DESC`,
             provider, provider, provider, provider, provider, provider, provider
           );
+          anyRowMatched = rows.length > 0;
           for (const row of rows) {
             if (row && row.secret_hash) {
               // Enforce spend cap
@@ -307,21 +317,18 @@ export class CoreServer {
               ) {
                 continue;
               }
-              if (row.scoped_grants_json) {
-                try {
-                  const grants: string[] = JSON.parse(row.scoped_grants_json);
-                  if (!Array.isArray(grants)) {
-                    continue;
-                  }
-                  if (callerAgentId !== undefined && callerAgentId !== 'system' && callerAgentId !== 'operator') {
-                    const normalizedCaller = callerAgentId.trim();
-                    if (!grants.includes('*') && (!normalizedCaller || !grants.includes(normalizedCaller))) {
-                      continue;
-                    }
-                  }
-                } catch {
+              try {
+                const grants: string[] = JSON.parse(row.scoped_grants_json || '[]');
+                if (!Array.isArray(grants)) {
                   continue;
                 }
+                if (!isTrustedSystem) {
+                  if (!grants.includes('*') && (!normalizedCaller || !grants.includes(normalizedCaller))) {
+                    continue;
+                  }
+                }
+              } catch {
+                continue;
               }
               const vault = SecretVault.getInstance();
               const decrypted = vault.decrypt(row.secret_hash);
@@ -329,28 +336,19 @@ export class CoreServer {
             }
           }
         } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
-        if (provider === 'openrouter') return process.env.OPENROUTER_API_KEY;
-        if (provider === 'openai') return process.env.OPENAI_API_KEY;
-        if (provider === 'anthropic') return process.env.ANTHROPIC_API_KEY;
-        if (provider === 'deepseek') return process.env.DEEPSEEK_API_KEY;
-        if (provider === 'gemini') return process.env.GEMINI_API_KEY;
-        if (provider === 'groq') return process.env.GROQ_API_KEY;
-        if (provider === 'xai') return process.env.XAI_API_KEY;
-        if (provider === 'nvidia') return process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY;
-        if (provider === 'azure') return process.env.AZURE_OPENAI_API_KEY || process.env.AZURE_API_KEY;
-        if (provider === 'together') return process.env.TOGETHER_API_KEY;
-        if (provider === 'deepinfra') return process.env.DEEPINFRA_API_KEY;
-        if (provider === 'fireworks') return process.env.FIREWORKS_API_KEY;
-        if (provider === 'perplexity') return process.env.PERPLEXITY_API_KEY;
-        if (provider === 'cerebras') return process.env.CEREBRAS_API_KEY;
-        return undefined;
+        if (!isTrustedSystem || anyRowMatched) {
+          return undefined;
+        }
+        return resolveProviderEnvApiKey(provider);
       },
       allKeysResolver: (provider: string, callerAgentId?: string) => {
+        const isTrustedSystem = callerAgentId === 'system' || callerAgentId === 'operator';
+        const normalizedCaller = typeof callerAgentId === 'string' ? callerAgentId.trim() : '';
         try {
           const rows = this.db.query<any>(
             `SELECT id, provider, key_alias, secret_hash, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens 
              FROM managed_credentials 
-             WHERE (provider = ? OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
+             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
              ORDER BY CASE WHEN id = ? THEN 1 WHEN key_alias = ? OR LOWER(key_alias) = LOWER(?) THEN 2 ELSE 3 END, updated_at DESC`,
             provider, provider, provider, provider, provider, provider, provider
           );
@@ -366,21 +364,18 @@ export class CoreServer {
             ) {
               continue;
             }
-            if (r.scoped_grants_json) {
-              try {
-                const grants: string[] = JSON.parse(r.scoped_grants_json);
-                if (!Array.isArray(grants)) {
-                  continue;
-                }
-                if (callerAgentId !== undefined && callerAgentId !== 'system' && callerAgentId !== 'operator') {
-                  const normalizedCaller = callerAgentId.trim();
-                  if (!grants.includes('*') && (!normalizedCaller || !grants.includes(normalizedCaller))) {
-                    continue;
-                  }
-                }
-              } catch {
+            try {
+              const grants: string[] = JSON.parse(r.scoped_grants_json || '[]');
+              if (!Array.isArray(grants)) {
                 continue;
               }
+              if (!isTrustedSystem) {
+                if (!grants.includes('*') && (!normalizedCaller || !grants.includes(normalizedCaller))) {
+                  continue;
+                }
+              }
+            } catch {
+              continue;
             }
             const decrypted = vault.decrypt(r.secret_hash) || r.secret_hash;
             result.push({ id: r.id, key: decrypted, keyAlias: r.key_alias, baseUrl: r.base_url || undefined });
@@ -394,7 +389,7 @@ export class CoreServer {
       onUsage: (provider: string, tokensUsed: { totalTokens: number }) => {
         try {
           this.db.execute(
-            'UPDATE managed_credentials SET current_spend_tokens = current_spend_tokens + ?, updated_at = ? WHERE id = (SELECT id FROM managed_credentials WHERE (provider = ? OR key_alias = ?) AND is_active = 1 ORDER BY updated_at DESC LIMIT 1)',
+            'UPDATE managed_credentials SET current_spend_tokens = current_spend_tokens + ?, updated_at = ? WHERE id = (SELECT id FROM managed_credentials WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 ORDER BY updated_at DESC LIMIT 1)',
             tokensUsed.totalTokens,
             Date.now(),
             provider,
@@ -418,14 +413,22 @@ export class CoreServer {
         if (defaultOpenRouterKey) {
           const now = Date.now();
           const encryptedKey = SecretVault.getInstance().encrypt(defaultOpenRouterKey);
+          const maskedKey = defaultOpenRouterKey.length >= 16
+            ? `${defaultOpenRouterKey.slice(0, 4)}...${defaultOpenRouterKey.slice(-4)}`
+            : defaultOpenRouterKey.length >= 8
+              ? `${defaultOpenRouterKey.slice(0, 2)}...${defaultOpenRouterKey.slice(-2)}`
+              : '****...****';
+          const keyFingerprint = crypto.createHash('sha256').update(defaultOpenRouterKey).digest('hex');
           this.db.execute(
-            `INSERT INTO managed_credentials (id, provider, key_alias, secret_hash, scoped_grants_json, max_spend_tokens, current_spend_tokens, is_active, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO managed_credentials (id, provider, key_alias, secret_hash, masked_key, key_fingerprint, scoped_grants_json, max_spend_tokens, current_spend_tokens, is_active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             `cred-${now}-openrouter`,
             'openrouter',
             'OpenRouter Environment Credential',
             encryptedKey,
-            JSON.stringify([]),
+            maskedKey,
+            keyFingerprint,
+            JSON.stringify(['*']),
             5000000,
             0,
             1,
@@ -446,6 +449,7 @@ export class CoreServer {
       memoryRepo: this.memoryRepo,
       agentRepo: this.agentRepo,
       toolEngine: this.toolEngine,
+      egressConsentResolver: () => this.egressConsent,
     });
     this.toolGateway.setToolEngine(this.toolEngine);
     this.toolGateway.setMemoryRepository(this.memoryRepo);
@@ -762,7 +766,10 @@ export class CoreServer {
     this.skillEngine = new SkillEngine(this.db, { repoRoot });
     this.toolGateway.setSkillEngine(this.skillEngine);
     this.recoveryEngine = new RecoveryEngine(this.skillEngine);
-    this.mcpClient = new McpClientManager(repoRoot);
+    this.mcpClient = new McpClientManager({
+      projectRoot: repoRoot,
+      egressConsentResolver: () => this.egressConsent,
+    });
     this.mcpClient.setSamplingHandler(async ({ messages, maxTokens }) => {
       const sentinel = Sentinel.getInstance();
       const decision = sentinel.evaluate({
@@ -789,6 +796,7 @@ export class CoreServer {
         messages: sanitizedMsgs,
         maxTokens: Math.min(maxTokens || 512, 1024),
         temperature: 0.2,
+        callerAgentId: 'system',
       });
       return {
         role: 'assistant',
@@ -811,7 +819,7 @@ export class CoreServer {
     RunnerAdapterRegistry.register(this.nativeRunnerAdapter, true);
 
     // Initialize Event-Driven Coalesced Wakeup Queue (1000ms debounce)
-    this.wakeupQueue = new WakeupQueue(1000, async (event, coalescedCount) => {
+    this.wakeupQueue = new WakeupQueue(1000, async (event, _coalescedCount) => {
       const ag = this.agentRepo.getIdentity(event.agentId);
       if (ag) {
         await this.executeAgentResponse(
@@ -1220,7 +1228,7 @@ export class CoreServer {
       this.workspaceRepo.createWorkspace({
         id: 'ws-default',
         name: 'KIN Core Workspace',
-        rootPath: process.cwd(),
+        rootPath: this.defaultRepoPath,
         defaultAutonomyMode: 'AUTO',
         createdAt: now,
         updatedAt: now,
@@ -1233,7 +1241,7 @@ export class CoreServer {
         id: 'proj-kin',
         workspaceId: 'ws-default',
         name: 'KIN',
-        repoPath: process.cwd(),
+        repoPath: this.defaultRepoPath,
         settings: { defaultBranch: 'main' },
         createdAt: now,
         updatedAt: now,
@@ -1602,7 +1610,7 @@ export class CoreServer {
       return { valid: false, root: normTarget, error: `Forbidden: projectRoot '${targetRoot}' cannot be the filesystem root.` };
     }
 
-    const baseAllowedDirs = [process.cwd(), os.tmpdir(), ...this.monorepoRoot];
+    const baseAllowedDirs = [process.cwd(), ...this.monorepoRoot];
 
     const resolveCanonical = (p: string) => {
       let resolvedDir = path.resolve(p);
@@ -1875,6 +1883,9 @@ export class CoreServer {
       } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
     }
     this.runAbortControllers.clear();
+    try {
+      this.router?.channelController?.clearActiveControllers?.();
+    } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
 
     for (const takeover of this.takeoverStates.values()) {
       takeover.isAborted = true;
@@ -1920,9 +1931,12 @@ export class CoreServer {
       });
     }
 
-    // 7. Clear wakeup queue before closing SQLite database connection
+    // 7. Clear wakeup queue and sensitive caches before closing SQLite database connection
     try {
       this.wakeupQueue?.clear?.();
+    } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
+    try {
+      this.router?.systemController?.clearSensitiveCaches?.();
     } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
 
     // 8. Close SQLite database connection last
@@ -1984,23 +1998,23 @@ export class CoreServer {
       );
       for (const prov of providers) {
         if (prov.base_url) {
-          this.modelGateway.registerCustomProvider(prov.id, prov.base_url, prov.api_key_ref);
+          const providerKey = prov.api_key_ref === 'managed' ? undefined : prov.api_key_ref;
+          this.modelGateway.registerCustomProvider(prov.id, prov.base_url, providerKey);
           if (prov.name && prov.name.toLowerCase() !== prov.id.toLowerCase()) {
-            this.modelGateway.registerCustomProvider(prov.name, prov.base_url, prov.api_key_ref);
+            this.modelGateway.registerCustomProvider(prov.name, prov.base_url, providerKey);
           }
         }
       }
-      // 2. Reconcile managed_credentials table
-      const credsWithBaseUrl = this.db.query<{ id: string; provider: string; key_alias: string; base_url: string; secret_hash: string }>(
-        `SELECT id, provider, key_alias, base_url, secret_hash FROM managed_credentials WHERE is_active = 1 AND base_url IS NOT NULL AND base_url != '' ORDER BY updated_at ASC`
+      // 2. Reconcile managed_credentials table (register baseUrls; keys resolve via apiKeyResolver with grant/cap enforcement)
+      const credsWithBaseUrl = this.db.query<{ id: string; provider: string; key_alias: string; base_url: string }>(
+        `SELECT id, provider, key_alias, base_url FROM managed_credentials WHERE is_active = 1 AND base_url IS NOT NULL AND TRIM(base_url) != '' ORDER BY updated_at ASC, created_at ASC, rowid ASC`
       );
       for (const c of credsWithBaseUrl) {
-        const decrypted = SecretVault.getInstance().decrypt(c.secret_hash) || c.secret_hash;
         if (c.provider) {
-          this.modelGateway.registerCustomProvider(c.provider, c.base_url, decrypted);
+          this.modelGateway.registerCustomProvider(c.provider, c.base_url, undefined);
         }
         if (c.key_alias && c.key_alias.toLowerCase() !== c.provider.toLowerCase()) {
-          this.modelGateway.registerCustomProvider(c.key_alias, c.base_url, decrypted);
+          this.modelGateway.registerCustomProvider(c.key_alias, c.base_url, undefined);
         }
       }
     } catch (err) {
@@ -2238,18 +2252,33 @@ export class CoreServer {
   public handleCors(res: http.ServerResponse, req?: http.IncomingMessage): void {
     if (res.headersSent) return;
     const origin = req?.headers?.origin;
+    const appendVaryOrigin = () => {
+      const existingVary = res.getHeader('Vary');
+      if (!existingVary) {
+        res.setHeader('Vary', 'Origin');
+      } else {
+        const str = Array.isArray(existingVary) ? existingVary.join(', ') : String(existingVary);
+        if (!str.toLowerCase().split(',').map((v) => v.trim()).includes('origin')) {
+          res.setHeader('Vary', `${str}, Origin`);
+        }
+      }
+    };
     if (res.hasHeader('Access-Control-Allow-Origin') && !origin) {
       // Never overwrite an existing Access-Control-Allow-Origin if it was already set and req?.headers?.origin is missing
     } else {
       if (this.requireIpcAuth) {
         if (origin && this.isAllowedOrigin(origin, req)) {
           res.setHeader('Access-Control-Allow-Origin', origin);
+          appendVaryOrigin();
         } else if (!origin && !res.hasHeader('Access-Control-Allow-Origin')) {
           res.setHeader('Access-Control-Allow-Origin', 'http://localhost:5173');
         }
       } else {
         if (origin || !res.hasHeader('Access-Control-Allow-Origin')) {
           res.setHeader('Access-Control-Allow-Origin', origin || '*');
+          if (origin) {
+            appendVaryOrigin();
+          }
         }
       }
     }
@@ -2323,7 +2352,9 @@ export class CoreServer {
     if (isOAuthCallback) {
       const code = parsedUrl.searchParams.get('code') || '';
       const state = parsedUrl.searchParams.get('state') || '';
-      const result = await OAuthHandler.handleCallback(code, state, this.db, this.port);
+      const result = await OAuthHandler.handleCallback(code, state, this.db, this.port, {
+        egressConsentResolver: () => this.egressConsent,
+      });
       if (result.success && result.provider) {
         this.syncModelGatewayProviders();
         this.broadcastEvent('credentials:updated', { provider: result.provider });
@@ -2407,12 +2438,17 @@ export class CoreServer {
         const sseOrigin = this.requireIpcAuth
           ? (req.headers.origin && this.isAllowedOrigin(req.headers.origin, req) ? req.headers.origin : 'http://localhost:5173')
           : (req.headers.origin || '*');
-        res.writeHead(200, {
+        const sseHeaders: http.OutgoingHttpHeaders = {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
           'Access-Control-Allow-Origin': sseOrigin,
-        });
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (req.headers.origin && sseOrigin === req.headers.origin) {
+          sseHeaders['Vary'] = 'Origin';
+        }
+        res.writeHead(200, sseHeaders);
         res.write(': connected\n\n');
         this.sseClients.add(res);
 
@@ -2499,6 +2535,15 @@ export class CoreServer {
     return null;
   }
 
+  private getSeaModule(): { isSea?: () => boolean; getAsset?: (key: string) => ArrayBuffer | ArrayBufferView } | null {
+    try {
+      const reqFn = typeof require === 'function' ? require : undefined;
+      return reqFn ? reqFn('node:sea') : null;
+    } catch {
+      return null;
+    }
+  }
+
   private tryServeStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
     const uiDistDir = this.resolveUiDistDir();
 
@@ -2521,7 +2566,16 @@ export class CoreServer {
       '.wasm': 'application/wasm',
     };
 
-    let safeRelPath = decodeURIComponent(pathname.replace(/^\/+/, ''));
+    let safeRelPath: string;
+    try {
+      safeRelPath = decodeURIComponent(pathname.replace(/^\/+/, ''));
+    } catch (err) {
+      if (err instanceof URIError) {
+        this.sendJson(res, 400, { error: 'Bad Request: Malformed URI path' }, req);
+        return true;
+      }
+      throw err;
+    }
     if (!safeRelPath || safeRelPath === '') {
       safeRelPath = 'index.html';
     }
@@ -2529,25 +2583,36 @@ export class CoreServer {
     if (!uiDistDir) {
       // Fallback to embedded Node SEA assets when running as a standalone binary
       try {
-        const reqFn = typeof require === 'function' ? require : undefined;
-        const sea = reqFn ? reqFn('node:sea') : null;
-        if (sea && typeof sea.isSea === 'function' && sea.isSea()) {
+        const sea = this.getSeaModule();
+        if (sea && typeof sea.isSea === 'function' && sea.isSea() && typeof sea.getAsset === 'function') {
           const tryAsset = (rel: string): { buf: Buffer; ext: string } | null => {
             try {
-              const raw = sea.getAsset(`ui/dist/${rel}`);
-              return { buf: Buffer.from(raw), ext: path.extname(rel).toLowerCase() };
+              const raw = sea.getAsset!(`ui/dist/${rel}`);
+              return { buf: Buffer.from(raw as ArrayBuffer), ext: path.extname(rel).toLowerCase() };
             } catch {
               return null;
             }
           };
-          const hit = tryAsset(safeRelPath) || (!path.extname(safeRelPath) ? tryAsset('index.html') : null);
+          const hasExtension = path.extname(safeRelPath) !== '';
+          const hit = tryAsset(safeRelPath) || (!hasExtension ? tryAsset('index.html') : null);
           if (hit) {
+            this.handleCors(res, req);
             res.writeHead(200, {
               'Content-Type': mimeTypes[hit.ext] || 'application/octet-stream',
               'Content-Length': hit.buf.length,
               'Cache-Control': hit.ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+              'X-Content-Type-Options': 'nosniff',
             });
             res.end(hit.buf);
+            return true;
+          }
+          if (hasExtension) {
+            this.handleCors(res, req);
+            res.writeHead(404, {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end('Asset Not Found');
             return true;
           }
         }
@@ -2589,6 +2654,7 @@ export class CoreServer {
             'Content-Type': contentType,
             'Content-Length': stat.size,
             'Cache-Control': cacheControl,
+            'X-Content-Type-Options': 'nosniff',
           });
           fs.createReadStream(targetPath).pipe(res);
           return true;
@@ -2611,6 +2677,7 @@ export class CoreServer {
             'Content-Type': 'text/html; charset=utf-8',
             'Content-Length': stat.size,
             'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
           });
           fs.createReadStream(indexPath).pipe(res);
           return true;
@@ -2619,7 +2686,10 @@ export class CoreServer {
     }
 
     // Missing asset with file extension -> return 404 text
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.writeHead(404, {
+      'Content-Type': 'text/plain',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end('Asset Not Found');
     return true;
   }
@@ -3024,7 +3094,7 @@ export class CoreServer {
           ...def.role.toLowerCase().split(/\s+/),
           ...def.domainAuthority.map((d) => d.toLowerCase()),
         ];
-        return keywords.some((k) => k.length > 2 && contentLower.includes(k));
+        return keywords.some((k) => k.length > 2 && ActivationEngine.matchesWholeKeyword(contentLower, k));
       });
 
       if (matchingSpecialist) {
@@ -3201,6 +3271,22 @@ export class CoreServer {
     }
   }
 
+  private broadcastAgentMessageCreated(
+    msg: { id: string; channelId: string; senderId: string; content: string; createdAt: number; productivityScore?: number },
+    displayName: string
+  ): void {
+    this.broadcastEvent('message:created', {
+      id: msg.id,
+      channelId: msg.channelId,
+      senderId: msg.senderId,
+      senderName: (displayName || 'Agent').replace(/^@/, ''),
+      senderType: 'agent',
+      content: msg.content,
+      createdAt: msg.createdAt,
+      productivityScore: msg.productivityScore,
+    });
+  }
+
   /**
    * Asynchronously triggers agent run, compiles context with cross-channel memory,
    * invokes ModelGateway with complete conversation trajectory, persists response message to SQLite,
@@ -3258,6 +3344,23 @@ export class CoreServer {
       this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'thinking' });
 
       let run: any = null;
+      let worktreeInfo: { worktreePath: string; branch: string; isShadowRepo: boolean } | null = null;
+      let worktreeHandled = false;
+      let worktreeRepoRoot: string = this.defaultRepoPath;
+      const cleanupEphemeralWorktree = async () => {
+        if (!worktreeInfo || worktreeHandled) return;
+        worktreeHandled = true;
+        try {
+          const wm = new WorktreeManager(worktreeRepoRoot);
+          await wm.removeWorktree(worktreeInfo.worktreePath);
+          await wm.deleteBranch(worktreeInfo.branch);
+        } catch (wtCleanErr) {
+          console.warn('[KIN CORE] Ephemeral worktree cleanup notice:', wtCleanErr);
+        }
+        if (run?.id) {
+          this.preservedWorktrees.delete(run.id);
+        }
+      };
       try {
         // 1. Spawn or reuse run in AgentKernel
       if (existingRunId) {
@@ -3317,6 +3420,7 @@ export class CoreServer {
             console.warn(`[KIN TASK LEASE] Failed to claim task ${activeTaskId} for agent ${agent.id} (lease held by another run). Aborting execution.`);
             this.kernel.transitionState(run.id, 'failed', `Could not acquire task lease for task ${activeTaskId}`);
             this.activeAgentExecutions.delete(agent.id);
+            this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
             return;
           }
           activeFenceToken = this.taskRepo.getFenceToken(activeTaskId);
@@ -3324,6 +3428,7 @@ export class CoreServer {
           console.warn('[KIN LEASE WARNING]', leaseErr);
           this.kernel.transitionState(run.id, 'failed', `Error acquiring task lease: ${leaseErr}`);
           this.activeAgentExecutions.delete(agent.id);
+          this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
           return;
         }
       }
@@ -3611,13 +3716,14 @@ export class CoreServer {
       const loopCheck = this.loopBreaker.evaluateThread(trajectory);
       if (loopCheck.action === 'halt_and_escalate') {
         const warningMsg = `🛑 Stagnation Guard: Circular or stagnant discussion detected (${loopCheck.stagnantTurns} turns). Halting automated loop and escalating to human operator.`;
-        this.channelService.sendMessage({
+        const haltReply = this.channelService.sendMessage({
           channelId,
           senderId: agent.id,
           senderType: 'agent',
           content: warningMsg,
           productivityScore: 0,
         });
+        this.broadcastAgentMessageCreated(haltReply, agent.displayName);
         if (run?.id) {
           try { this.kernel.transitionState(run.id, 'waiting_for_approval', 'Halted due to stagnant discussion'); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
         }
@@ -3704,10 +3810,10 @@ export class CoreServer {
       const agentDef = this.agentRepo.getDefinition(freshIdentity.definitionId) || def;
       const defCapabilities = agentDef?.capabilities || [];
       const project = this.workspaceRepo.getProject(targetProjectId);
-      const repoRoot = project?.repoPath || process.cwd();
+      const repoRoot = project?.repoPath || this.defaultRepoPath;
+      worktreeRepoRoot = repoRoot;
 
       // Check if coding task to provision isolated git worktree
-      let worktreeInfo: { worktreePath: string; branch: string; isShadowRepo: boolean } | null = null;
       let effectiveWorktreeRoot = repoRoot;
       const isCoding = !!(activeTaskId || defCapabilities.includes('worktree') || triggerMsg?.content?.toLowerCase().includes('code') || triggerMsg?.content?.toLowerCase().includes('refactor') || triggerMsg?.content?.toLowerCase().includes('implement') || triggerMsg?.content?.toLowerCase().includes('fix') || triggerMsg?.content?.toLowerCase().includes('bug'));
       if (isCoding) {
@@ -3735,13 +3841,14 @@ export class CoreServer {
           if (run?.id) {
             try { this.kernel.transitionState(run.id, 'failed', `Worktree isolation setup failed: ${wtErr?.message || wtErr}`); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
           }
-          this.channelService.sendMessage({
+          const wtFailReply = this.channelService.sendMessage({
             channelId,
             senderId: freshIdentity.id,
             senderType: 'agent',
             content: `⚠️ Task blocked: Failed to provision an isolated git worktree (${wtErr?.message || 'unknown error'}). Execution aborted to preserve repository isolation.`,
             productivityScore: 0,
           });
+          this.broadcastAgentMessageCreated(wtFailReply, freshIdentity.displayName);
           this.activeAgentExecutions.delete(freshIdentity.id);
           this.broadcastEvent('agent:state', { agentId: freshIdentity.id, channelId, status: 'idle' });
           return;
@@ -4042,6 +4149,25 @@ export class CoreServer {
       this.broadcastEvent('takeover:finished', { runId: run.id, agentId: freshIdentity.id });
 
       if (loopResult.isQuotaPaused) {
+        if (worktreeInfo && !worktreeHandled) {
+          try {
+            const wm = new WorktreeManager(repoRoot);
+            const diff = await wm.generateDiff(worktreeInfo.worktreePath);
+            if (diff && diff.trim().length > 0) {
+              this.preservedWorktrees.set(run.id, {
+                worktreePath: worktreeInfo.worktreePath,
+                branch: worktreeInfo.branch,
+                repoRoot,
+                isShadowRepo: worktreeInfo.isShadowRepo,
+              });
+              worktreeHandled = true;
+            } else {
+              await cleanupEphemeralWorktree();
+            }
+          } catch {
+            await cleanupEphemeralWorktree();
+          }
+        }
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
         const resetTimeStr = new Date(loopResult.quotaResetAt || Date.now() + 60000).toLocaleTimeString();
@@ -4065,6 +4191,7 @@ export class CoreServer {
       }
 
       if (loopResult.isModelUnavailable || (loopResult.isError && loopResult.modelId)) {
+        await cleanupEphemeralWorktree();
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
         this.broadcastEvent('agent:model_unavailable', {
@@ -4121,7 +4248,7 @@ export class CoreServer {
         threadParentId = undefined;
       }
       let agentReply: any = null;
-      if (!loopResult.isAborted) {
+      if (!loopResult.isAborted && loopResult.finalContent && loopResult.finalContent.trim().length > 0) {
         agentReply = this.channelService.sendMessage({
           channelId,
           senderId: agent.id,
@@ -4151,6 +4278,7 @@ export class CoreServer {
       let worktreeMergeFailed = false;
       let worktreeMergeError: string | null = null;
       if (worktreeInfo) {
+        worktreeHandled = true;
         if (loopResult.requiresApproval || (loopResult.interrupted && loopResult.requiresApproval)) {
           // Preserve worktree branch and directory for pending approval resolution
           this.preservedWorktrees.set(run.id, {
@@ -4223,6 +4351,18 @@ export class CoreServer {
             console.warn('[KIN CORE] Notice updating task status to blocked on merge failure:', tErr);
           }
         }
+        if (agentReply) {
+          this.broadcastAgentMessageCreated(agentReply, agent.displayName);
+        }
+        const mergeErrReply = this.channelService.sendMessage({
+          channelId,
+          senderId: agent.id,
+          senderType: 'agent',
+          content: `⚠️ ${diagMsg}`,
+          parentMessageId: threadParentId,
+          productivityScore: 0,
+        });
+        this.broadcastAgentMessageCreated(mergeErrReply, agent.displayName);
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
         return;
@@ -4231,13 +4371,17 @@ export class CoreServer {
       // Record actual loopResult.actions in checkpoints table upon run completion
       if (run?.id && loopResult?.actions) {
         try {
-          if (!worktreeCommitSha && effectiveWorktreeRoot) {
+          let checkpointCommitSha: string | null = worktreeCommitSha;
+          if (!checkpointCommitSha && effectiveWorktreeRoot) {
             const { WorktreeManager } = await import('../execution/worktree_manager.js');
             if (effectiveWorktreeRoot.includes(`${path.sep}.kin${path.sep}worktrees`)) {
               const wm = new WorktreeManager(repoRoot);
-              worktreeCommitSha = (await wm.captureTurnCommit(effectiveWorktreeRoot, `kin: turn checkpoint ${run.id}`)) || null;
+              checkpointCommitSha = (await wm.captureTurnCommit(effectiveWorktreeRoot, `kin: turn checkpoint ${run.id}`)) || null;
+              if (checkpointCommitSha) {
+                worktreeCommitSha = checkpointCommitSha;
+              }
             } else {
-              worktreeCommitSha = (await WorktreeManager.getHeadSha(effectiveWorktreeRoot)) || null;
+              checkpointCommitSha = (await WorktreeManager.getHeadSha(effectiveWorktreeRoot)) || null;
             }
           }
           const checkpointId = `chk-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -4254,7 +4398,7 @@ export class CoreServer {
               channelId,
               conversationHistory: loopResult.history,
             }),
-            worktreeCommitSha,
+            checkpointCommitSha,
             Date.now()
           );
         } catch (chkErr) {
@@ -4359,6 +4503,19 @@ export class CoreServer {
             console.warn('[KIN CORE] Notice updating task status to review on action errors:', tErr);
           }
         }
+        if (agentReply) {
+          this.broadcastAgentMessageCreated(agentReply, agent.displayName);
+        } else {
+          const actionErrReply = this.channelService.sendMessage({
+            channelId,
+            senderId: agent.id,
+            senderType: 'agent',
+            content: `⚠️ ${failMsg}`,
+            parentMessageId: threadParentId,
+            productivityScore: 0,
+          });
+          this.broadcastAgentMessageCreated(actionErrReply, agent.displayName);
+        }
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
         return;
@@ -4396,6 +4553,19 @@ export class CoreServer {
           } catch (tErr) {
             console.warn('[KIN CORE] Notice updating task status on turn exhaustion:', tErr);
           }
+        }
+        if (agentReply) {
+          this.broadcastAgentMessageCreated(agentReply, agent.displayName);
+        } else {
+          const maxTurnReply = this.channelService.sendMessage({
+            channelId,
+            senderId: agent.id,
+            senderType: 'agent',
+            content: `⚠️ ${failMsg}`,
+            parentMessageId: threadParentId,
+            productivityScore: 0,
+          });
+          this.broadcastAgentMessageCreated(maxTurnReply, agent.displayName);
         }
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
@@ -4560,11 +4730,18 @@ export class CoreServer {
                   }
                 }
 
-                // 3. Analytical task evidence generation when task has no file mutations and last action did not fail
-                if (isVerified === 0 && !lastActionFailed && loopResult.finalContent && loopResult.finalContent.trim().length > 0) {
+                // 3. Analytical task evidence generation when task has no file mutations, last action did not fail,
+                // and task does not require artifact_hash / build_log / test_output verification
+                if (
+                  isVerified === 0 &&
+                  !lastActionFailed &&
+                  (!expectedType || expectedType === 'analysis_summary') &&
+                  loopResult.finalContent &&
+                  loopResult.finalContent.trim().length > 0
+                ) {
                   const analysisHash = crypto.createHash('sha256').update(loopResult.finalContent.trim()).digest('hex');
                   contentUri = `memo://analysis/run/${run.id}?sha256=${analysisHash}`;
-                  evidenceType = expectedType || 'analysis_summary';
+                  evidenceType = 'analysis_summary';
                   isVerified = 1;
                 }
               }
@@ -4651,6 +4828,7 @@ export class CoreServer {
 
               // Advance all ready tasks in this goal to running and dispatch real worker runs
               if (currentTask.goalId) {
+                const refreshedCurrentTask = this.taskRepo.getTask(activeTaskId);
                 const siblingTasks = this.taskRepo.listTasksByGoal(currentTask.goalId);
                 const readyTasks = siblingTasks.filter((t) => t.id !== activeTaskId && t.status === 'ready');
                 for (const nextReady of readyTasks) {
@@ -4682,8 +4860,13 @@ export class CoreServer {
                   }
                 }
 
-                // Check if all tasks in goal are completed
-                const allDone = siblingTasks.every((t) => (t.id === activeTaskId ? true : t.status === 'completed'));
+                // Re-read fresh sibling tasks and check if all tasks in goal are strictly completed
+                const freshSiblingTasks = this.taskRepo.listTasksByGoal(currentTask.goalId);
+                const activeStillIncomplete = refreshedCurrentTask ? refreshedCurrentTask.status !== 'completed' : true;
+                const allDone =
+                  !activeStillIncomplete &&
+                  freshSiblingTasks.length > 0 &&
+                  freshSiblingTasks.every((t) => t.status === 'completed');
                 if (allDone) {
                   this.db.execute("UPDATE goals SET status = 'completed', updated_at = ? WHERE id = ?", Date.now(), currentTask.goalId);
                   const updatedGoal = this.goalRepo.getGoal(currentTask.goalId);
@@ -4706,18 +4889,7 @@ export class CoreServer {
 
       // 8. Broadcast response message
       if (agentReply) {
-        const formattedReply = {
-          id: agentReply.id,
-          channelId: agentReply.channelId,
-          senderId: agentReply.senderId,
-          senderName: agent.displayName.replace(/^@/, ''),
-          senderType: 'agent',
-          content: agentReply.content,
-          createdAt: agentReply.createdAt,
-          productivityScore: agentReply.productivityScore,
-        };
-
-        this.broadcastEvent('message:created', formattedReply);
+        this.broadcastAgentMessageCreated(agentReply, agent.displayName);
 
         // Real-time operator notification for peer DM replies and automatic peer loop coordination
         if (channelId.startsWith('dm-')) {
@@ -5001,6 +5173,9 @@ export class CoreServer {
         });
       } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
     } finally {
+      if (worktreeInfo && !worktreeHandled) {
+        await cleanupEphemeralWorktree();
+      }
       if (run?.id) {
         this.runAbortControllers.delete(run.id);
         this.takeoverStates.delete(run.id);
@@ -5205,18 +5380,7 @@ export class CoreServer {
   public getConfiguredProviders(): { configuredProviders: Set<string>; activeCredsCount: number } {
     const activeCreds = this.db.query<any>('SELECT DISTINCT provider, key_alias FROM managed_credentials WHERE is_active = 1');
     const customEndpoints = this.modelGateway.getCustomEndpointNames();
-    const envProviders = ['openrouter', 'openai', 'anthropic', 'deepseek', 'gemini', 'groq', 'xai', 'azure', 'nvidia'].filter((p) => {
-      if (p === 'openrouter') return Boolean(process.env.OPENROUTER_API_KEY);
-      if (p === 'openai') return Boolean(process.env.OPENAI_API_KEY);
-      if (p === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY);
-      if (p === 'deepseek') return Boolean(process.env.DEEPSEEK_API_KEY);
-      if (p === 'gemini') return Boolean(process.env.GEMINI_API_KEY);
-      if (p === 'groq') return Boolean(process.env.GROQ_API_KEY);
-      if (p === 'xai') return Boolean(process.env.XAI_API_KEY);
-      if (p === 'azure') return Boolean(process.env.AZURE_OPENAI_API_KEY || process.env.AZURE_API_KEY);
-      if (p === 'nvidia') return Boolean(process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY);
-      return false;
-    });
+    const envProviders = ENV_CAPABLE_PROVIDERS.filter((p) => Boolean(resolveProviderEnvApiKey(p)));
     const set = new Set<string>([
       'ollama',
       ...envProviders,

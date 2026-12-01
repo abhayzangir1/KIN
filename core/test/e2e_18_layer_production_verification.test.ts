@@ -326,7 +326,7 @@ describe('KIN 18-Layer AI Agent Harness Production Verification', () => {
         name: 'test-project-mcp',
         config: {
           command: 'node',
-          args: ['-e', 'console.log("mcp ready")'],
+          args: ['--version'],
           env: { NODE_ENV: 'test' },
         },
         projectId: 'proj-kin',

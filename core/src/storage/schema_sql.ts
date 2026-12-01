@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS agent_identities (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
     definition_id TEXT NOT NULL REFERENCES agent_definitions(id),
-    parent_agent_id TEXT REFERENCES agent_identities(id),
+    parent_agent_id TEXT REFERENCES agent_identities(id) ON DELETE SET NULL,
     display_name TEXT NOT NULL COLLATE NOCASE,
     avatar_url TEXT,
     active_model_id TEXT NOT NULL,

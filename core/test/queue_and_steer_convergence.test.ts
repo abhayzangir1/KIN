@@ -2,26 +2,26 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execSync } from 'node:child_process';
 import { CoreServer } from '../src/server/core_server.js';
 
 describe('Message Queuing & Mid-Execution Steering Convergence', () => {
-  const testDbPath = path.resolve(os.tmpdir(), `kin_test_queue_steer_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.sqlite`);
+  const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin_test_queue_steer_'));
+  const testRepoDir = path.join(testDir, 'repo');
+  const testDbPath = path.join(testDir, 'queue_steer.sqlite');
   let server: CoreServer;
   let port: number;
   let defaultChannelId: string;
 
-  function cleanupDbFiles(p: string) {
-    for (const f of [p, `${p}-wal`, `${p}-shm`]) {
-      if (fs.existsSync(f)) {
-        try { fs.unlinkSync(f); } catch {}
-      }
-    }
-  }
-
   beforeAll(async () => {
-    cleanupDbFiles(testDbPath);
+    fs.mkdirSync(testRepoDir, { recursive: true });
+    execSync('git init --initial-branch=main', { cwd: testRepoDir, stdio: 'ignore' });
+    execSync('git config user.email "test@kin.local"', { cwd: testRepoDir, stdio: 'ignore' });
+    execSync('git config user.name "KIN Test"', { cwd: testRepoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(testRepoDir, 'README.md'), '# Queue Steer Test\n', 'utf-8');
+    execSync('git add README.md && git commit -m "init"', { cwd: testRepoDir, stdio: 'ignore' });
 
-    server = new CoreServer({ port: 0, dbPath: testDbPath });
+    server = new CoreServer({ port: 0, dbPath: testDbPath, defaultRepoPath: testRepoDir });
     port = await server.start();
 
     // Get default channel
@@ -32,7 +32,9 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
 
   afterAll(async () => {
     await server.stop();
-    cleanupDbFiles(testDbPath);
+    try {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    } catch {}
   });
 
   describe('Durable Message Queuing API', () => {
@@ -381,7 +383,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         modelId: 'ollama/llama3',
         userPrompt: 'Initial user prompt',
         systemPrompt: 'System instructions',
-        worktreeRoot: process.cwd(),
+        worktreeRoot: testRepoDir,
         autonomyMode: 'AUTO',
         maxTurns: 3,
         allowedCapabilities: ['*'],
@@ -413,7 +415,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
       const longCommand = isWin ? 'ping 127.0.0.1 -n 30' : 'sleep 30';
 
       const startTime = Date.now();
-      const execPromise = (gateway as any).handleExecuteShell(longCommand, process.cwd(), 30000, abortCtrl.signal);
+      const execPromise = (gateway as any).handleExecuteShell(longCommand, testRepoDir, 30000, abortCtrl.signal);
 
       // Trigger steer abort after 50ms while command is actively running
       setTimeout(() => {
@@ -505,7 +507,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         modelId: 'ollama/llama3',
         userPrompt: 'Run build command',
         systemPrompt: 'System instructions',
-        worktreeRoot: process.cwd(),
+        worktreeRoot: testRepoDir,
         autonomyMode: 'AUTO',
         maxTurns: 3,
         allowedCapabilities: ['*'],
@@ -576,7 +578,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         modelId: 'ollama/llama3',
         userPrompt: 'Run task under lease',
         systemPrompt: 'System instructions',
-        worktreeRoot: process.cwd(),
+        worktreeRoot: testRepoDir,
         autonomyMode: 'AUTO',
         maxTurns: 3,
         allowedCapabilities: ['*'],
@@ -637,7 +639,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         modelId: 'ollama/llama3',
         userPrompt: 'Run task under lease with renewal error',
         systemPrompt: 'System instructions',
-        worktreeRoot: process.cwd(),
+        worktreeRoot: testRepoDir,
         autonomyMode: 'AUTO',
         maxTurns: 3,
         allowedCapabilities: ['*'],

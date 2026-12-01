@@ -5,12 +5,9 @@
 // and Cross-Task Improvement Library (Google Research Harness²).
 // ============================================================================
 
-import * as vm from 'node:vm';
-import * as path from 'node:path';
-import * as crypto from 'node:crypto';
-import { Worker } from 'node:worker_threads';
 import { v4 as uuidv4 } from 'uuid';
 import { KinDatabase, safeJsonParseObject } from '../storage/db.js';
+import { transpileSkillCode } from './quickjs_transpile.js';
 
 export interface CustomTool {
   id: string;
@@ -273,22 +270,51 @@ export class ToolEngine {
 
     const initialStatus = requireApproval ? 'candidate' : 'active';
 
+    let validProjectId: string | null = null;
+    if (input.projectId !== undefined && input.projectId !== null) {
+      const trimmedProjectId = String(input.projectId).trim();
+      if (!trimmedProjectId) {
+        return { success: false, status: 'error', error: 'Invalid empty projectId for custom tool creation.' };
+      }
+      const projectRow = this.db.queryOne<{ id: string }>('SELECT id FROM projects WHERE id = ?', trimmedProjectId);
+      if (!projectRow) {
+        return {
+          success: false,
+          status: 'error',
+          error: `Project '${trimmedProjectId}' does not exist; refusing to downgrade project-scoped tool to global.`,
+        };
+      }
+      validProjectId = projectRow.id;
+    }
+
     try {
       this.db.transactionSync(() => {
+        const requestedAgentId = input.agentId || 'agent-orchestrator';
+        const agentExists = Boolean(
+          input.agentId && this.db.queryOne('SELECT id FROM agent_identities WHERE id = ?', input.agentId)
+        );
+        const createdByAgentId = agentExists ? input.agentId! : null;
+
         if (requireApproval) {
           approvalId = `appr-${uuidv4()}`;
-          const agentId = input.agentId || 'agent-orchestrator';
-          const runId = input.runId || `run-tool-${uuidv4()}`;
-          const agentExists = this.db.queryOne('SELECT id FROM agent_identities WHERE id = ?', agentId);
-          const resolvedAgentId = agentExists ? agentId : (this.db.queryOne<{ id: string }>('SELECT id FROM agent_identities LIMIT 1')?.id || agentId);
+          const resolvedAgentId = agentExists
+            ? requestedAgentId
+            : (this.db.queryOne<{ id: string }>('SELECT id FROM agent_identities LIMIT 1')?.id || requestedAgentId);
+          const resolvedProjectId = validProjectId
+            ?? (this.db.queryOne<{ id: string }>('SELECT id FROM projects LIMIT 1')?.id || null);
 
-          const existingRun = this.db.queryOne('SELECT id FROM agent_runs WHERE id = ?', runId);
+          const existingRun = input.runId
+            ? this.db.queryOne('SELECT id FROM agent_runs WHERE id = ?', input.runId)
+            : null;
+          const targetRunId = existingRun
+            ? input.runId!
+            : `run-tool-${uuidv4()}`;
           if (!existingRun) {
             this.db.execute(
               `INSERT OR IGNORE INTO agent_runs (id, agent_id, project_id, state, heartbeat_at, created_at) VALUES (?, ?, ?, 'waiting_for_approval', ?, ?);`,
-              runId,
+              targetRunId,
               resolvedAgentId,
-              input.projectId || 'proj-kin',
+              resolvedProjectId,
               now,
               now
             );
@@ -308,7 +334,7 @@ export class ToolEngine {
               id, run_id, agent_id, tool_name, action_payload_json, risk_level, status, expires_at, created_at
             ) VALUES (?, ?, ?, ?, ?, 'MEDIUM', 'pending', ?, ?);`,
             approvalId,
-            runId,
+            targetRunId,
             resolvedAgentId,
             'create_tool',
             JSON.stringify(actionPayload),
@@ -324,14 +350,14 @@ export class ToolEngine {
             created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?);`,
           toolId,
-          input.projectId || null,
+          validProjectId,
           cleanName,
           input.description || 'Dynamic custom tool',
           JSON.stringify(parsedSchema),
           input.handlerCode,
           initialStatus,
           approvalId || null,
-          input.agentId || null,
+          createdByAgentId,
           now,
           now
         );
@@ -411,9 +437,10 @@ export class ToolEngine {
       : this.defaultTimeoutMs;
 
     try {
+      const compiledCode = transpileSkillCode(tool.handlerCode);
       const { runQuickJSWorker } = await import('./worker_quickjs.js');
       const res = await runQuickJSWorker({
-        handlerCode: tool.handlerCode,
+        handlerCode: compiledCode,
         params: cleanParams,
         context: cleanContext,
         timeoutMs,
@@ -457,9 +484,10 @@ export class ToolEngine {
     let row: any;
     if (projectId) {
       row = this.db.queryOne(
-        `SELECT * FROM custom_tools WHERE (id = ? OR name = ? COLLATE NOCASE) AND (project_id = ? OR project_id IS NULL) LIMIT 1;`,
+        `SELECT * FROM custom_tools WHERE (id = ? OR name = ? COLLATE NOCASE) AND (project_id = ? OR project_id IS NULL) ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END LIMIT 1;`,
         clean,
         clean,
+        projectId,
         projectId
       );
     } else {
@@ -517,12 +545,34 @@ export class ToolEngine {
   public resolveToolApproval(approvalId: string, resolution: 'approved' | 'denied'): boolean {
     const newStatus = resolution === 'approved' ? 'active' : 'denied';
     const now = Date.now();
+    const toolRow = this.db.queryOne<{ id: string; name: string }>(
+      `SELECT id, name FROM custom_tools WHERE approval_id = ? LIMIT 1;`,
+      approvalId
+    );
     const result = this.db.execute(
       `UPDATE custom_tools SET status = ?, updated_at = ? WHERE approval_id = ?;`,
       newStatus,
       now,
       approvalId
     );
+    if (result.changes > 0 && toolRow?.name) {
+      try {
+        const sanitizedName = toolRow.name.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+        const skillStatus = resolution === 'approved' ? 'active' : 'disabled';
+        const skillEnabled = resolution === 'approved' ? 1 : 0;
+        this.db.execute(
+          `UPDATE skills SET status = ?, enabled = ?, updated_at = ? WHERE (LOWER(name) = LOWER(?) OR id = ? OR id = ?) AND is_built_in = 0 AND handler_code IS NOT NULL;`,
+          skillStatus,
+          skillEnabled,
+          now,
+          toolRow.name.trim(),
+          toolRow.id,
+          `skill-${sanitizedName}`
+        );
+      } catch {
+        // Ignore if skills table is absent in isolated unit test schemas
+      }
+    }
     return result.changes > 0;
   }
 

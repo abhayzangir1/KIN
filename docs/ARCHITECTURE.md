@@ -1,6 +1,6 @@
 # KIN architecture
 
-This document summarizes the architecture represented by the current source. It describes code boundaries, not an assurance that every subsystem is complete or verified in a packaged application. See [Current implementation notes](PROJECT_STATUS.md) for scope and limits. Product and technical requirements are maintained separately in [PRD](PRD.md) and [TRD](TRD.md).
+This document summarizes the architecture represented by the current source. It describes code boundaries, not an assurance that every subsystem is complete or verified in a packaged application. See [Current implementation notes](PROJECT_STATUS.md) for scope and limits. Product and technical requirements are maintained separately in [PRD](../PRD.md) and [TRD](TRD.md).
 
 ## AI Agent Harness Architecture (18 Production Layers)
 
@@ -29,7 +29,7 @@ flowchart TD
 
   subgraph Execution_and_Automation [Execution, Tools & Automation]
     L12[L12. Automation & Cron: SchedulerService & Routine Engine]
-    L9[L9. Skills Engine & Sandbox: SkillEngine VM Sandbox & Timers]
+    L9[L9. Skills Engine & Sandbox: SkillEngine QuickJS-WASM Sandbox]
     L8[L8. MCP Integration: McpClientManager & Process Supervision]
     L4[L4. Execution & Tool Gateway: ToolGateway & Schema Registry]
     L5[L5. Worktree & Git Isolation: WorktreeManager Path Jails]
@@ -72,10 +72,10 @@ flowchart TD
 | **L3 (Security & Perimeter)** | Sentinel & EventLedger | `core/src/security/` | Sentinel fail-closed barrier, single-use approval tokens, AES-256-GCM vault, secret broker redaction, and transactional HMAC/SHA-256 event ledger. |
 | **L4 (Execution & Tool Gateway)** | ToolGateway & ToolEngine | `core/src/execution/tool_gateway.ts`, `core/src/execution/tool_engine.ts` | Dynamic tool registration, schema introspection, QuickJS-WASM sandboxing (`worker_quickjs.ts`), `execute_code` PTC, Workspace Trust quarantine, `HookRegistry`, `LspManager`, tokenized Jaccard duplicate detection (75% advisory), operator pre-approval non-blocking gating, dynamic `custom__*` injection, and canonical filesystem jail confinement. |
 | **L5 (Worktree & Git Isolation)** | WorktreeManager | `core/src/execution/worktree_manager.ts` | Isolated Git worktrees, branch lifecycle, diff calculation, merge mutex, canonical path containment (`fs.realpathSync`), and `probeWorktree<T>()` candidate evaluation. |
-| **L6 (Model Gateway & Routing)** | ModelGateway | `core/src/execution/model_gateway.ts` | Multi-provider LLM gateway (Ollama, OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq), token quota budgeting, key rotation, and upstream error secret redaction. |
+| **L6 (Model Gateway & Routing)** | ModelGateway | `core/src/execution/model_gateway.ts` | Multi-provider LLM gateway (Ollama, NVIDIA NIM, OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq), token quota budgeting, key rotation, and upstream error secret redaction. |
 | **L7 (Context Compilation)** | ContextCompiler | `core/src/context/context_compiler.ts` | Sliding token budgets, 5-block prompt compilation, quote-reply thread trees, output spiller, and compaction engine. |
 | **L8 (MCP Integration)** | McpClientManager | `core/src/execution/mcp_client.ts` | Model Context Protocol client supervisor with binary allowlists, dangerous environment stripping, clean process teardown, and live discovery. |
-| **L9 (Skills Engine & Sandbox)** | SkillEngine | `core/src/skills/skill_engine.ts` | Procedural skills registry, isolated VM sandbox execution with numeric timer handles, fail-closed prototype freezing, and lesson harvesting (distinct from machine-executable `ToolEngine`). |
+| **L9 (Skills Engine & Sandbox)** | SkillEngine | `core/src/skills/skill_engine.ts` | Procedural skills registry, isolated QuickJS-WASM sandbox execution (`core/src/execution/worker_quickjs.ts`, 64 MB cap, interrupt timeout, frozen prototypes), and lesson harvesting (distinct from machine-executable `ToolEngine`, 128 MB cap). |
 | **L10 (Kernel & Autonomous Loop)** | AgentLoopRunner & Kernel | `core/src/kernel/` | Multi-turn ReAct agent loop, lease renewal watchdogs, turn timeouts, state transitions, and coalesced wakeup queue. |
 | **L11 (Orchestration & DAG Scheduling)** | Task DAG & Scheduling | `core/src/domain/task_repository.ts`, `core/src/kernel/` | Task dependency DAG, cycle detection (`wouldCreateCycle`), dependency existence validation, task backlog promotion, and workforce coordination. |
 | **L12 (Automation & Cron)** | SchedulerService | `core/src/automation/scheduler.ts` | 5-field cron parsing, one-shot timer schedules, iteration limits, and proactive routine execution. |
@@ -101,7 +101,7 @@ sequenceDiagram
     participant Server as CoreServer (L17)
     participant Sentinel as Sentinel Barrier (L3)
     participant Jail as Canonical Path Jail (L4/L5)
-    participant VM as SkillEngine VM Sandbox (L9)
+    participant Sandbox as QuickJS-WASM Sandbox (L4/L9)
 
     Client->>Server: HTTP Request with Bearer Token
     Note over Server: Check timing-safe token (crypto.timingSafeEqual)<br/>Validate origin (strict colon/port boundary)
@@ -113,15 +113,15 @@ sequenceDiagram
     end
     Server->>Jail: Resolve canonical paths (fs.realpathSync)
     Note over Jail: Verify target within project root<br/>Block .git, .kin, .env, vault.key, ipc_auth.token
-    Server->>VM: Execute sandboxed skill script
-    Note over VM: Freeze prototypes (fail-closed)<br/>Map timers to numeric IDs (safeSetTimeout)<br/>Strip host Process and Function access
-    VM-->>Server: Return sanitized structured result
+    Server->>Sandbox: Execute sandboxed skill/tool script
+    Note over Sandbox: QuickJS-WASM in worker_threads<br/>64 MB (Skill) / 128 MB (Tool), frozen prototypes<br/>Interrupt timeout, no eval/Function or Node require()
+    Sandbox-->>Server: Return sanitized structured result
     Server-->>Client: HTTP 200 Response
 ```
 
 #### Security Boundary Invariants:
-1. **VM Sandbox Timer Isolation**: Rather than returning host `NodeJS.Timeout` objects (which expose constructor traversal to the outer V8 realm's unrestricted `Function` constructor), `safeSetTimeout` allocates an opaque integer ID stored in an outer `Map<number, NodeJS.Timeout>`. The sandbox receives strictly the integer ID, preventing prototype breakout attacks.
-2. **Fail-Closed Prototype Freezing**: When initializing sandbox context realms, prototype freezing is executed within guarded blocks. If freezing fails, the sandbox throws `CRITICAL_SANDBOX_FAILURE` immediately rather than executing untrusted code with unfrozen prototypes.
+1. **QuickJS-WASM Sandbox & Timer Isolation**: Both `SkillEngine` (`64 MB` cap) and `ToolEngine` (`128 MB` cap) execute untrusted JS handlers inside QuickJS-WASM (`core/src/execution/worker_quickjs.ts`) inside `worker_threads` with interrupt timeouts, numeric timer handles inside QuickJS, and no host `require()`, `eval`, or `Function` constructor access.
+2. **Prototype Freezing & Default-Deny Egress**: QuickJS globals freeze `Object`/`Array`/`Function.prototype` before running user code, and `EgressConsentPolicy` (`masterEgressEnabled: false` default in `core/src/security/egress_policy.ts`) blocks outbound network calls across model discovery, inference, OAuth, browser, web tools, and remote MCP unless consented while permitting local loopback/Ollama.
 3. **Canonical Symlink Traversal Checks**: Path validation in `/api/projects/:id/artifacts/file` and `validateProjectBoundary` derives canonical paths via `fs.realpathSync`. Denylist patterns (`vault.key`, `ipc_auth.token`, `.env`, `.git/config`, `kin_storage.sqlite*`) are evaluated against both the requested path and the canonical realpath, preventing symlink jail escapes.
 4. **Terminal Environment Sanitization**: Process executions in `core_server.ts` pass sanitized environments via `McpClientManager.sanitizeMcpEnv()`, stripping sensitive variables (`KIN_VAULT_KEY`, `KIN_IPC_TOKEN`, cloud tokens) before executing child shell commands.
 5. **Constant-Time Token Comparison**: Operator sign-off tokens are compared using `crypto.timingSafeEqual` after buffer length verification, eliminating timing side channels.
@@ -284,7 +284,7 @@ flowchart TD
 
 ### Core service and persistence
 
-`core/src/server/core_server.ts` constructs and connects the runtime services, starts the local HTTP server, and exposes API routes and SSE events. The default listener uses `127.0.0.1:54321`; the daemon can select another port with `KIN_PORT`.
+`core/src/server/core_server.ts` alongside `core/src/server/router.ts` and `core/src/server/controllers/*.ts` construct and connect the runtime services, start the local `node:http` server, and expose API routes and SSE events. The default listener uses `127.0.0.1:54321`; the daemon can select another port with `KIN_PORT`.
 
 `core/src/storage/` initializes SQLite and migrations. Domain repositories manage projects, agents, tasks, goals, channels, and memory. The event ledger records structured events. Application state and project files are local by default, while integrations may make external requests.
 
@@ -307,7 +307,7 @@ Task leases coordinate claims in SQLite. The source includes checkpointing and s
 
 ### Models and credentials
 
-`ModelGateway` handles provider model discovery and inference adapters, including Ollama and configured hosted providers. `SecretVault` and `SecretBroker` manage credentials and secret substitution/redaction paths. Model catalogs and configured-key status do not prove successful inference; the selected provider must accept a real request.
+`ModelGateway` handles provider model discovery and inference adapters, including Ollama and configured hosted providers. `SecretVault` and `SecretBroker` manage credentials and secret substitution/redaction paths. By default, `EgressConsentPolicy` (`masterEgressEnabled: false` in `core/src/security/egress_policy.ts`) blocks outbound network calls across model discovery, inference, OAuth, browser navigation, web tools, and remote MCP unless explicitly consented, while allowing local loopback/Ollama. Model catalogs and configured-key status do not prove successful inference; the selected provider must accept a real request.
 
 Hosted requests send the prompt and context supplied to that provider off-device. Ollama can run inference locally when available, but other application features may still use network connections.
 

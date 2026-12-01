@@ -84,16 +84,16 @@ export const CredentialVaultTab: React.FC = () => {
     }
   };
 
+  const isZeroAuthAllowed = ['lmstudio', 'vllm', 'custom', 'openai_compatible', 'ollama'].includes(
+    credProvider.toLowerCase()
+  );
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!credKeyName.trim()) {
       setCredError('Key alias or label is required');
       return;
     }
-
-    const isZeroAuthAllowed = ['lmstudio', 'vllm', 'custom', 'openai_compatible', 'ollama'].includes(
-      credProvider.toLowerCase()
-    );
 
     if (!editingCredId && !credApiKey.trim() && !isZeroAuthAllowed) {
       setCredError('API Key is required');
@@ -189,11 +189,11 @@ export const CredentialVaultTab: React.FC = () => {
       {/* Header & Add Button */}
       <div className="flex items-start justify-between">
         <div>
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center space-x-2">
+          <h3 className="text-sm font-semibold text-kin-text flex items-center space-x-2">
             <Key className="w-4 h-4 text-amber-500" />
             <span>BYOK Universal Credential Vault</span>
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-kin-muted mt-0.5">
             Encrypted with HMAC in SQLite WAL. Configured with Scoped Agent Grants to prevent default-deny lockout while enforcing least privilege.
           </p>
         </div>
@@ -213,10 +213,10 @@ export const CredentialVaultTab: React.FC = () => {
       {showCredForm && (
         <form
           onSubmit={handleSave}
-          className="p-4 rounded-xl bg-slate-50 dark:bg-[#0c1220] border border-emerald-500/50 space-y-4 shadow-lg animate-fadeIn"
+          className="p-4 rounded-xl bg-kin-card border border-emerald-500/50 space-y-4 shadow-lg animate-fadeIn"
         >
-          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5">
-            <div className="flex items-center space-x-2 text-xs font-bold text-slate-900 dark:text-white">
+          <div className="flex items-center justify-between border-b border-kin-border pb-2.5">
+            <div className="flex items-center space-x-2 text-xs font-bold text-kin-text">
               <Lock className="w-3.5 h-3.5 text-emerald-500" />
               <span>{editingCredId ? 'Edit Provider Credential' : 'Add New Provider Credential'}</span>
             </div>
@@ -226,14 +226,14 @@ export const CredentialVaultTab: React.FC = () => {
                 setShowCredForm(false);
                 setEditingCredId(null);
               }}
-              className="text-slate-400 hover:text-slate-700 dark:hover:text-white transition p-1 cursor-pointer"
+              className="text-kin-muted hover:text-kin-text transition p-1 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
           {credError && (
-            <div className="flex items-center space-x-2 px-3 py-2 rounded bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-500/50 text-red-700 dark:text-red-300 text-xs">
+            <div className="flex items-center space-x-2 px-3 py-2 rounded bg-red-500/10 border border-red-500/40 text-red-600 dark:text-red-300 text-xs">
               <AlertCircle className="w-4 h-4 shrink-0 text-red-500" />
               <span>{credError}</span>
             </div>
@@ -242,12 +242,12 @@ export const CredentialVaultTab: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {/* Provider Selector */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">Provider</label>
+              <label className="block text-[11px] font-medium text-kin-text mb-1">Provider</label>
               <select
                 value={credProvider}
                 onChange={(e) => setCredProvider(e.target.value)}
                 disabled={Boolean(editingCredId)}
-                className="w-full bg-white dark:bg-[#060911] border border-slate-300 dark:border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-60"
+                className="w-full bg-kin-surface border border-kin-border rounded px-2.5 py-1.5 text-xs text-kin-text focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-60"
               >
                 <option value="openai">OpenAI (GPT-4.5, GPT-4o, o3-mini)</option>
                 <option value="anthropic">Anthropic (Claude 3.7 Sonnet, Claude 3.5)</option>
@@ -273,26 +273,26 @@ export const CredentialVaultTab: React.FC = () => {
 
             {/* Key Alias */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">Key Label / Alias</label>
+              <label className="block text-[11px] font-medium text-kin-text mb-1">Key Label / Alias</label>
               <input
                 type="text"
                 value={credKeyName}
                 onChange={(e) => setCredKeyName(e.target.value)}
                 placeholder="e.g. Primary OpenAI Key"
-                className="w-full bg-white dark:bg-[#060911] border border-slate-300 dark:border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                className="w-full bg-kin-surface border border-kin-border rounded px-2.5 py-1.5 text-xs text-kin-text focus:outline-none focus:border-emerald-500"
                 required
               />
             </div>
 
             {/* Base URL */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">Base URL (Optional)</label>
+              <label className="block text-[11px] font-medium text-kin-text mb-1">Base URL (Optional)</label>
               <input
                 type="text"
                 value={credBaseUrl}
                 onChange={(e) => setCredBaseUrl(e.target.value)}
                 placeholder="e.g. http://localhost:1234/v1"
-                className="w-full bg-white dark:bg-[#060911] border border-slate-300 dark:border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:border-emerald-500"
+                className="w-full bg-kin-surface border border-kin-border rounded px-2.5 py-1.5 text-xs text-kin-text font-mono focus:outline-none focus:border-emerald-500"
               />
             </div>
           </div>
@@ -300,13 +300,18 @@ export const CredentialVaultTab: React.FC = () => {
           {/* API Key */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                API Key {editingCredId && <span className="text-[10px] text-slate-500">(Leave blank to keep existing key)</span>}
+              <label className="text-[11px] font-medium text-kin-text">
+                API Key{' '}
+                {editingCredId ? (
+                  <span className="text-[10px] text-kin-muted">(Leave blank to keep existing key)</span>
+                ) : isZeroAuthAllowed ? (
+                  <span className="text-[10px] text-kin-muted">(Optional for local provider)</span>
+                ) : null}
               </label>
               <button
                 type="button"
                 onClick={() => setShowCredKey(!showCredKey)}
-                className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white flex items-center space-x-1 cursor-pointer"
+                className="text-[11px] text-kin-muted hover:text-kin-text flex items-center space-x-1 cursor-pointer"
               >
                 {showCredKey ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                 <span>{showCredKey ? 'Hide' : 'Show'}</span>
@@ -316,16 +321,16 @@ export const CredentialVaultTab: React.FC = () => {
               type={showCredKey ? 'text' : 'password'}
               value={credApiKey}
               onChange={(e) => setCredApiKey(e.target.value)}
-              placeholder={editingCredId ? '••••••••••••••••••••' : 'sk-...'}
-              className="w-full bg-white dark:bg-[#060911] border border-slate-300 dark:border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:border-emerald-500"
-              required={!editingCredId}
+              placeholder={editingCredId ? '••••••••••••••••••••' : isZeroAuthAllowed ? 'Optional for local endpoint' : 'sk-...'}
+              className="w-full bg-kin-surface border border-kin-border rounded px-2.5 py-1.5 text-xs text-kin-text font-mono focus:outline-none focus:border-emerald-500"
+              required={!editingCredId && !isZeroAuthAllowed}
             />
           </div>
 
           {/* Monthly Token Quota */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] font-medium text-slate-700 dark:text-slate-300">Monthly Token Spend Quota</label>
+              <label className="text-[11px] font-medium text-kin-text">Monthly Token Spend Quota</label>
               <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 font-medium">
                 {credQuota >= 1000000000 ? 'Unlimited' : `${(credQuota / 1000000).toFixed(1)}M Tokens`}
               </span>
@@ -337,7 +342,7 @@ export const CredentialVaultTab: React.FC = () => {
                 onChange={(e) => setCredQuota(Math.max(10000, Number(e.target.value)))}
                 step={500000}
                 min={0}
-                className="flex-1 bg-white dark:bg-[#060911] border border-slate-300 dark:border-slate-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:border-emerald-500"
+                className="flex-1 bg-kin-surface border border-kin-border rounded px-2.5 py-1 text-xs text-kin-text font-mono focus:outline-none focus:border-emerald-500"
               />
               <div className="flex items-center space-x-1">
                 {[1000000, 5000000, 10000000, 50000000].map((q) => (
@@ -348,7 +353,7 @@ export const CredentialVaultTab: React.FC = () => {
                     className={`px-2 py-0.5 rounded text-[10px] font-mono transition cursor-pointer border ${
                       credQuota === q
                         ? 'bg-emerald-600 text-white font-bold border-emerald-600'
-                        : 'bg-white dark:bg-[#060911] text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                        : 'bg-kin-surface text-kin-muted border-kin-border hover:text-kin-text'
                     }`}
                   >
                     {q / 1000000}M
@@ -359,18 +364,18 @@ export const CredentialVaultTab: React.FC = () => {
           </div>
 
           {/* SCOPED AGENT GRANTS SELECTOR (Feature 32 Security Requirement) */}
-          <div className="p-3 bg-white dark:bg-[#080d1a] border border-slate-200 dark:border-slate-800 rounded-lg space-y-2.5">
+          <div className="p-3 bg-kin-surface border border-kin-border rounded-lg space-y-2.5">
             <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
+              <div className="flex items-center space-x-1.5 text-xs font-bold text-kin-text">
                 <Shield className="w-3.5 h-3.5 text-blue-500" />
                 <span>Scoped Agent Grants (SecretBroker Authorization)</span>
               </div>
-              <span className="text-[10px] font-mono text-slate-500">
+              <span className="text-[10px] font-mono text-kin-muted">
                 Default: All Agents (*)
               </span>
             </div>
 
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+            <p className="text-[11px] text-kin-muted">
               Control which agents are authorized to use this credential. Saving with <strong>All Agents (`*`)</strong> ensures no specialist is blocked by SecretBroker default-deny.
             </p>
 
@@ -385,7 +390,7 @@ export const CredentialVaultTab: React.FC = () => {
                   }}
                   className="rounded text-blue-600 focus:ring-0 cursor-pointer"
                 />
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                <span className="font-semibold text-kin-text">
                   Grant to All Agents (`*`) — Recommended
                 </span>
               </label>
@@ -397,7 +402,7 @@ export const CredentialVaultTab: React.FC = () => {
                     return (
                       <label
                         key={agent.id}
-                        className="flex items-center space-x-2 text-[11px] cursor-pointer text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                        className="flex items-center space-x-2 text-[11px] cursor-pointer text-kin-muted hover:text-kin-text"
                       >
                         <input
                           type="checkbox"
@@ -415,14 +420,14 @@ export const CredentialVaultTab: React.FC = () => {
           </div>
 
           {/* Form Actions */}
-          <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+          <div className="flex items-center justify-end space-x-2 pt-2 border-t border-kin-border">
             <button
               type="button"
               onClick={() => {
                 setShowCredForm(false);
                 setEditingCredId(null);
               }}
-              className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs transition cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-text text-xs transition cursor-pointer"
             >
               Cancel
             </button>
@@ -440,14 +445,14 @@ export const CredentialVaultTab: React.FC = () => {
       {/* Vault Credentials List */}
       <div className="space-y-2">
         {credentialsLoading ? (
-          <div className="p-8 text-center text-slate-500 font-mono text-xs">
+          <div className="p-8 text-center text-kin-muted font-mono text-xs">
             Loading encrypted vault credentials...
           </div>
         ) : credentials.length === 0 ? (
-          <div className="p-8 text-center bg-slate-50 dark:bg-[#070b14] border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-            <Key className="w-8 h-8 mx-auto text-slate-400 dark:text-slate-600" />
-            <p className="font-semibold text-slate-700 dark:text-slate-300">Vault is empty</p>
-            <p className="text-[11px] text-slate-500">
+          <div className="p-8 text-center bg-kin-card border border-kin-border rounded-xl space-y-2">
+            <Key className="w-8 h-8 mx-auto text-kin-subtle" />
+            <p className="font-semibold text-kin-text">Vault is empty</p>
+            <p className="text-[11px] text-kin-muted">
               Add your provider API keys (OpenAI, Anthropic, OpenRouter, Gemini, Groq, DeepSeek, etc.) to enable frontier LLM capabilities.
             </p>
           </div>
@@ -459,23 +464,23 @@ export const CredentialVaultTab: React.FC = () => {
             return (
               <div
                 key={cred.id}
-                className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white dark:bg-[#0c1220] border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition shadow-xs"
+                className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-kin-card border border-kin-border hover:border-kin-accent/40 transition shadow-xs"
               >
                 <div className="flex items-center space-x-3 min-w-0 flex-1">
-                  <div className="p-2 rounded-lg bg-slate-100 dark:bg-[#060911] border border-slate-200 dark:border-slate-800 shrink-0">
+                  <div className="p-2 rounded-lg bg-kin-surface border border-kin-border shrink-0">
                     <ProviderIcon provider={cred.provider} className="w-4 h-4 text-emerald-500" />
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center space-x-2">
-                      <span className="font-bold text-slate-900 dark:text-white truncate">
+                      <span className="font-bold text-kin-text truncate">
                         {cred.keyName || cred.keyAlias || cred.provider}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 uppercase font-bold border border-blue-200 dark:border-blue-900/50">
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-blue-500/15 text-blue-600 dark:text-blue-300 uppercase font-bold border border-blue-500/30">
                         {cred.provider}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500 font-mono">
-                      <span>Grants: <strong className="text-slate-700 dark:text-slate-300">{grantDisplay}</strong></span>
+                    <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-kin-muted font-mono">
+                      <span>Grants: <strong className="text-kin-text">{grantDisplay}</strong></span>
                       <span>•</span>
                       <span>Quota: {cred.monthlyQuotaTokens ? `${(cred.monthlyQuotaTokens / 1000000).toFixed(1)}M` : 'Unlimited'}</span>
                       {cred.baseUrl && (
@@ -492,7 +497,7 @@ export const CredentialVaultTab: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handleOpenEdit(cred)}
-                    className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition cursor-pointer"
+                    className="p-1.5 rounded bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-muted hover:text-kin-text transition cursor-pointer"
                     title="Edit credential"
                   >
                     <Edit2 className="w-3.5 h-3.5" />
@@ -500,7 +505,7 @@ export const CredentialVaultTab: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handleDelete(cred.id, cred.keyName || cred.provider)}
-                    className="p-1.5 rounded bg-red-50 hover:bg-red-100 dark:bg-red-950/40 dark:hover:bg-red-900/50 text-red-600 dark:text-red-400 transition cursor-pointer"
+                    className="p-1.5 rounded bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 transition cursor-pointer"
                     title="Delete credential"
                   >
                     <Trash2 className="w-3.5 h-3.5" />

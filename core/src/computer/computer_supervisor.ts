@@ -9,7 +9,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { totalmem, freemem } from 'node:os';
 import puppeteer, { Browser, BrowserContext, Page } from 'puppeteer-core';
-import { BrowserController, WebStepAction, WebStepResult } from '../browser/browser_controller.js';
+import { BrowserController, WebStepResult } from '../browser/browser_controller.js';
 import { SecretVault } from '../security/secret_vault.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 

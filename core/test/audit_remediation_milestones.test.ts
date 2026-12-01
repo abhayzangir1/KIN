@@ -568,10 +568,12 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       expect(content).toContain('ubuntu-latest');
       expect(content).toContain('macos-latest');
       expect(content).toContain('npm run build');
-      expect(content).toContain('npm run test --workspace=core');
+      expect(content).toContain('run: npm test');
       expect(content).toContain('cargo check');
       expect(content).toContain('cargo test');
       expect(content).toContain('/api/health');
+      expect(content).toContain('KIN_DB_PATH=":memory:"');
+      expect(content).toContain('nosniff');
     });
 
     it('5.2 core/vitest.config.ts configures pool: threads to prevent Windows IPC disconnects', () => {

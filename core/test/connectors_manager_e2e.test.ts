@@ -267,6 +267,13 @@ describe('Connectors Manager & MCP End-to-End Test Suite', () => {
 
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const port = await server.start();
+    server.workspaceRepo.createProject({
+      id: 'proj-conn-e2e-test',
+      workspaceId: 'ws-default',
+      name: 'Connectors E2E Test Project',
+      repoPath: tempDir,
+      createdAt: Date.now(),
+    });
 
     try {
       // 1. GET /api/mcp/connectors (initially clean)

@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { SecretVault } from './secret_vault.js';
 
 export interface DiscoveredCredential {
@@ -85,10 +85,11 @@ export class CredentialScanner {
       // If hosts.yml wasn't readable, attempt quick `gh auth token` execution (with strict 1500ms timeout)
       if (!discovered.some((c) => c.provider === 'github' && c.source === 'cli')) {
         try {
-          const output = execSync('gh auth token', {
+          const output = execFileSync('gh', ['auth', 'token'], {
             timeout: 1500,
             stdio: ['ignore', 'pipe', 'ignore'],
             encoding: 'utf-8',
+            windowsHide: true,
           }).trim();
           if (output && output.length > 10) {
             addCred('github', 'cli', 'GitHub CLI session', output);
@@ -158,17 +159,18 @@ export class CredentialScanner {
   ): { success: boolean; id: string; error?: string } {
     try {
       const vault = SecretVault.getInstance();
+      const normProvider = String(cred.provider || '').trim().toLowerCase();
       const secretHash = vault.encrypt(cred.token);
       const keyFingerprint = crypto.createHash('sha256').update(cred.token.trim()).digest('hex');
       const maskedKey = `${cred.token.slice(0, 4)}••••${cred.token.slice(-4)}`;
-      const id = `cred-${cred.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const id = `cred-${normProvider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const now = Date.now();
 
       // Check if duplicate exists
       const existing = db.queryOne(
-        'SELECT id FROM managed_credentials WHERE key_fingerprint = ? OR (provider = ? AND key_alias = ?)',
+        'SELECT id FROM managed_credentials WHERE key_fingerprint = ? OR (LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND key_alias = ?)',
         keyFingerprint,
-        cred.provider,
+        normProvider,
         cred.keyAlias
       );
 
@@ -189,7 +191,7 @@ export class CredentialScanner {
           base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, is_active, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', NULL, 0, 1, ?, ?)`,
         id,
-        cred.provider,
+        normProvider,
         cred.keyAlias,
         secretHash,
         maskedKey,

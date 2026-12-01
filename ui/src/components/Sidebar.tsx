@@ -115,6 +115,8 @@ export const Sidebar: React.FC = () => {
     });
   }, [channels, agents]);
 
+  if (sidebarWidth <= 0) return null;
+
   return (
     <aside
       style={{ width: `${sidebarWidth}px` }}
@@ -281,11 +283,11 @@ export const Sidebar: React.FC = () => {
                       </button>
 
                       {agent.isOrchestrator ? (
-                        <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono font-bold shrink-0">
+                        <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-mono font-bold shrink-0">
                           Boss
                         </span>
                       ) : (
-                        <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 font-mono font-semibold shrink-0">
+                        <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 font-mono font-semibold shrink-0">
                           Specialist
                         </span>
                       )}
@@ -315,9 +317,10 @@ export const Sidebar: React.FC = () => {
 
         {/* COWORKER DIRECT MESSAGES SECTION */}
         <div className="space-y-1">
-          <div
+          <button
+            type="button"
             onClick={() => setIsCoworkerDmsOpen((prev) => !prev)}
-            className="flex items-center justify-between px-2 text-[10px] uppercase font-bold tracking-wider text-kin-muted hover:text-kin-text cursor-pointer select-none transition"
+            className="w-full flex items-center justify-between px-2 text-[10px] uppercase font-bold tracking-wider text-kin-muted hover:text-kin-text cursor-pointer select-none transition"
           >
             <div className="flex items-center space-x-1">
               {isCoworkerDmsOpen ? <ChevronDown className="w-3 h-3 text-kin-muted" /> : <ChevronRight className="w-3 h-3 text-kin-muted" />}
@@ -327,7 +330,7 @@ export const Sidebar: React.FC = () => {
             <span className="text-[9px] font-mono text-kin-muted">
               {coworkerDms.length}
             </span>
-          </div>
+          </button>
 
           {isCoworkerDmsOpen && (
             <div className="space-y-0.5">
@@ -503,7 +506,7 @@ export const Sidebar: React.FC = () => {
                       )}
                       {backlogCount > 0 && (
                         <div
-                          className="bg-slate-400/40 dark:bg-slate-600/40 h-full transition-all"
+                          className="bg-kin-border h-full transition-all"
                           style={{ width: `${(backlogCount / totalTasks) * 100}%` }}
                         />
                       )}

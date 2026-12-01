@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { HardwareProfiler } from '../evaluation/hardware_profiler.js';
+import { resolveWindowsSpawnSpec, type WindowsSpawnResolution } from './mcp_client.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -283,9 +284,17 @@ export class LspManager {
 
     this.evictOldestIfNeeded();
 
-    const child = spawn(spec.command, spec.args, {
+    let spawnSpec: WindowsSpawnResolution;
+    try {
+      spawnSpec = resolveWindowsSpawnSpec(spec.command, spec.args);
+    } catch {
+      return null;
+    }
+
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: absRoot,
       stdio: ['pipe', 'pipe', 'ignore'],
+      shell: false,
       windowsHide: true,
     });
 
@@ -305,6 +314,15 @@ export class LspManager {
     };
 
     child.stdout?.on('data', (chunk: Buffer) => this.handleStdoutData(srv, chunk));
+    child.on('error', (err) => {
+      if (this.servers.get(key) === srv) {
+        this.servers.delete(key);
+      }
+      for (const pending of srv.pendingRequests.values()) {
+        pending.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      srv.pendingRequests.clear();
+    });
     child.on('exit', () => {
       if (this.servers.get(key) === srv) {
         this.servers.delete(key);

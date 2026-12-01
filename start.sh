@@ -5,6 +5,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 echo "====================================================================="
 echo " KIN — Local-First AI Workspace"
 echo " Chats • Projects • Agent Workflows"

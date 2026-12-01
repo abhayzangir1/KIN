@@ -2,7 +2,7 @@
 name: github-triage-bot
 version: 1.0.0
 description: >
-  Example scaffold; its included handler returns a fixed approval-style result and does not inspect a GitHub pull request.
+  Example scaffold; its included handler returns a scaffold review payload (`verdict: 'needs_discussion'`, `isSampleScaffold: true`) and does not inspect a GitHub pull request.
 skill_type: tool_extension
 enabled: true
 required_tools:
@@ -20,7 +20,7 @@ parameters: {"strictMode": true, "maxDiffLines": 1000}
 
 # GitHub Triage Bot Skill
 
-> Example only. The included implementation returns a fixed approval verdict and claims checks passed without inspecting a diff or running tests. Do not use its output as a code review.
+> Example only. The included implementation returns a scaffold review payload (`verdict: 'needs_discussion'`, `securityChecksPassed: false`, `testCoverageConfirmed: false`, `isSampleScaffold: true`) without inspecting a diff or running tests. Do not use its output as a code review.
 
 This skill guides automated agents through evaluating pull requests, reviewing git diffs, and checking architectural regressions.
 

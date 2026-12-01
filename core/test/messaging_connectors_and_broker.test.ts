@@ -168,7 +168,7 @@ describe('Messaging Connectors & SecretBroker Hardening', () => {
       const testUrl = `http://127.0.0.1:${addr.port}/webhook`;
 
       try {
-        const gateway = new ToolGateway({});
+        const gateway = new ToolGateway({ allowPrivateNetworkInTests: true });
         const context = {
           agentId: 'agent-1',
           projectId: 'proj-kin',

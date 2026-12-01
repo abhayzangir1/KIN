@@ -8,6 +8,12 @@ import * as crypto from 'node:crypto';
 import * as dns from 'node:dns';
 import { spawn } from 'node:child_process';
 import { CredentialScanner } from '../security/credential_scanner.js';
+import {
+  assertEgressAllowed,
+  EgressBlockedError,
+  type EgressConsentSettings,
+} from '../security/egress_policy.js';
+import { isBlockedSsrfIp } from '../security/ssrf_guard.js';
 
 interface PendingOAuthSession {
   provider: 'github' | 'google' | 'slack';
@@ -18,6 +24,17 @@ interface PendingOAuthSession {
 
 export class OAuthHandler {
   private static pendingSessions: Map<string, PendingOAuthSession> = new Map();
+  private static egressConsentResolver?: () => EgressConsentSettings | undefined;
+
+  public static setEgressConsentResolver(resolver?: () => EgressConsentSettings | undefined): void {
+    this.egressConsentResolver = resolver;
+  }
+
+  private static getResolver(options?: {
+    egressConsentResolver?: () => EgressConsentSettings | undefined;
+  }): (() => EgressConsentSettings | undefined) | undefined {
+    return options?.egressConsentResolver ?? this.egressConsentResolver;
+  }
 
   // Clean expired sessions older than 15 minutes
   private static cleanExpiredSessions(): void {
@@ -141,8 +158,10 @@ export class OAuthHandler {
     code: string,
     state: string,
     db: any,
-    port: number = 54321
+    port: number = 54321,
+    options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
   ): Promise<{ success: boolean; html: string; provider?: string }> {
+    const resolver = this.getResolver(options);
     this.cleanExpiredSessions();
     const session = this.pendingSessions.get(state);
 
@@ -173,6 +192,7 @@ export class OAuthHandler {
 
         // If client secret is configured, exchange code directly
         if (clientSecret) {
+          assertEgressAllowed('https://github.com/login/oauth/access_token', 'oauth', resolver);
           const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
             method: 'POST',
             headers: {
@@ -201,6 +221,7 @@ export class OAuthHandler {
         // Try to fetch GitHub username if accessToken is valid
         if (accessToken && accessToken.startsWith('gh')) {
           try {
+            assertEgressAllowed('https://api.github.com/user', 'oauth', resolver);
             const userRes = await fetch('https://api.github.com/user', {
               headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -219,6 +240,7 @@ export class OAuthHandler {
         const clientId = process.env.KIN_GOOGLE_CLIENT_ID;
         const clientSecret = process.env.KIN_GOOGLE_CLIENT_SECRET || '';
         if (clientId) {
+          assertEgressAllowed('https://oauth2.googleapis.com/token', 'oauth', resolver);
           const bodyParams = new URLSearchParams({
             client_id: clientId,
             code,
@@ -244,6 +266,7 @@ export class OAuthHandler {
         const clientId = process.env.KIN_SLACK_CLIENT_ID;
         const clientSecret = process.env.KIN_SLACK_CLIENT_SECRET || '';
         if (clientId && clientSecret) {
+          assertEgressAllowed('https://slack.com/api/oauth.v2.access', 'oauth', resolver);
           const bodyParams = new URLSearchParams({
             client_id: clientId,
             client_secret: clientSecret,
@@ -305,53 +328,10 @@ export class OAuthHandler {
    * for MCP OAuth 2.1 (with Client ID Metadata Document / CIMD support).
    */
   private static isBlockedSsrfIp(ip: string): boolean {
-    let clean = ip.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
-    if (clean.startsWith('::ffff:')) {
-      const mapped = clean.slice('::ffff:'.length);
-      if (mapped.includes('.')) {
-        clean = mapped;
-      } else {
-        const hexParts = mapped.split(':');
-        if (hexParts.length === 2) {
-          const hi = parseInt(hexParts[0], 16);
-          const lo = parseInt(hexParts[1], 16);
-          if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-            clean = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-          }
-        }
-      }
-    }
-    if (
-      clean === '::1' ||
-      clean === '::' ||
-      clean === '0:0:0:0:0:0:0:0' ||
-      clean === '0:0:0:0:0:0:0:1' ||
-      clean === 'localhost' ||
-      clean === '0.0.0.0'
-    ) {
-      return true;
-    }
-    if (
-      clean.startsWith('fe80:') ||
-      clean.startsWith('fc') ||
-      clean.startsWith('fd') ||
-      clean.startsWith('ff') ||
-      clean.startsWith('64:ff9b:')
-    ) {
-      return true;
-    }
-    const parts = clean.split('.').map((p) => Number(p));
-    if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0 || parts[0] >= 224) return true;
-      if (parts[0] === 169 && parts[1] === 254) return true;
-      if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-      if (parts[0] === 192 && parts[1] === 168) return true;
-      if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-    }
-    return false;
+    return isBlockedSsrfIp(ip);
   }
 
-  private static async assertSafeOAuthMetadataUrl(rawUrl: string): Promise<URL> {
+  private static assertSafeOAuthMetadataUrlStatic(rawUrl: string): URL {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       throw new Error(`Unsupported OAuth metadata protocol: ${parsed.protocol}`);
@@ -360,6 +340,12 @@ export class OAuthHandler {
     if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || this.isBlockedSsrfIp(host)) {
       throw new Error(`SSRF blocked for OAuth metadata host '${host}'.`);
     }
+    return parsed;
+  }
+
+  private static async assertSafeOAuthMetadataUrl(rawUrl: string): Promise<URL> {
+    const parsed = this.assertSafeOAuthMetadataUrlStatic(rawUrl);
+    const host = parsed.hostname.toLowerCase();
     const addrs = await dns.promises.lookup(host, { all: true });
     for (const a of addrs) {
       if (this.isBlockedSsrfIp(a.address)) {
@@ -369,7 +355,10 @@ export class OAuthHandler {
     return parsed;
   }
 
-  public static async discoverOAuthMetadata(resourceUrl: string): Promise<{
+  public static async discoverOAuthMetadata(
+    resourceUrl: string,
+    options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
+  ): Promise<{
     resourceMetadataUrl: string;
     authorizationServer?: string;
     authorizationEndpoint?: string;
@@ -377,10 +366,15 @@ export class OAuthHandler {
     registrationEndpoint?: string;
     clientIdMetadataDocumentSupported?: boolean;
   }> {
+    const resolver = this.getResolver(options);
+    const staticParsed = this.assertSafeOAuthMetadataUrlStatic(resourceUrl);
+    assertEgressAllowed(staticParsed.toString(), 'oauth', resolver);
     const parsed = await this.assertSafeOAuthMetadataUrl(resourceUrl);
     const prmUrl = `${parsed.origin}/.well-known/oauth-protected-resource`;
     let authorizationServer: string | undefined;
     try {
+      this.assertSafeOAuthMetadataUrlStatic(prmUrl);
+      assertEgressAllowed(prmUrl, 'oauth', resolver);
       await this.assertSafeOAuthMetadataUrl(prmUrl);
       const prmRes = await fetch(prmUrl, { signal: AbortSignal.timeout(5000), redirect: 'error' });
       if (prmRes.ok) {
@@ -390,16 +384,22 @@ export class OAuthHandler {
         }
       }
     } catch (err: any) {
-      if (err?.message?.startsWith('SSRF blocked')) throw err;
+      if (err?.message?.startsWith('SSRF blocked') || err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+        throw err;
+      }
     }
 
     let authOrigin = parsed.origin;
     if (authorizationServer) {
+      this.assertSafeOAuthMetadataUrlStatic(authorizationServer);
+      assertEgressAllowed(authorizationServer, 'oauth', resolver);
       const validatedAs = await this.assertSafeOAuthMetadataUrl(authorizationServer);
       authOrigin = validatedAs.origin;
     }
     const asUrl = `${authOrigin}/.well-known/oauth-authorization-server`;
     try {
+      this.assertSafeOAuthMetadataUrlStatic(asUrl);
+      assertEgressAllowed(asUrl, 'oauth', resolver);
       await this.assertSafeOAuthMetadataUrl(asUrl);
       const asRes = await fetch(asUrl, { signal: AbortSignal.timeout(5000), redirect: 'error' });
       if (asRes.ok) {
@@ -419,7 +419,9 @@ export class OAuthHandler {
         };
       }
     } catch (err: any) {
-      if (err?.message?.startsWith('SSRF blocked')) throw err;
+      if (err?.message?.startsWith('SSRF blocked') || err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+        throw err;
+      }
     }
 
     return { resourceMetadataUrl: prmUrl, authorizationServer: authOrigin };
@@ -455,7 +457,11 @@ export class OAuthHandler {
   /**
    * GitHub Device Flow (RFC 8628) for headless/desktop OAuth without pre-registered secrets.
    */
-  public static async startGitHubDeviceFlow(clientId?: string, scope: string = 'repo read:user'): Promise<{
+  public static async startGitHubDeviceFlow(
+    clientId?: string,
+    scope: string = 'repo read:user',
+    options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
+  ): Promise<{
     device_code: string;
     user_code: string;
     verification_uri: string;
@@ -466,6 +472,7 @@ export class OAuthHandler {
     if (!cid) {
       throw new Error('GitHub Device Flow requires a client_id or KIN_GITHUB_CLIENT_ID.');
     }
+    assertEgressAllowed('https://github.com/login/device/code', 'oauth', this.getResolver(options));
     const res = await fetch('https://github.com/login/device/code', {
       method: 'POST',
       headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
@@ -478,11 +485,16 @@ export class OAuthHandler {
     return (await res.json()) as any;
   }
 
-  public static async pollGitHubDeviceToken(deviceCode: string, clientId?: string): Promise<any> {
+  public static async pollGitHubDeviceToken(
+    deviceCode: string,
+    clientId?: string,
+    options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
+  ): Promise<any> {
     const cid = clientId || process.env.KIN_GITHUB_CLIENT_ID;
     if (!cid) {
       throw new Error('GitHub Device Flow requires a client_id or KIN_GITHUB_CLIENT_ID.');
     }
+    assertEgressAllowed('https://github.com/login/oauth/access_token', 'oauth', this.getResolver(options));
     const res = await fetch('https://github.com/login/oauth/access_token', {
       method: 'POST',
       headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },

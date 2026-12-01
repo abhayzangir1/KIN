@@ -19,6 +19,46 @@ export type { ThemeSettings, ThemePreset } from '../utils/themeEngine.js';
 let cachedIpcToken: string | null = null;
 const nativeFetch = typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch.bind(window) : undefined;
 
+function getWebStorage(kind: 'local' | 'session'): Storage | null {
+  try {
+    if (typeof window !== 'undefined') {
+      const s = kind === 'local' ? window.localStorage : window.sessionStorage;
+      if (s) return s;
+    }
+    if (kind === 'local' && typeof localStorage !== 'undefined') return localStorage;
+    if (kind === 'session' && typeof sessionStorage !== 'undefined') return sessionStorage;
+  } catch {}
+  return null;
+}
+
+function safeGetStorage(kind: 'local' | 'session', key: string): string | null {
+  try {
+    return getWebStorage(kind)?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(kind: 'local' | 'session', key: string, value: string): void {
+  try {
+    getWebStorage(kind)?.setItem(key, value);
+  } catch {}
+}
+
+function safeRemoveStorage(kind: 'local' | 'session', key: string): void {
+  try {
+    getWebStorage(kind)?.removeItem(key);
+  } catch {}
+}
+
+function isValidPort(port: unknown): port is string {
+  if (typeof port !== 'string' && typeof port !== 'number') return false;
+  const str = String(port).trim();
+  if (!/^\d{1,5}$/.test(str)) return false;
+  const num = Number(str);
+  return num >= 1 && num <= 65535;
+}
+
 export async function getIpcToken(): Promise<string | null> {
   if (cachedIpcToken) return cachedIpcToken;
   if (typeof window !== 'undefined') {
@@ -41,22 +81,25 @@ export async function getIpcToken(): Promise<string | null> {
       console.warn('[KIN UI] Tauri IPC token retrieval notice:', err);
     }
     try {
-      const searchParams = new URLSearchParams(window.location.search);
+      const searchParams = new URLSearchParams(window.location?.search || '');
       const urlToken = searchParams.get('token');
       if (urlToken) {
         cachedIpcToken = urlToken.trim();
         try {
-          window.sessionStorage.setItem('kin_ipc_token', cachedIpcToken);
+          safeSetStorage('session', 'kin_ipc_token', cachedIpcToken);
           searchParams.delete('token');
           const cleanQuery = searchParams.toString();
           const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + window.location.hash;
-          window.history.replaceState(null, '', cleanUrl);
+          window.history?.replaceState?.(null, '', cleanUrl);
         } catch (err) {
           console.warn('[KIN UI] Session token storage notice:', err);
         }
         return cachedIpcToken;
       }
-      const stored = window.localStorage.getItem('kin_ipc_token') || window.sessionStorage.getItem('kin_ipc_token') || window.localStorage.getItem('ipc_token');
+      const stored =
+        safeGetStorage('local', 'kin_ipc_token') ||
+        safeGetStorage('session', 'kin_ipc_token') ||
+        safeGetStorage('local', 'ipc_token');
       if (stored) {
         cachedIpcToken = stored.trim();
         return cachedIpcToken;
@@ -90,41 +133,74 @@ export function getApiBaseUrl(): string {
     try {
       if (window.location?.search) {
         const searchParams = new URLSearchParams(window.location.search);
-        urlPort = searchParams.get('port') || searchParams.get('kin_port');
-        if (urlPort) {
-          try {
-            window.sessionStorage.setItem('KIN_PORT', urlPort);
-          } catch (storageErr) {
-            console.debug('[kinStore] Failed to write KIN_PORT to sessionStorage:', storageErr);
-          }
+        const candidatePort = searchParams.get('port') || searchParams.get('kin_port');
+        if (candidatePort && isValidPort(candidatePort)) {
+          urlPort = candidatePort.trim();
+          safeSetStorage('session', 'KIN_PORT', urlPort);
         }
       }
     } catch (urlErr) {
       console.debug('[kinStore] Failed to parse URLSearchParams for port:', urlErr);
     }
 
-    const customPort =
-      urlPort ||
-      (window as any).__KIN_PORT__ ||
-      (typeof sessionStorage !== 'undefined' && (sessionStorage.getItem('KIN_PORT') || sessionStorage.getItem('KIN_API_PORT'))) ||
-      (typeof localStorage !== 'undefined' && (localStorage.getItem('KIN_PORT') || localStorage.getItem('KIN_API_PORT'))) ||
-      (typeof import.meta !== 'undefined' && (import.meta as any).env && ((import.meta as any).env.VITE_KIN_PORT || (import.meta as any).env.VITE_API_PORT)) ||
-      (window.location?.port && window.location.port !== '5173' && window.location.port !== '3000' && window.location.port !== '80' && window.location.port !== '443' ? window.location.port : null);
-    if (customPort) {
-      return `http://127.0.0.1:${customPort}`;
+    const candidates: Array<unknown> = [
+      urlPort,
+      (window as any).__KIN_PORT__,
+      safeGetStorage('session', 'KIN_PORT'),
+      safeGetStorage('session', 'KIN_API_PORT'),
+      safeGetStorage('local', 'KIN_PORT'),
+      safeGetStorage('local', 'KIN_API_PORT'),
+      typeof import.meta !== 'undefined' && (import.meta as any).env
+        ? (import.meta as any).env.VITE_KIN_PORT || (import.meta as any).env.VITE_API_PORT
+        : null,
+      window.location?.port &&
+      window.location.port !== '5173' &&
+      window.location.port !== '3000' &&
+      window.location.port !== '80' &&
+      window.location.port !== '443'
+        ? window.location.port
+        : null,
+    ];
+    for (const candidate of candidates) {
+      if (isValidPort(candidate)) {
+        return `http://127.0.0.1:${String(candidate).trim()}`;
+      }
     }
   }
 
   if (isDesktopApp()) {
-    const desktopPort =
-      (typeof window !== 'undefined' && (
-        (window as any).__KIN_PORT__ ||
-        (typeof sessionStorage !== 'undefined' && (sessionStorage.getItem('KIN_PORT') || sessionStorage.getItem('KIN_API_PORT'))) ||
-        (typeof localStorage !== 'undefined' && (localStorage.getItem('KIN_PORT') || localStorage.getItem('KIN_API_PORT')))
-      )) || '54321';
-    return `http://127.0.0.1:${desktopPort}`;
+    const desktopCandidates: Array<unknown> = [
+      typeof window !== 'undefined' ? (window as any).__KIN_PORT__ : null,
+      safeGetStorage('session', 'KIN_PORT'),
+      safeGetStorage('session', 'KIN_API_PORT'),
+      safeGetStorage('local', 'KIN_PORT'),
+      safeGetStorage('local', 'KIN_API_PORT'),
+    ];
+    const validDesktopPort = desktopCandidates.find((p) => isValidPort(p));
+    return `http://127.0.0.1:${validDesktopPort ? String(validDesktopPort).trim() : '54321'}`;
   }
   return '';
+}
+
+export function isLocalKinApiUrl(url: string, apiBase: string = getApiBaseUrl()): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/')) return true;
+
+  const cleanBase = (apiBase || '').replace(/\/+$/, '');
+  if (cleanBase && trimmed.startsWith(`${cleanBase}/api/`)) {
+    return true;
+  }
+
+  if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    const winOrigin = window.location.origin.replace(/\/+$/, '');
+    if (trimmed.startsWith(`${winOrigin}/api/`)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function sha256Bytes(data: Uint8Array): Uint8Array {
@@ -253,15 +329,18 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && nativ
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     let url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
     const apiBase = getApiBaseUrl();
-    if (isDesktopApp() && url.startsWith('/api/')) {
-      url = `${apiBase}${url}`;
+    const winOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+    const isTauriRelativeRequest =
+      isDesktopApp() &&
+      Boolean(winOrigin) &&
+      url.startsWith(`${winOrigin}/api/`);
+
+    if (isDesktopApp() && (url.startsWith('/api/') || isTauriRelativeRequest)) {
+      const relPath = isTauriRelativeRequest ? url.slice(winOrigin.length) : url;
+      url = `${apiBase}${relPath}`;
     }
 
-    const isLocalApi = url.startsWith('/api/') ||
-      (Boolean(apiBase) && url.startsWith(apiBase)) ||
-      url.startsWith('http://127.0.0.1:') ||
-      url.startsWith('http://localhost:') ||
-      (typeof window !== 'undefined' && window.location && url.startsWith(window.location.origin + '/api/'));
+    const isLocalApi = isLocalKinApiUrl(url, apiBase);
 
     const reqObj = typeof input === 'object' && !(input instanceof URL) ? (input as Request) : null;
     const headers = new Headers(init?.headers || (reqObj ? reqObj.headers : {}));
@@ -1404,6 +1483,7 @@ let eventSourceInstance: EventSource | null = null;
 let sseConnectionGeneration = 0;
 let sseReconnectTimer: any = null;
 let sseReconnectAttempts = 0;
+let steerNotificationTimer: any = null;
 let fetchStateRetryTimer: any = null;
 let fetchStatePromise: Promise<void> | null = null;
 let fetchStateSeq = 0;
@@ -1508,19 +1588,34 @@ export const useKinStore = create<KinState>((set, get) => ({
     set({ isPairingModalOpen: open, pairingError: error }),
   submitPairingToken: async (token: string) => {
     const clean = token.trim();
-    cachedIpcToken = clean;
+    if (!clean) {
+      set({ pairingError: 'Please enter a pairing token.' });
+      return;
+    }
     try {
-      window.localStorage.setItem('kin_ipc_token', clean);
-      window.sessionStorage.setItem('kin_ipc_token', clean);
-    } catch {}
-    const res = await fetch('/api/system/health');
-    if (res.ok) {
-      set({ isPairingModalOpen: false, pairingError: null, isConnected: true });
-      await get().fetchState();
-      get().initSSE();
-    } else {
-      cachedIpcToken = null;
-      set({ pairingError: `Token rejected (HTTP ${res.status}). Check the startup daemon output.` });
+      const res = await fetch('/api/system/health', {
+        headers: {
+          Authorization: `Bearer ${clean}`,
+          'x-kin-auth': clean,
+        },
+      });
+      if (res.ok) {
+        cachedIpcToken = clean;
+        safeSetStorage('local', 'kin_ipc_token', clean);
+        safeSetStorage('session', 'kin_ipc_token', clean);
+        set({ isPairingModalOpen: false, pairingError: null, isConnected: true });
+        await get().fetchState();
+        get().initSSE();
+      } else {
+        if (res.status === 401) {
+          cachedIpcToken = null;
+          safeRemoveStorage('local', 'kin_ipc_token');
+          safeRemoveStorage('session', 'kin_ipc_token');
+        }
+        set({ pairingError: `Token rejected (HTTP ${res.status}). Check the startup daemon output.` });
+      }
+    } catch (err: any) {
+      set({ pairingError: `Failed to verify token: ${err?.message || 'Network error'}` });
     }
   },
   isOnboardingWizardOpen: false,
@@ -1697,67 +1792,61 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   // Resizable Workspace Layout State
   sidebarWidth: (() => {
-    try {
-      const saved = localStorage.getItem('kin_sidebar_width');
-      if (saved) {
-        const val = parseInt(saved, 10);
-        if (!isNaN(val) && val >= 180 && val <= 480) return val;
-      }
-    } catch (err) {
-      console.warn('[KIN UI] Sidebar width load notice:', err);
+    const saved = safeGetStorage('local', 'kin_sidebar_width');
+    if (saved !== null) {
+      const val = parseInt(saved, 10);
+      if (!isNaN(val) && (val === 0 || (val >= 180 && val <= 480))) return val;
     }
     return 260;
   })(),
   inspectorWidth: (() => {
-    try {
-      const saved = localStorage.getItem('kin_inspector_width');
-      if (saved) {
-        const val = parseInt(saved, 10);
-        if (!isNaN(val) && val >= 280 && val <= 720) return val;
-      }
-    } catch (err) {
-      console.warn('[KIN UI] Inspector width load notice:', err);
+    const saved = safeGetStorage('local', 'kin_inspector_width');
+    if (saved !== null) {
+      const val = parseInt(saved, 10);
+      if (!isNaN(val) && val >= 280 && val <= 720) return val;
     }
     return 390;
   })(),
   setSidebarWidth: (width: number) => {
-    const clamped = Math.max(180, Math.min(480, Math.round(width)));
-    try { localStorage.setItem('kin_sidebar_width', clamped.toString()); } catch (err) { console.warn('[KIN UI] Sidebar width save notice:', err); }
+    if (!Number.isFinite(width)) return;
+    const clamped = width <= 0 ? 0 : Math.max(180, Math.min(480, Math.round(width)));
+    safeSetStorage('local', 'kin_sidebar_width', clamped.toString());
+    const activeProj = get().activeProjectId;
+    if (activeProj) {
+      safeSetStorage('local', `kin_sidebar_width_${activeProj}`, clamped.toString());
+    }
     set({ sidebarWidth: clamped });
   },
   setInspectorWidth: (width: number) => {
+    if (!Number.isFinite(width)) return;
     const clamped = Math.max(280, Math.min(720, Math.round(width)));
-    try { localStorage.setItem('kin_inspector_width', clamped.toString()); } catch (err) { console.warn('[KIN UI] Inspector width save notice:', err); }
+    safeSetStorage('local', 'kin_inspector_width', clamped.toString());
+    const activeProj = get().activeProjectId;
+    if (activeProj) {
+      safeSetStorage('local', `kin_inspector_width_${activeProj}`, clamped.toString());
+    }
     set({ inspectorWidth: clamped });
   },
   isInspectorOpen: (() => {
-    try {
-      const saved = localStorage.getItem('kin_inspector_open');
-      if (saved !== null) return saved === 'true';
-    } catch (err) {
-      console.warn('[KIN UI] Inspector state load notice:', err);
-    }
+    const saved = safeGetStorage('local', 'kin_inspector_open');
+    if (saved !== null) return saved === 'true';
     return true;
   })(),
   setInspectorOpen: (open: boolean) => {
-    try { localStorage.setItem('kin_inspector_open', String(open)); } catch (err) { console.warn('[KIN UI] Inspector state save notice:', err); }
+    safeSetStorage('local', 'kin_inspector_open', String(open));
     set({ isInspectorOpen: open });
   },
   toggleInspector: () => {
     set((state) => {
       const next = !state.isInspectorOpen;
-      try { localStorage.setItem('kin_inspector_open', String(next)); } catch (err) { console.warn('[KIN UI] Inspector state save notice:', err); }
+      safeSetStorage('local', 'kin_inspector_open', String(next));
       return { isInspectorOpen: next };
     });
   },
   resetPanelWidths: () => {
-    try {
-      localStorage.setItem('kin_sidebar_width', '260');
-      localStorage.setItem('kin_inspector_width', '390');
-      localStorage.setItem('kin_inspector_open', 'true');
-    } catch (err) {
-      console.warn('[KIN UI] Layout reset notice:', err);
-    }
+    safeSetStorage('local', 'kin_sidebar_width', '260');
+    safeSetStorage('local', 'kin_inspector_width', '390');
+    safeSetStorage('local', 'kin_inspector_open', 'true');
     set({ sidebarWidth: 260, inspectorWidth: 390, isInspectorOpen: true });
   },
 
@@ -1821,14 +1910,9 @@ export const useKinStore = create<KinState>((set, get) => ({
         const data = await res.json();
         if (mySeq !== fetchStateSeq) return;
 
-        const rememberedChannelId = (() => {
-          try {
-            return targetProj ? localStorage.getItem(`kin_last_channel_${targetProj}`) : null;
-          } catch (err) {
-            console.warn('[KIN UI] Channel memory read notice:', err);
-            return null;
-          }
-        })();
+        const rememberedChannelId = targetProj
+          ? safeGetStorage('local', `kin_last_channel_${targetProj}`)
+          : null;
 
         const currentActive = get().activeChannelId || rememberedChannelId || '';
         const isDm = currentActive.startsWith('dm-');
@@ -1840,11 +1924,7 @@ export const useKinStore = create<KinState>((set, get) => ({
           : (data.activeChannelId || data.channels?.find((c: any) => c.name?.toLowerCase() === 'general')?.id || data.channels?.[0]?.id || '');
 
         if (targetProj && chosenChannelId) {
-          try {
-            localStorage.setItem(`kin_last_channel_${targetProj}`, chosenChannelId);
-          } catch (err) {
-            console.warn('[KIN UI] Channel memory save notice:', err);
-          }
+          safeSetStorage('local', `kin_last_channel_${targetProj}`, chosenChannelId);
         }
 
         const defaultFallbackId = data.activeChannelId || data.channels?.find((c: any) => c.name?.toLowerCase() === 'general')?.id || data.channels?.[0]?.id || '';
@@ -1857,14 +1937,9 @@ export const useKinStore = create<KinState>((set, get) => ({
           ? (data.messages || [])
           : (nextCache[chosenChannelId] || []);
 
-        const rememberedAgentId = (() => {
-          try {
-            return targetProj ? localStorage.getItem(`kin_selected_agent_${targetProj}`) : null;
-          } catch (err) {
-            console.warn('[KIN UI] Agent memory read notice:', err);
-            return null;
-          }
-        })();
+        const rememberedAgentId = targetProj
+          ? safeGetStorage('local', `kin_selected_agent_${targetProj}`)
+          : null;
 
         const chosenAgentId = (rememberedAgentId && data.agents?.some((a: any) => a.id === rememberedAgentId))
           ? rememberedAgentId
@@ -1873,21 +1948,12 @@ export const useKinStore = create<KinState>((set, get) => ({
             : (data.agents?.find((a: any) => a.isOrchestrator)?.id || data.agents?.[0]?.id || ''));
 
         if (targetProj && chosenAgentId) {
-          try {
-            localStorage.setItem(`kin_selected_agent_${targetProj}`, chosenAgentId);
-          } catch (err) {
-            console.warn('[KIN UI] Agent memory save notice:', err);
-          }
+          safeSetStorage('local', `kin_selected_agent_${targetProj}`, chosenAgentId);
         }
 
-        const rememberedView = (() => {
-          try {
-            return targetProj ? (localStorage.getItem(`kin_main_view_${targetProj}`) as 'chat' | 'automations' | null) : null;
-          } catch (err) {
-            console.warn('[KIN UI] View memory read notice:', err);
-            return null;
-          }
-        })();
+        const rememberedView = targetProj
+          ? (safeGetStorage('local', `kin_main_view_${targetProj}`) as 'chat' | 'automations' | null)
+          : null;
 
         set({
           projects: data.projects || [],
@@ -1964,11 +2030,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   setActiveMainView: (view: 'chat' | 'automations' | 'dag') => {
     const projId = get().activeProjectId;
     if (projId) {
-      try {
-        localStorage.setItem(`kin_main_view_${projId}`, view);
-      } catch (err) {
-        console.warn('[KIN UI] View storage notice:', err);
-      }
+      safeSetStorage('local', `kin_main_view_${projId}`, view);
     }
     set({ activeMainView: view });
   },
@@ -1993,8 +2055,8 @@ export const useKinStore = create<KinState>((set, get) => ({
         const data = await res.json();
         const scheds = data.automations || data.schedules || [];
         set({ schedules: scheds, routines: scheds });
-      } else {
-        const fallbackRes = await fetch(`/api/projects/${projId}/schedules`);
+      } else if (projId) {
+        const fallbackRes = await fetch(`/api/projects/${encodeURIComponent(projId)}/schedules`);
         if (fallbackRes.ok) {
           const fbData = await fallbackRes.json();
           const scheds = fbData.schedules || [];
@@ -2011,7 +2073,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   createSchedule: async (params) => {
     const projId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projId}/schedules`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/schedules`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -2036,7 +2098,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   triggerScheduleNow: async (scheduleId: string) => {
     try {
-      const res = await fetch(`/api/schedules/${scheduleId}/trigger`, {
+      const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/trigger`, {
         method: 'POST',
       });
       if (!res.ok) {
@@ -2058,7 +2120,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   retrySchedule: async (scheduleId: string) => {
     try {
-      const res = await fetch(`/api/schedules/${scheduleId}/retry`, {
+      const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/retry`, {
         method: 'POST',
       });
       if (!res.ok) {
@@ -2080,7 +2142,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   fetchScheduleAttempts: async (scheduleId: string): Promise<ScheduleAttemptItem[]> => {
     try {
-      const res = await fetch(`/api/schedules/${scheduleId}/attempts`);
+      const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/attempts`);
       if (res.ok) {
         const data = await res.json();
         return data.attempts || [];
@@ -2094,7 +2156,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   cancelSchedule: async (scheduleId: string): Promise<{ success: boolean; error?: string }> => {
     try {
-      const res = await fetch(`/api/schedules/${scheduleId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}`, { method: 'DELETE' });
       if (res.ok) {
         set((state) => ({
           schedules: state.schedules.filter((s) => s.id !== scheduleId),
@@ -2113,8 +2175,9 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   fetchArtifacts: async (projectId?: string) => {
     const projId = projectId || get().activeProjectId;
+    if (!projId) return;
     try {
-      const res = await fetch(`/api/projects/${projId}/artifacts`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/artifacts`);
       if (res.ok) {
         const data = await res.json();
         set({ artifacts: data.artifacts || [] });
@@ -2126,8 +2189,9 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   selectArtifact: async (relativePath: string) => {
     const projId = get().activeProjectId;
+    if (!projId) return;
     try {
-      const res = await fetch(`/api/projects/${projId}/artifacts/file?path=${encodeURIComponent(relativePath)}`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/artifacts/file?path=${encodeURIComponent(relativePath)}`);
       if (res.ok) {
         const data = await res.json();
         set({ selectedArtifact: data });
@@ -2141,9 +2205,9 @@ export const useKinStore = create<KinState>((set, get) => ({
   setActiveRightTab: (tab) => set({ activeRightTab: tab }),
 
   fetchChannelMembers: async (channelId: string) => {
-    if (channelId.startsWith('dm-')) return;
+    if (!channelId || channelId.startsWith('dm-')) return;
     try {
-      const res = await fetch(`/api/channels/${channelId}/members`);
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/members`);
       if (res.ok) {
         const data = await res.json();
         set({ channelMembers: data.members || [] });
@@ -2180,7 +2244,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   deleteChannel: async (channelId: string) => {
     try {
-      const res = await fetch(`/api/channels/${channelId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}`, { method: 'DELETE' });
       if (res.ok) {
         set((state) => {
           const remaining = state.channels.filter((c) => c.id !== channelId);
@@ -2201,7 +2265,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   addChannelMember: async (channelId: string, agentId: string) => {
     try {
-      const res = await fetch(`/api/channels/${channelId}/members`, {
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/members`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentId }),
@@ -2224,7 +2288,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   removeChannelMember: async (channelId: string, agentId: string) => {
     try {
-      const res = await fetch(`/api/channels/${channelId}/members/${agentId}`, {
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/members/${encodeURIComponent(agentId)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -2253,10 +2317,11 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId, ...params }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        return { success: false, error: data.error || 'Failed to hire agent' };
+        const errData = await res.json().catch(() => ({}));
+        return { success: false, error: errData.error || `Failed to hire agent (HTTP ${res.status})` };
       }
+      await res.json().catch(() => ({}));
       set({ isAddAgentModalOpen: false });
       if (params.channelId) {
         await get().fetchChannelMembers(params.channelId);
@@ -2271,11 +2336,12 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   decommissionAgent: async (agentId: string) => {
     try {
-      const res = await fetch(`/api/agents/${agentId}`, { method: 'DELETE' });
-      const data = await res.json();
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
       if (!res.ok) {
-        return { success: false, error: data.error || 'Failed to decommission agent' };
+        const errData = await res.json().catch(() => ({}));
+        return { success: false, error: errData.error || `Failed to decommission agent (HTTP ${res.status})` };
       }
+      await res.json().catch(() => ({}));
       set((state) => {
         const remainingAgents = state.agents.filter((a) => a.id !== agentId);
         const fallbackAgentId = remainingAgents.find((a) => a.isOrchestrator)?.id || remainingAgents[0]?.id || '';
@@ -2468,10 +2534,15 @@ export const useKinStore = create<KinState>((set, get) => ({
             const nextDrafts = { ...state.streamingDrafts };
             const nextThinking = { ...state.thinkingDrafts };
             if (msg.channelId) {
-              delete nextDrafts[msg.channelId];
-              delete nextThinking[msg.channelId];
               if (msg.senderId) {
                 delete nextDrafts[`${msg.channelId}:${msg.senderId}`];
+              }
+              const otherAgentActiveInChannel = Object.entries(state.activeAgentChannels).some(
+                ([agId, chId]) => chId === msg.channelId && agId !== msg.senderId
+              );
+              if (!otherAgentActiveInChannel) {
+                delete nextDrafts[msg.channelId];
+                delete nextThinking[msg.channelId];
               }
             }
 
@@ -2498,6 +2569,9 @@ export const useKinStore = create<KinState>((set, get) => ({
                 ...state.streamingDrafts,
                 [draftKey]: (state.streamingDrafts[draftKey] || '') + token,
               },
+              ...(agentId && channelId
+                ? { activeAgentChannels: { ...state.activeAgentChannels, [agentId]: channelId } }
+                : {}),
             }));
           }
         } catch (err) {
@@ -2517,6 +2591,9 @@ export const useKinStore = create<KinState>((set, get) => ({
               const nextChanThinking = channelId
                 ? { ...state.thinkingDrafts, [channelId]: (state.thinkingDrafts[channelId] || '') + token }
                 : state.thinkingDrafts;
+              const nextActive = agentId && channelId
+                ? { ...state.activeAgentChannels, [agentId]: channelId }
+                : state.activeAgentChannels;
 
               const shouldUpdateAgentStatus = agentId
                 ? state.agents.some((a) => a.id === agentId && a.status !== 'thinking')
@@ -2525,6 +2602,7 @@ export const useKinStore = create<KinState>((set, get) => ({
               return {
                 agentThinkingDrafts: nextAgentThinking,
                 thinkingDrafts: nextChanThinking,
+                activeAgentChannels: nextActive,
                 ...(shouldUpdateAgentStatus
                   ? { agents: state.agents.map((a) => (a.id === agentId ? { ...a, status: 'thinking' } : a)) }
                   : {}),
@@ -2594,9 +2672,12 @@ export const useKinStore = create<KinState>((set, get) => ({
               delete nextAgentThinking[agentId];
               delete nextLiveTools[agentId];
               if (channelId) {
-                delete nextDrafts[channelId];
                 delete nextDrafts[`${channelId}:${agentId}`];
-                delete nextThinking[channelId];
+                const otherAgentActiveInChannel = Object.values(nextActive).some((chId) => chId === channelId);
+                if (!otherAgentActiveInChannel) {
+                  delete nextDrafts[channelId];
+                  delete nextThinking[channelId];
+                }
               }
             }
 
@@ -3014,7 +3095,9 @@ export const useKinStore = create<KinState>((set, get) => ({
         try {
           const data = JSON.parse(e.data);
           set({ steerNotification: { channelId: data.channelId, directive: data.directive } });
-          setTimeout(() => {
+          if (steerNotificationTimer) clearTimeout(steerNotificationTimer);
+          steerNotificationTimer = setTimeout(() => {
+            steerNotificationTimer = null;
             get().clearSteerNotification();
           }, 5000);
         } catch (err) {
@@ -3028,7 +3111,9 @@ export const useKinStore = create<KinState>((set, get) => ({
           get().fetchState();
           if (data.channelId && data.message) {
             set({ steerNotification: { channelId: data.channelId, directive: data.message } });
-            setTimeout(() => {
+            if (steerNotificationTimer) clearTimeout(steerNotificationTimer);
+            steerNotificationTimer = setTimeout(() => {
+              steerNotificationTimer = null;
               get().clearSteerNotification();
             }, 6000);
           }
@@ -3133,7 +3218,9 @@ export const useKinStore = create<KinState>((set, get) => ({
               : state.steerNotification,
           }));
           if (data.channelId) {
-            setTimeout(() => {
+            if (steerNotificationTimer) clearTimeout(steerNotificationTimer);
+            steerNotificationTimer = setTimeout(() => {
+              steerNotificationTimer = null;
               get().clearSteerNotification();
             }, 5000);
           }
@@ -3439,8 +3526,8 @@ export const useKinStore = create<KinState>((set, get) => ({
         get().fetchSystemHealth();
         const activeChan = get().activeChannelId;
         if (activeChan) {
-          fetch(`/api/channels/${activeChan}/messages`)
-            .then((r) => r.json())
+          fetch(`/api/channels/${encodeURIComponent(activeChan)}/messages`)
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
             .then((data) => {
               if (get().activeChannelId === activeChan && data.messages) {
                 const normalized = (data.messages || []).map((m: any) => {
@@ -3470,24 +3557,30 @@ export const useKinStore = create<KinState>((set, get) => ({
           }
           eventSourceInstance = null;
         }
+        const scheduleReconnect = () => {
+          if (currentGen !== sseConnectionGeneration || get().isPairingModalOpen) return;
+          if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+          const delay = sseReconnectAttempts < 3
+            ? 400 + Math.floor(Math.random() * 200)
+            : Math.min(15000, 1000 * Math.pow(1.5, sseReconnectAttempts)) + Math.floor(Math.random() * 500);
+          sseReconnectAttempts++;
+          sseReconnectTimer = setTimeout(() => {
+            sseReconnectTimer = null;
+            if (currentGen === sseConnectionGeneration) {
+              console.log(`[KIN UI] EventSource connection error or disconnect, auto-reconnecting (attempt ${sseReconnectAttempts}, delay ${delay}ms)...`);
+              get().initSSE();
+            }
+          }, delay);
+        };
         // Check if SSE failed due to 401 auth before spinning in reconnect loop
         fetch('/api/system/health')
           .then((r) => {
-            if (r.status === 401 || currentGen !== sseConnectionGeneration || get().isPairingModalOpen) return;
-            if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-            const delay = sseReconnectAttempts < 3
-              ? 400 + Math.floor(Math.random() * 200)
-              : Math.min(15000, 1000 * Math.pow(1.5, sseReconnectAttempts)) + Math.floor(Math.random() * 500);
-            sseReconnectAttempts++;
-            sseReconnectTimer = setTimeout(() => {
-              sseReconnectTimer = null;
-              if (currentGen === sseConnectionGeneration) {
-                console.log(`[KIN UI] EventSource connection error or disconnect, auto-reconnecting (attempt ${sseReconnectAttempts}, delay ${delay}ms)...`);
-                get().initSSE();
-              }
-            }, delay);
+            if (r.status === 401) return;
+            scheduleReconnect();
           })
-          .catch(() => {});
+          .catch(() => {
+            scheduleReconnect();
+          });
       };
     } catch (err) {
       console.error('[KIN UI] SSE connection error:', err);
@@ -3516,11 +3609,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   setActiveChannel: async (channelId: string) => {
     const projId = get().activeProjectId;
     if (projId && channelId) {
-      try {
-        localStorage.setItem(`kin_last_channel_${projId}`, channelId);
-      } catch (err) {
-        console.warn('[KIN UI] Channel memory save notice:', err);
-      }
+      safeSetStorage('local', `kin_last_channel_${projId}`, channelId);
     }
     set((state) => {
       const channelTakeover = Object.values(state.activeTakeovers || {}).find((t) => t.channelId === channelId) || null;
@@ -3533,7 +3622,7 @@ export const useKinStore = create<KinState>((set, get) => ({
       };
     });
     try {
-      const res = await fetch(`/api/channels/${channelId}/messages`);
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/messages`);
       if (res.ok) {
         const data = await res.json();
         const serverMsgs: MessageItem[] = (data.messages || []).map((m: any) => {
@@ -3569,40 +3658,13 @@ export const useKinStore = create<KinState>((set, get) => ({
     const currentProj = get().activeProjectId;
     const currentChan = get().activeChannelId;
     if (currentProj && currentChan) {
-      try {
-        localStorage.setItem(`kin_last_channel_${currentProj}`, currentChan);
-      } catch (err) {
-        console.warn('[KIN UI] Channel memory save notice:', err);
-      }
+      safeSetStorage('local', `kin_last_channel_${currentProj}`, currentChan);
     }
 
     // 2. Check if the target project already has a remembered active channel, agent, and view
-    const rememberedChannelId = (() => {
-      try {
-        return localStorage.getItem(`kin_last_channel_${projectId}`);
-      } catch (err) {
-        console.warn('[KIN UI] Project channel memory read notice:', err);
-        return null;
-      }
-    })();
-
-    const rememberedAgentId = (() => {
-      try {
-        return localStorage.getItem(`kin_selected_agent_${projectId}`);
-      } catch (err) {
-        console.warn('[KIN UI] Project agent memory read notice:', err);
-        return null;
-      }
-    })();
-
-    const rememberedView = (() => {
-      try {
-        return localStorage.getItem(`kin_main_view_${projectId}`) as 'chat' | 'automations' | null;
-      } catch (err) {
-        console.warn('[KIN UI] Project view memory read notice:', err);
-        return null;
-      }
-    })();
+    const rememberedChannelId = safeGetStorage('local', `kin_last_channel_${projectId}`);
+    const rememberedAgentId = safeGetStorage('local', `kin_selected_agent_${projectId}`);
+    const rememberedView = safeGetStorage('local', `kin_main_view_${projectId}`) as 'chat' | 'automations' | null;
 
     set({
       activeProjectId: projectId,
@@ -3677,7 +3739,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   deleteProject: async (projectId: string) => {
     try {
-      const res = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
       if (res.ok) {
         await get().fetchState();
         return { success: true };
@@ -3697,6 +3759,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   startOllama: async () => {
     try {
       const res = await fetch('/api/system/ollama/start', { method: 'POST' });
+      if (!res.ok) return;
       const data = await res.json();
       set({ ollamaStatus: data });
     } catch (err) {
@@ -3712,7 +3775,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command, cwd: activeProject?.repoPath }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       const combinedOutput = [data.stdout, data.stderr, data.error].filter(Boolean).join('\n');
       const exitCode = typeof data.exitCode === 'number' ? data.exitCode : res.ok ? 0 : 1;
       const output = combinedOutput || (exitCode === 0 ? 'Command completed.' : `Exit code ${exitCode}`);
@@ -3754,7 +3817,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     }));
 
     try {
-      const res = await fetch(`/api/agents/${agentId}/contract`, {
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/contract`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ roleTitle, activeModelId, systemPrompt, capabilities }),
@@ -3778,7 +3841,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     const cId = channelId || get().activeChannelId;
     if (!cId) return;
     try {
-      const res = await fetch(`/api/channels/${cId}/queue`);
+      const res = await fetch(`/api/channels/${encodeURIComponent(cId)}/queue`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.queuedMessages)) {
@@ -3793,7 +3856,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   queueMessage: async (channelId: string, content: string, metadata?: Record<string, any>) => {
     if (!content.trim()) return;
     try {
-      const res = await fetch(`/api/channels/${channelId}/queue`, {
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/queue`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: content.trim(), metadata }),
@@ -3824,7 +3887,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     const prevQueued = get().queuedMessages;
     set((state) => ({ queuedMessages: state.queuedMessages.filter((q) => q.id !== id) }));
     try {
-      const res = await fetch(`/api/channels/${cId}/queue/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/channels/${encodeURIComponent(cId)}/queue/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (!res.ok) {
         console.warn(`[KIN UI] Failed to delete queued message ${id} on server, rolling back`);
         set({ queuedMessages: prevQueued });
@@ -3845,7 +3908,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   sendMessage: async (content: string, overrideChannelId?: string, isSteer?: boolean, metadata?: Record<string, any>): Promise<{ success: boolean; error?: string }> => {
     const channelId = overrideChannelId || get().activeChannelId;
     try {
-      const res = await fetch(`/api/channels/${channelId}/messages`, {
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3937,7 +4000,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     }));
 
     try {
-      const res = await fetch(`/api/approvals/${approvalId}/resolve`, {
+      const res = await fetch(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approved: isApproved }),
@@ -3962,7 +4025,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   createGoal: async (title: string, description?: string, acceptanceCriteria?: string[], checkInPolicy?: string, deadline?: string | number) => {
     const projectId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/goals`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/goals`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, description, acceptanceCriteria, checkInPolicy, deadline }),
@@ -3988,7 +4051,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   deleteGoal: async (goalId: string) => {
     try {
-      const res = await fetch(`/api/goals/${goalId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/goals/${encodeURIComponent(goalId)}`, { method: 'DELETE' });
       if (res.ok) {
         set((state) => ({
           goals: state.goals.filter((g) => g.id !== goalId),
@@ -4005,7 +4068,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   createTask: async (goalId: string, title: string, description?: string, assignedAgentId?: string, dependsOnTaskIds?: string[]) => {
     try {
-      const res = await fetch(`/api/goals/${goalId}/tasks`, {
+      const res = await fetch(`/api/goals/${encodeURIComponent(goalId)}/tasks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, description, assignedAgentId, dependsOnTaskIds }),
@@ -4029,7 +4092,7 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   deleteTask: async (taskId: string) => {
     try {
-      const res = await fetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
       if (res.ok) {
         set((state) => ({
           tasks: state.tasks.filter((t) => t.id !== taskId),
@@ -4066,7 +4129,7 @@ export const useKinStore = create<KinState>((set, get) => ({
           }
         }
       }
-      const res = await fetch(`/api/tasks/${taskId}/status`, {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/status`, {
         method: 'PATCH',
         headers,
         body: JSON.stringify(body),
@@ -4091,13 +4154,13 @@ export const useKinStore = create<KinState>((set, get) => ({
   createDecision: async (params) => {
     const projectId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/decisions`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/decisions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create decision');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to create decision (HTTP ${res.status})`);
       if (data.decision) {
         set((state) => ({
           decisions: state.decisions.some((d) => d.id === data.decision.id)
@@ -4114,13 +4177,13 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   resolveDecision: async (decisionId, status) => {
     try {
-      const res = await fetch(`/api/decisions/${decisionId}/status`, {
+      const res = await fetch(`/api/decisions/${encodeURIComponent(decisionId)}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to resolve decision');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to resolve decision (HTTP ${res.status})`);
       if (data.decision) {
         set((state) => ({
           decisions: state.decisions.map((d) => (d.id === decisionId ? { ...d, ...data.decision } : d)),
@@ -4135,11 +4198,11 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   deleteDecision: async (decisionId) => {
     try {
-      const res = await fetch(`/api/decisions/${decisionId}`, {
+      const res = await fetch(`/api/decisions/${encodeURIComponent(decisionId)}`, {
         method: 'DELETE',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete decision');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to delete decision (HTTP ${res.status})`);
       set((state) => ({
         decisions: state.decisions.filter((d) => d.id !== decisionId),
       }));
@@ -4169,11 +4232,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   setSelectedAgentId: (agentId) => {
     const projId = get().activeProjectId;
     if (projId && agentId) {
-      try {
-        localStorage.setItem(`kin_selected_agent_${projId}`, agentId);
-      } catch (err) {
-        console.warn('[KIN UI] Selected agent memory save notice:', err);
-      }
+      safeSetStorage('local', `kin_selected_agent_${projId}`, agentId);
     }
     set({ selectedAgentId: agentId });
   },
@@ -4185,11 +4244,17 @@ export const useKinStore = create<KinState>((set, get) => ({
     set({ selectedSwarmAgentId: id });
     get().fetchAgentExecutionDetails(id);
   },
-  clearSteerNotification: () => set({ steerNotification: null }),
+  clearSteerNotification: () => {
+    if (steerNotificationTimer) {
+      clearTimeout(steerNotificationTimer);
+      steerNotificationTimer = null;
+    }
+    set({ steerNotification: null });
+  },
   fetchAgentExecutionDetails: async (agentId: string) => {
     set({ isLoadingExecutionDetails: true });
     try {
-      const res = await fetch(`/api/agents/${agentId}/execution-details`);
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/execution-details`);
       if (res.ok) {
         const data = await res.json();
         set((state) => ({
@@ -4211,8 +4276,9 @@ export const useKinStore = create<KinState>((set, get) => ({
   // Git Actions
   fetchGitStatus: async (projectId?: string) => {
     const projId = projectId || get().activeProjectId;
+    if (!projId) return;
     try {
-      const res = await fetch(`/api/projects/${projId}/git/status`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/git/status`);
       if (res.ok) {
         const data = await res.json();
         set({
@@ -4230,9 +4296,10 @@ export const useKinStore = create<KinState>((set, get) => ({
 
   fetchGitDiff: async (filePath: string, projectId?: string) => {
     const projId = projectId || get().activeProjectId;
+    if (!projId) return;
     set({ isLoadingDiff: true });
     try {
-      const res = await fetch(`/api/projects/${projId}/git/diff?path=${encodeURIComponent(filePath)}`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/git/diff?path=${encodeURIComponent(filePath)}`);
       if (res.ok) {
         const data = await res.json();
         set({ activeGitDiff: data, isLoadingDiff: false });
@@ -4250,7 +4317,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   revertGitFile: async (filePath: string): Promise<{ success: boolean; error?: string }> => {
     const projectId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/git/revert`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/git/revert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: filePath }),
@@ -4274,7 +4341,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   stageGitFile: async (filePath: string, stage: boolean): Promise<{ success: boolean; error?: string }> => {
     const projectId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/git/stage`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/git/stage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: filePath, stage }),
@@ -4299,19 +4366,19 @@ export const useKinStore = create<KinState>((set, get) => ({
     const projectId = get().activeProjectId;
     const channelId = get().activeChannelId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/git/review`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/git/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: filePath, channelId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         if (channelId) {
           await get().setActiveChannel(channelId);
         }
         return { success: true, review: data.review, verdict: data.verdict };
       }
-      return { success: false, error: data.error || 'Failed to generate code review' };
+      return { success: false, error: data.error || `Failed to generate code review (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to request AI code review:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -4321,8 +4388,9 @@ export const useKinStore = create<KinState>((set, get) => ({
   // Upload Actions
   fetchUploads: async (projectId?: string) => {
     const projId = projectId || get().activeProjectId;
+    if (!projId) return;
     try {
-      const res = await fetch(`/api/projects/${projId}/uploads`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/uploads`);
       if (res.ok) {
         const data = await res.json();
         set({ uploads: data.uploads || [] });
@@ -4347,7 +4415,7 @@ export const useKinStore = create<KinState>((set, get) => ({
       });
 
       const projectId = get().activeProjectId;
-      const res = await fetch(`/api/projects/${projectId}/uploads`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/uploads`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4356,10 +4424,10 @@ export const useKinStore = create<KinState>((set, get) => ({
           mimeType: file.type || 'application/octet-stream',
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         set({ isUploading: false });
-        return { success: false, error: data.error || 'Upload failed' };
+        return { success: false, error: data.error || `Upload failed (HTTP ${res.status})` };
       }
       set((state) => ({
         uploads: state.uploads.some((u) => u.id === data.upload.id)
@@ -4377,7 +4445,7 @@ export const useKinStore = create<KinState>((set, get) => ({
   deleteUpload: async (uploadId: string) => {
     const projectId = get().activeProjectId;
     try {
-      const res = await fetch(`/api/projects/${projectId}/uploads/${uploadId}`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/uploads/${encodeURIComponent(uploadId)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -4548,14 +4616,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         set((state) => ({
           skills: [...state.skills.filter((s) => s.id !== data.skill.id), data.skill],
         }));
         return { success: true, skill: data.skill };
       }
-      return { success: false, error: data.error || 'Failed to create skill' };
+      return { success: false, error: data.error || `Failed to create skill (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to create skill:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -4569,14 +4637,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         set((state) => ({
           skills: state.skills.map((s) => (s.id === skillId ? data.skill : s)),
         }));
         return { success: true, skill: data.skill };
       }
-      return { success: false, error: data.error || 'Failed to update skill' };
+      return { success: false, error: data.error || `Failed to update skill (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to update skill:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -4643,13 +4711,13 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await get().fetchSkills();
       await get().fetchCustomTools();
         return { success: true, skill: data.skill, count: data.imported };
       }
-      return { success: false, error: data.error || 'Failed to import skill bundle' };
+      return { success: false, error: data.error || `Failed to import skill bundle (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to import skill bundle:', err);
       return { success: false, error: err?.message || 'Invalid skill bundle JSON' };
@@ -4698,14 +4766,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, reviewer, rationale, updatedInstructions }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await get().fetchSkills();
       await get().fetchCustomTools();
         await get().fetchCandidates();
         return { success: true, message: data.message };
       }
-      return { success: false, error: data.error || 'Failed to validate candidate' };
+      return { success: false, error: data.error || `Failed to validate candidate (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to validate candidate:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -4757,14 +4825,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ versionId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await get().fetchSkills();
         await get().fetchCustomTools();
         await get().fetchSkillVersions(skillId);
         return { success: true, skill: data.skill };
       }
-      return { success: false, error: data.error || 'Failed to rollback skill' };
+      return { success: false, error: data.error || `Failed to rollback skill (HTTP ${res.status})` };
     } catch (err: any) {
       console.error('[KIN UI] Failed to rollback skill:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -4776,7 +4844,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     set({ isLoadingCustomTools: true });
     try {
       const projId = get().activeProjectId;
-      const res = await fetch(`/api/custom-tools?status=all${projId ? `&projectId=${projId}` : ''}`);
+      const res = await fetch(`/api/custom-tools?status=all${projId ? `&projectId=${encodeURIComponent(projId)}` : ''}`);
       if (res.ok) {
         const data = await res.json();
         set({ customTools: data.tools || [], isLoadingCustomTools: false });
@@ -4834,7 +4902,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         await Promise.all([
           get().fetchMcpData(),
@@ -4843,7 +4911,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         return { success: true, toolsCount: data.toolsCount || 0 };
       }
       set({ isLoadingMcp: false });
-      return { success: false, error: data.error || 'Failed to reload MCP servers' };
+      return { success: false, error: data.error || `Failed to reload MCP servers (HTTP ${res.status})` };
     } catch (err: any) {
       set({ isLoadingMcp: false });
       return { success: false, error: err?.message || 'Network error reloading MCP' };
@@ -4882,7 +4950,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...params, projectId: projId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         if (Array.isArray(data.connectors)) {
           set({
@@ -4896,7 +4964,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         return { success: true, toolsCount: data.toolsCount };
       }
       set({ isLoadingConnectors: false });
-      return { success: false, error: data.error || 'Failed to save connector' };
+      return { success: false, error: data.error || `Failed to save connector (HTTP ${res.status})` };
     } catch (err: any) {
       set({ isLoadingConnectors: false });
       return { success: false, error: err?.message || 'Network error saving connector' };
@@ -4911,7 +4979,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...params, projectId: projId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         if (Array.isArray(data.connectors)) {
           set({ mcpConnectors: data.connectors });
@@ -4921,7 +4989,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         get().fetchMcpData().catch((err) => { console.warn('[KIN UI] Background sync notice:', err); });
         return { success: true };
       }
-      return { success: false, error: data.error || 'Failed to toggle connector' };
+      return { success: false, error: data.error || `Failed to toggle connector (HTTP ${res.status})` };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Network error toggling connector' };
     }
@@ -4936,7 +5004,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...params, projectId: projId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         if (Array.isArray(data.connectors)) {
           set({
@@ -4950,7 +5018,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         return { success: true };
       }
       set({ isLoadingConnectors: false });
-      return { success: false, error: data.error || 'Failed to delete connector' };
+      return { success: false, error: data.error || `Failed to delete connector (HTTP ${res.status})` };
     } catch (err: any) {
       set({ isLoadingConnectors: false });
       return { success: false, error: err?.message || 'Network error deleting connector' };
@@ -4965,14 +5033,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...params, projectId: projId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       return {
-        success: Boolean(data.success),
+        success: Boolean(res.ok && data.success),
         durationMs: data.durationMs || 0,
         toolsCount: data.toolsCount || 0,
         tools: data.tools || [],
         message: data.message,
-        error: data.error || (data.success ? undefined : (data.message || 'Probe failed')),
+        error: data.error || (res.ok && data.success ? undefined : (data.message || `Probe failed (HTTP ${res.status})`)),
       };
     } catch (err: any) {
       return {
@@ -5005,8 +5073,8 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ appNameOrPath, args: args || [] }),
       });
-      const data = await res.json();
-      return { success: res.ok, error: data.error };
+      const data = await res.json().catch(() => ({}));
+      return { success: res.ok, error: data.error || (res.ok ? undefined : `HTTP ${res.status}`) };
     } catch (err: any) {
       console.error('[KIN UI] Failed to launch app:', err);
       return { success: false, error: err?.message || 'Network error' };
@@ -5032,7 +5100,10 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ titleOrPid }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { success: false, error: data.error || `HTTP ${res.status}` };
+      }
       return data;
     } catch (err: any) {
       console.error('[KIN UI] Failed to focus window:', err);
@@ -5496,14 +5567,14 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, apiKey, baseUrl }),
       });
-      const data = await res.json();
-      if (data.models && Array.isArray(data.models)) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.models && Array.isArray(data.models)) {
         await get().fetchAvailableModels();
       }
       return {
-        success: Boolean(data.success && data.working),
-        working: Boolean(data.working),
-        message: data.message || (data.working ? 'API connection verified successfully' : 'Verification failed'),
+        success: Boolean(res.ok && data.success && data.working),
+        working: Boolean(res.ok && data.working),
+        message: data.message || (res.ok && data.working ? 'API connection verified successfully' : `Verification failed (HTTP ${res.status})`),
         modelCount: data.modelCount || (data.models?.length ?? 0),
         models: data.models || [],
       };
@@ -5526,13 +5597,13 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, apiKey, baseUrl, keyAlias }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await get().fetchAvailableModels();
         return { success: true, count: data.count };
       }
       set({ isLoadingModels: false });
-      return { success: false, error: data.error || 'Failed to discover models' };
+      return { success: false, error: data.error || `Failed to discover models (HTTP ${res.status})` };
     } catch (err: any) {
       set({ isLoadingModels: false });
       return { success: false, error: err?.message || 'Network error' };
@@ -5552,12 +5623,12 @@ export const useKinStore = create<KinState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await get().fetchAvailableModels();
         return { success: true, model: data.model };
       }
-      return { success: false, error: data.error || 'Failed to add custom model' };
+      return { success: false, error: data.error || `Failed to add custom model (HTTP ${res.status})` };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Network error' };
     }

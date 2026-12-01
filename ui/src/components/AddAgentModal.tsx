@@ -63,17 +63,20 @@ export const AddAgentModal: React.FC = () => {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  if (!isAddAgentModalOpen) return null;
-
-  const isChannel = !activeChannelId.startsWith('dm-');
-  const activeChannel = channels.find((c) => c.id === activeChannelId);
-
-  const filteredModels = availableModels.filter((m) => {
-    const isFree = Boolean(m.isFree || m.provider === 'ollama' || m.id.endsWith(':free'));
-    if (modelTierFilter === 'free') return isFree;
-    if (modelTierFilter === 'paid') return !isFree;
-    return true;
-  });
+  useEffect(() => {
+    if (!isAddAgentModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isBrowseModelsOpen) {
+          setIsBrowseModelsOpen(false);
+        } else {
+          setAddAgentModalOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isAddAgentModalOpen, isBrowseModelsOpen, setAddAgentModalOpen]);
 
   // Verified/configured models for the modal browser
   const verifiedModels = useMemo(() => {
@@ -145,6 +148,18 @@ export const AddAgentModal: React.FC = () => {
       return true;
     });
   }, [verifiedModels, browseProviderFilter, browseToolsOnly, browseVisionOnly, browseReasoningOnly, browseFreeOnly, browseSearchQuery]);
+
+  if (!isAddAgentModalOpen) return null;
+
+  const isChannel = !activeChannelId.startsWith('dm-');
+  const activeChannel = channels.find((c) => c.id === activeChannelId);
+
+  const filteredModels = availableModels.filter((m) => {
+    const isFree = Boolean(m.isFree || m.provider === 'ollama' || m.id.endsWith(':free'));
+    if (modelTierFilter === 'free') return isFree;
+    if (modelTierFilter === 'paid') return !isFree;
+    return true;
+  });
 
   // All unassigned agents
   const unassignedAgents = agents.filter(

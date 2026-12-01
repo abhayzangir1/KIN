@@ -34,6 +34,31 @@ import {
   DirectiveBlueprint,
 } from '../utils/automationCadence.js';
 
+export function toEpochMs(val: unknown): number | null {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const asNum = Number(trimmed);
+    if (Number.isFinite(asNum)) return asNum;
+    const parsed = new Date(trimmed).getTime();
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function isFiniteTimestamp(val: unknown): boolean {
+  return toEpochMs(val) !== null;
+}
+
+export function formatScheduleTime(val: unknown): string {
+  const ts = toEpochMs(val);
+  if (ts === null) return '—';
+  const d = new Date(ts);
+  return Number.isFinite(d.getTime()) ? d.toLocaleTimeString() : '—';
+}
+
 export const AutomationsView: React.FC = () => {
   const {
     schedules,
@@ -755,7 +780,8 @@ export const AutomationsView: React.FC = () => {
       {/* Main Schedules List */}
       <div className="mx-6 mt-4 pb-8 space-y-2.5">
         {filteredSchedules.map((s) => {
-          const remainingSec = Math.max(0, Math.ceil((s.nextRunAt - now) / 1000));
+          const nextRunMs = toEpochMs(s.nextRunAt);
+          const remainingSec = nextRunMs !== null ? Math.max(0, Math.ceil((nextRunMs - now) / 1000)) : null;
           const targetAgent = agents.find((a) => a.id === s.targetAgentId);
           const targetChan = channels.find((c) => c.id === s.channelId);
           const englishCadence = s.cronExpression
@@ -797,13 +823,13 @@ export const AutomationsView: React.FC = () => {
                           ? 'bg-blue-500/20 text-blue-300'
                           : s.status === 'failed'
                           ? 'bg-red-500/20 text-red-300 border border-red-500/30'
-                          : 'bg-zinc-500/20 text-zinc-300'
+                          : 'bg-kin-card text-kin-muted border border-kin-border'
                       }`}
                     >
                       {s.status}
                     </span>
 
-                    {s.status === 'active' && (
+                    {s.status === 'active' && remainingSec !== null && (
                       <span className="flex items-center space-x-1 font-mono text-[11px] text-cyan-300 bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/40">
                         <Clock className="w-3 h-3 text-cyan-400" />
                         <span>Fires in {remainingSec}s</span>
@@ -845,12 +871,12 @@ export const AutomationsView: React.FC = () => {
 
                     <span className="flex items-center space-x-1">
                       <Calendar className="w-3 h-3 text-purple-400" />
-                      <span>Next: {new Date(s.nextRunAt).toLocaleTimeString()}</span>
+                      <span>Next: {formatScheduleTime(s.nextRunAt)}</span>
                     </span>
 
-                    {s.lastRunAt && (
+                    {isFiniteTimestamp(s.lastRunAt) && (
                       <span className="text-kin-muted">
-                        Last ran: {new Date(s.lastRunAt).toLocaleTimeString()}
+                        Last ran: {formatScheduleTime(s.lastRunAt)}
                       </span>
                     )}
                   </div>
@@ -958,7 +984,7 @@ export const AutomationsView: React.FC = () => {
                         </span>
                       </div>
                       <span className="text-[11px] text-kin-muted font-mono">
-                        {new Date(att.executedAt).toLocaleTimeString()}
+                        {formatScheduleTime(att.executedAt)}
                       </span>
                     </div>
                     {att.errorMessage && (

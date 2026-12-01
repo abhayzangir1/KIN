@@ -175,6 +175,13 @@ describe('MCP Connectors Management & Scope Lifecycle Suite', () => {
     const dbPath = path.join(tempDir, 'test_ipc.db');
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const port = await server.start();
+    server.workspaceRepo.createProject({
+      id: 'proj-connectors-test',
+      workspaceId: 'ws-default',
+      name: 'Connectors Test Project',
+      repoPath: projectDir,
+      createdAt: Date.now(),
+    });
 
     try {
       const mockScript = path.join(tempDir, 'api_mock.cjs');
@@ -657,11 +664,11 @@ describe('MCP Connectors Management & Scope Lifecycle Suite', () => {
 
     // Save 5 connectors concurrently
     const saves = await Promise.all([
-      mcpManager.saveConnector('project', 'conn_alpha', { command: 'node', args: ['-e', 'process.exit(0)'], disabled: true }),
-      mcpManager.saveConnector('project', 'conn_beta', { command: 'node', args: ['-e', 'process.exit(0)'], disabled: true }),
-      mcpManager.saveConnector('project', 'conn_gamma', { command: 'node', args: ['-e', 'process.exit(0)'], disabled: true }),
-      mcpManager.saveConnector('project', 'conn_delta', { command: 'node', args: ['-e', 'process.exit(0)'], disabled: true }),
-      mcpManager.saveConnector('project', 'conn_epsilon', { command: 'node', args: ['-e', 'process.exit(0)'], disabled: true }),
+      mcpManager.saveConnector('project', 'conn_alpha', { command: 'node', args: ['server_alpha.js'], disabled: true }),
+      mcpManager.saveConnector('project', 'conn_beta', { command: 'node', args: ['server_beta.js'], disabled: true }),
+      mcpManager.saveConnector('project', 'conn_gamma', { command: 'node', args: ['server_gamma.js'], disabled: true }),
+      mcpManager.saveConnector('project', 'conn_delta', { command: 'node', args: ['server_delta.js'], disabled: true }),
+      mcpManager.saveConnector('project', 'conn_epsilon', { command: 'node', args: ['server_epsilon.js'], disabled: true }),
     ]);
 
     expect(saves.length).toBe(5);
@@ -712,13 +719,13 @@ describe('MCP Connectors Management & Scope Lifecycle Suite', () => {
     // Update legacyService1 in array
     await mcpManager.saveConnector('project', 'legacyService1', {
       command: 'node',
-      args: ['-e', 'console.log(1)'],
+      args: ['legacy_v2.js'],
       disabled: true,
     });
     const parsedAfterUpdate = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
     expect(parsedAfterUpdate.length).toBe(3);
     const updated1 = parsedAfterUpdate.find((s: any) => s.name === 'legacyService1');
-    expect(updated1.args).toEqual(['-e', 'console.log(1)']);
+    expect(updated1.args).toEqual(['legacy_v2.js']);
 
     // Delete from array
     await mcpManager.deleteConnector('project', 'legacyService2');
@@ -761,7 +768,7 @@ describe('MCP Connectors Management & Scope Lifecycle Suite', () => {
     // Save with mixed case
     await mcpManager.saveConnector('project', 'PostgresDb', {
       command: 'node',
-      args: ['-e', 'process.exit(0)'],
+      args: ['--version'],
       disabled: true,
     });
 

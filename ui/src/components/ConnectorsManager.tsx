@@ -198,32 +198,51 @@ interface ConnectorsManagerProps {
   embeddedInModal?: boolean;
 }
 
-function formatArgsForInput(args: string[]): string {
+export function formatArgsForInput(args: string[]): string {
   if (!args || args.length === 0) return '';
   return args.map((arg) => {
-    if (/[\s"]/.test(arg)) {
-      return `"${arg.replace(/"/g, '\\"')}"`;
+    if (/^$|[\s"']/.test(arg)) {
+      const escaped = arg
+        .replace(/(\\*)"/g, '$1$1\\"')
+        .replace(/(\\+)$/, '$1$1');
+      return `"${escaped}"`;
     }
     return arg;
   }).join(' ');
 }
 
-function parseArgsFromInput(input: string): string[] {
+export function parseArgsFromInput(input: string): string[] {
   const result: string[] = [];
   let current = '';
   let inQuotes = false;
   let quoteChar = '';
-  let escaping = false;
+  let hasToken = false;
 
   for (let i = 0; i < input.length; i++) {
     const char = input[i];
-    if (escaping) {
-      current += char;
-      escaping = false;
-      continue;
-    }
     if (char === '\\') {
-      escaping = true;
+      let bsCount = 0;
+      while (i + bsCount < input.length && input[i + bsCount] === '\\') {
+        bsCount++;
+      }
+      const nextChar = input[i + bsCount];
+      const isBeforeTargetQuote =
+        (inQuotes && nextChar === quoteChar) ||
+        (!inQuotes && (nextChar === '"' || nextChar === "'"));
+
+      if (isBeforeTargetQuote) {
+        current += '\\'.repeat(Math.floor(bsCount / 2));
+        if (bsCount % 2 === 1) {
+          current += nextChar;
+          i += bsCount;
+        } else {
+          i += bsCount - 1;
+        }
+      } else {
+        current += '\\'.repeat(bsCount);
+        i += bsCount - 1;
+      }
+      hasToken = true;
       continue;
     }
     if (inQuotes) {
@@ -231,22 +250,26 @@ function parseArgsFromInput(input: string): string[] {
         inQuotes = false;
       } else {
         current += char;
+        hasToken = true;
       }
     } else {
       if (char === '"' || char === "'") {
         inQuotes = true;
         quoteChar = char;
+        hasToken = true;
       } else if (/\s/.test(char)) {
-        if (current.length > 0) {
+        if (hasToken) {
           result.push(current);
           current = '';
+          hasToken = false;
         }
       } else {
         current += char;
+        hasToken = true;
       }
     }
   }
-  if (current.length > 0) {
+  if (hasToken) {
     result.push(current);
   }
   return result;
@@ -261,6 +284,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     globalMcpConfigPath,
     projectMcpConfigPath,
     isLoadingConnectors,
+    isConnected,
     fetchMcpConnectors,
     saveMcpConnector,
     toggleMcpConnector,
@@ -303,6 +327,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   const [deviceFlowPrompt, setDeviceFlowPrompt] = useState<{ user_code: string; verification_uri: string; device_code: string } | null>(null);
 
   useEffect(() => {
+    if (!isConnected) return;
     const fetchElicitations = () => {
       fetch('/api/mcp/elicitations')
         .then((r) => {
@@ -322,7 +347,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     fetchElicitations();
     const timer = setInterval(fetchElicitations, 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [isConnected]);
 
   const handleRespondElicitation = async (id: string, action: 'accept' | 'decline' | 'cancel') => {
     try {
@@ -432,14 +457,20 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   }, [fetchMcpConnectors]);
 
   const copyToClipboard = (text: string, label: string) => {
-    try {
-      navigator.clipboard.writeText(text);
-      setCopiedPath(label);
-      setTimeout(() => setCopiedPath(null), 2000);
-    } catch (err) {
-      console.warn('[ConnectorsManager] Failed to copy to clipboard:', err);
-      addToast('Failed to copy to clipboard', 'warning');
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      addToast('Clipboard API unavailable', 'warning');
+      return;
     }
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedPath(label);
+        setTimeout(() => setCopiedPath(null), 2000);
+      })
+      .catch((err) => {
+        console.warn('[ConnectorsManager] Failed to copy to clipboard:', err);
+        addToast('Failed to copy to clipboard', 'warning');
+      });
   };
 
   const handleQuickEnable = async (preset: PresetItem) => {
@@ -475,18 +506,12 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
       }
       const data = await res.json();
       if (data.authUrl) {
-        addToast(`Opening browser to authenticate with ${provider.toUpperCase()}... Return to KIN once completed.`, 'info');
-        try {
-          const tauri = (window as any).__TAURI__;
-          const openUrl = tauri?.opener?.openUrl || tauri?.shell?.open;
-          if (typeof openUrl === 'function') {
-            await openUrl(data.authUrl);
-          } else {
-            window.open(data.authUrl, '_blank', 'noopener,noreferrer');
-          }
-        } catch (_) {
-          window.open(data.authUrl, '_blank', 'noopener,noreferrer');
+        if (!/^https?:\/\//i.test(String(data.authUrl))) {
+          addToast('Blocked unsafe OAuth authorization URL', 'error');
+          return;
         }
+        addToast(`Opening browser to authenticate with ${provider.toUpperCase()}... Return to KIN once completed.`, 'info');
+        window.open(data.authUrl, '_blank', 'noopener,noreferrer');
       }
     } catch (err: any) {
       addToast(err?.message || `Failed to sign in with ${provider}`, 'error');
@@ -1302,7 +1327,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                                   ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
                                   : isFailed
                                   ? 'bg-red-500/10 text-red-400 border-red-500/30'
-                                  : 'bg-gray-500/10 text-kin-muted border-kin-border'
+                                  : 'bg-kin-card text-kin-muted border-kin-border'
                               }`}
                             >
                               <span
@@ -1858,8 +1883,19 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
       {deviceFlowPrompt && (
         <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-500/40 flex items-center justify-between gap-4">
           <div className="text-xs text-kin-text">
-            Enter code <code className="px-2 py-0.5 rounded bg-black/40 font-mono text-emerald-300 font-bold">{deviceFlowPrompt.user_code}</code> at{' '}
-            <span className="text-cyan-400 underline">{deviceFlowPrompt.verification_uri}</span>
+            Enter code <code className="px-2 py-0.5 rounded bg-kin-card border border-kin-border font-mono text-emerald-400 font-bold">{deviceFlowPrompt.user_code}</code> at{' '}
+            {/^https?:\/\//i.test(deviceFlowPrompt.verification_uri) ? (
+              <a
+                href={deviceFlowPrompt.verification_uri}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-cyan-400 underline hover:text-cyan-300"
+              >
+                {deviceFlowPrompt.verification_uri}
+              </a>
+            ) : (
+              <span className="text-cyan-400">{deviceFlowPrompt.verification_uri}</span>
+            )}
           </div>
           <div className="flex items-center space-x-2">
             <button
@@ -1996,7 +2032,8 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
               title={`MCP App ${mcpAppPreview.uri}`}
               sandbox="allow-scripts"
               srcDoc={mcpAppPreview.html}
-              className="w-full h-[460px] bg-white border-0"
+              style={{ backgroundColor: '#ffffff' }}
+              className="w-full h-[460px] bg-kin-surface border-0"
             />
           </div>
         </div>
@@ -2056,8 +2093,14 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard.writeText(jsonText);
-                    addToast('Copied Claude MCP JSON to clipboard!', 'success');
+                    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                      navigator.clipboard
+                        .writeText(jsonText)
+                        .then(() => addToast('Copied Claude MCP JSON to clipboard!', 'success'))
+                        .catch(() => addToast('Failed to copy to clipboard', 'warning'));
+                    } else {
+                      addToast('Clipboard API unavailable', 'warning');
+                    }
                   }}
                   className="px-3 py-1.5 rounded-lg bg-kin-card hover:bg-kin-cardHover text-xs text-kin-text font-medium transition cursor-pointer flex items-center space-x-1.5 border border-kin-border"
                 >

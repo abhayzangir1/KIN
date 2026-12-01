@@ -129,11 +129,11 @@ export const InterruptedRecoveryDock: React.FC<InterruptedRecoveryDockProps> = (
                     const val = e.target.value;
                     setSelectedRecoveryModels((prev) => ({ ...prev, [runId]: val }));
                   }}
-                  className="bg-white dark:bg-black/60 border border-amber-300 dark:border-amber-500/40 text-amber-900 dark:text-amber-200 text-[10px] rounded px-1.5 py-0.5 max-w-[150px] truncate focus:outline-none focus:border-amber-500 cursor-pointer"
+                  className="bg-kin-surface border border-amber-500/40 text-kin-text text-[10px] rounded px-1.5 py-0.5 max-w-[150px] truncate focus:outline-none focus:border-amber-500 cursor-pointer"
                   title="Select target model for failover/resume"
                 >
                   {models.map((m) => (
-                    <option key={m.id} value={m.id} className="text-slate-900 dark:text-white">
+                    <option key={m.id} value={m.id} className="text-kin-text">
                       {m.name} ({m.provider})
                     </option>
                   ))}
@@ -175,20 +175,20 @@ export const InterruptedRecoveryDock: React.FC<InterruptedRecoveryDockProps> = (
 
       {/* Snapshot Inspection Panel */}
       {inspectingRecovery && (
-        <div className="p-3 bg-white/90 dark:bg-black/60 border border-amber-300 dark:border-amber-500/40 rounded-lg space-y-2 text-xs font-mono">
-          <div className="flex items-center justify-between border-b border-amber-200 dark:border-amber-900/40 pb-1.5">
-            <span className="font-bold text-amber-800 dark:text-amber-300">
+        <div className="p-3 bg-kin-surface/95 border border-amber-500/40 rounded-lg space-y-2 text-xs font-mono">
+          <div className="flex items-center justify-between border-b border-amber-500/30 pb-1.5">
+            <span className="font-bold text-amber-700 dark:text-amber-300">
               Checkpoint Snapshot: {inspectingRecovery.agentName} (Turn #{inspectingRecovery.interruptedTurn})
             </span>
             <button
               type="button"
               onClick={() => setInspectingRecovery(null)}
-              className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white"
+              className="text-kin-muted hover:text-kin-text"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <div className="text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap max-h-32 overflow-y-auto">
+          <div className="text-[11px] text-kin-text whitespace-pre-wrap max-h-32 overflow-y-auto">
             {inspectingRecovery.snapshotState
               ? JSON.stringify(inspectingRecovery.snapshotState, null, 2)
               : inspectingRecovery.checkpointReason || 'No extended snapshot data captured.'}

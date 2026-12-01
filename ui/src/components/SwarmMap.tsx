@@ -40,6 +40,83 @@ import {
   Maximize2,
 } from 'lucide-react';
 
+export function computeSwarmNodePositions(
+  displayedAgents: Array<{ id: string; role?: string; isOrchestrator?: boolean }>,
+  orchestrator: { id: string } | undefined,
+  userPositions: Record<string, { x: number; y: number }>
+): Record<string, { x: number; y: number; tier: number; roleTag: string }> {
+  const positions: Record<
+    string,
+    { x: number; y: number; tier: number; roleTag: string }
+  > = {};
+
+  if (!displayedAgents.length) return positions;
+
+  if (orchestrator) {
+    const custom = userPositions[orchestrator.id];
+    positions[orchestrator.id] = {
+      x: custom?.x ?? 700,
+      y: custom?.y ?? 120,
+      tier: 1,
+      roleTag: 'WORKFORCE ORCHESTRATOR',
+    };
+  }
+
+  const specs = displayedAgents.filter((a) => a.id !== orchestrator?.id);
+  const totalSpecs = specs.length;
+
+  specs.forEach((spec, idx) => {
+    const custom = userPositions[spec.id];
+    if (custom) {
+      positions[spec.id] = {
+        x: custom.x,
+        y: custom.y,
+        tier: 2,
+        roleTag: spec.role ? spec.role.toUpperCase() : 'DOMAIN SPECIALIST',
+      };
+    } else {
+      const row = Math.floor(idx / 3);
+      const col = idx % 3;
+      const countInRow = Math.min(3, totalSpecs - row * 3);
+      const startX = 700 - ((countInRow - 1) * 360) / 2;
+      const autoX = Math.round(startX + col * 360);
+      const autoY = 380 + row * 270;
+
+      positions[spec.id] = {
+        x: autoX,
+        y: autoY,
+        tier: 2,
+        roleTag: spec.role ? spec.role.toUpperCase() : 'DOMAIN SPECIALIST',
+      };
+    }
+  });
+
+  return positions;
+}
+
+function readSwarmStorage(key: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSwarmStorage(key: string, value: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(key, value);
+  } catch {}
+}
+
+function removeSwarmStorage(key: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(key);
+  } catch {}
+}
+
 export const SwarmMap: React.FC = () => {
   const {
     isSwarmMapOpen,
@@ -80,32 +157,21 @@ export const SwarmMap: React.FC = () => {
   const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null);
   const [focusedTreeIndex, setFocusedTreeIndex] = useState(0);
   const [viewMode, setViewMode] = useState<'flow' | 'hierarchy' | 'matrix' | 'accessible_tree'>(() => {
-    try {
-      const saved = localStorage.getItem(`kin_swarm_viewmode_${activeProjectId || 'default'}`);
-      return (saved as any) || 'flow';
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to load viewMode from localStorage:', err);
-      return 'flow';
-    }
+    const saved = readSwarmStorage(`kin_swarm_viewmode_${activeProjectId || 'default'}`);
+    return (saved as any) || 'flow';
   });
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
 
   // Free-Form Pan & Zoom Canvas State (Persisted per project)
   const [zoom, setZoom] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem(`kin_swarm_zoom_${activeProjectId || 'default'}`);
-      return saved ? parseFloat(saved) : 1.0;
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to load zoom from localStorage:', err);
-      return 1.0;
-    }
+    const saved = readSwarmStorage(`kin_swarm_zoom_${activeProjectId || 'default'}`);
+    return saved ? parseFloat(saved) : 1.0;
   });
   const [pan, setPan] = useState<{ x: number; y: number }>(() => {
     try {
-      const saved = localStorage.getItem(`kin_swarm_pan_${activeProjectId || 'default'}`);
+      const saved = readSwarmStorage(`kin_swarm_pan_${activeProjectId || 'default'}`);
       return saved ? JSON.parse(saved) : { x: 0, y: 0 };
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to load pan from localStorage:', err);
+    } catch {
       return { x: 0, y: 0 };
     }
   });
@@ -116,10 +182,9 @@ export const SwarmMap: React.FC = () => {
   // User-defined Dragged Node Positions
   const [userPositions, setUserPositions] = useState<Record<string, { x: number; y: number }>>(() => {
     try {
-      const saved = localStorage.getItem(`kin_swarm_positions_${activeProjectId || 'default'}`);
+      const saved = readSwarmStorage(`kin_swarm_positions_${activeProjectId || 'default'}`);
       return saved ? JSON.parse(saved) : {};
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to load positions from localStorage:', err);
+    } catch {
       return {};
     }
   });
@@ -127,39 +192,30 @@ export const SwarmMap: React.FC = () => {
   // Re-synchronize user positions, viewMode, pan, and zoom when active project changes
   useEffect(() => {
     try {
-      const savedPos = localStorage.getItem(`kin_swarm_positions_${activeProjectId || 'default'}`);
+      const savedPos = readSwarmStorage(`kin_swarm_positions_${activeProjectId || 'default'}`);
       setUserPositions(savedPos ? JSON.parse(savedPos) : {});
 
-      const savedView = localStorage.getItem(`kin_swarm_viewmode_${activeProjectId || 'default'}`);
+      const savedView = readSwarmStorage(`kin_swarm_viewmode_${activeProjectId || 'default'}`);
       if (savedView) setViewMode(savedView as any);
 
-      const savedZoom = localStorage.getItem(`kin_swarm_zoom_${activeProjectId || 'default'}`);
+      const savedZoom = readSwarmStorage(`kin_swarm_zoom_${activeProjectId || 'default'}`);
       if (savedZoom) setZoom(parseFloat(savedZoom));
 
-      const savedPan = localStorage.getItem(`kin_swarm_pan_${activeProjectId || 'default'}`);
+      const savedPan = readSwarmStorage(`kin_swarm_pan_${activeProjectId || 'default'}`);
       if (savedPan) setPan(JSON.parse(savedPan));
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to restore project swarm state from localStorage:', err);
+    } catch {
       setUserPositions({});
     }
   }, [activeProjectId]);
 
   // Persist viewMode changes per project
   useEffect(() => {
-    try {
-      localStorage.setItem(`kin_swarm_viewmode_${activeProjectId || 'default'}`, viewMode);
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to save viewMode to localStorage:', err);
-    }
+    writeSwarmStorage(`kin_swarm_viewmode_${activeProjectId || 'default'}`, viewMode);
   }, [viewMode, activeProjectId]);
 
   // Persist zoom changes per project
   useEffect(() => {
-    try {
-      localStorage.setItem(`kin_swarm_zoom_${activeProjectId || 'default'}`, String(zoom));
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to save zoom to localStorage:', err);
-    }
+    writeSwarmStorage(`kin_swarm_zoom_${activeProjectId || 'default'}`, String(zoom));
   }, [zoom, activeProjectId]);
 
   const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
@@ -224,57 +280,10 @@ export const SwarmMap: React.FC = () => {
   }, [agents, hoveredAgentId, selectedSwarmAgentId, selectedAgent]);
 
   // Dynamic layout generator: combines auto-spacing with custom user-dragged coordinates
-  const nodePositions = useMemo(() => {
-    const positions: Record<
-      string,
-      { x: number; y: number; tier: number; roleTag: string }
-    > = {};
-
-    if (!displayedAgents.length) return positions;
-
-    // Orchestrator at top center by default
-    if (orchestrator) {
-      const custom = userPositions[orchestrator.id];
-      positions[orchestrator.id] = {
-        x: custom?.x ?? 700,
-        y: custom?.y ?? 120,
-        tier: 1,
-        roleTag: 'WORKFORCE ORCHESTRATOR',
-      };
-    }
-
-    // Distribute specialists cleanly
-    const specs = displayedAgents.filter((a) => a.id !== orchestrator?.id);
-    const totalSpecs = specs.length;
-
-    specs.forEach((spec, idx) => {
-      const custom = userPositions[spec.id];
-      if (custom) {
-        positions[spec.id] = {
-          x: custom.x,
-          y: custom.y,
-          tier: 2,
-          roleTag: spec.role ? spec.role.toUpperCase() : 'DOMAIN SPECIALIST',
-        };
-      } else {
-        const row = Math.floor(idx / 3);
-        const col = idx % 3;
-        const countInRow = Math.min(3, totalSpecs - row * 3);
-        const startX = 700 - ((countInRow - 1) * 360) / 2;
-        const autoX = Math.round(startX + col * 360);
-        const autoY = 380 + row * 270;
-
-        positions[spec.id] = {
-          x: autoX,
-          y: autoY,
-          tier: 2,
-          roleTag: spec.role ? spec.role.toUpperCase() : 'DOMAIN SPECIALIST',
-        };
-      }
-    });
-
-    return positions;
-  }, [displayedAgents, orchestrator, userPositions]);
+  const nodePositions = useMemo(
+    () => computeSwarmNodePositions(displayedAgents, orchestrator, userPositions),
+    [displayedAgents, orchestrator, userPositions]
+  );
 
   // Set of agent IDs actively coordinating with the currently focused/hovered/selected agent
   const coordinatingPeerIds = useMemo(() => {
@@ -452,6 +461,7 @@ export const SwarmMap: React.FC = () => {
 
   // Smooth Mouse Wheel Zoom (Clamped 0.35x to 2.5x)
   useEffect(() => {
+    if (!isSwarmMapOpen || viewMode !== 'flow') return;
     const container = canvasContainerRef.current;
     if (!container) return;
 
@@ -465,7 +475,7 @@ export const SwarmMap: React.FC = () => {
     return () => {
       container.removeEventListener('wheel', handleWheel);
     };
-  }, []);
+  }, [viewMode, isSwarmMapOpen]);
 
   // Free-Form Backdrop Panning Handlers (Attached to Window during pan to prevent stuck state)
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
@@ -492,11 +502,7 @@ export const SwarmMap: React.FC = () => {
     const handleWindowMouseUp = () => {
       setIsPanning(false);
       setPan((currentPan) => {
-        try {
-          localStorage.setItem(`kin_swarm_pan_${activeProjectId || 'default'}`, JSON.stringify(currentPan));
-        } catch (err) {
-          console.warn('[SwarmMap] Failed to save pan to localStorage:', err);
-        }
+        writeSwarmStorage(`kin_swarm_pan_${activeProjectId || 'default'}`, JSON.stringify(currentPan));
         return currentPan;
       });
     };
@@ -507,7 +513,7 @@ export const SwarmMap: React.FC = () => {
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [isPanning]);
+  }, [isPanning, activeProjectId]);
 
   // Draggable Node Event Handlers (Attached to Window during drag, with localStorage persistence strictly on mouseUp)
   const handleAgentMouseDown = (e: React.MouseEvent, agentId: string) => {
@@ -544,11 +550,7 @@ export const SwarmMap: React.FC = () => {
       setDraggingAgentId((currId) => {
         if (currId) {
           setUserPositions((latestPositions) => {
-            try {
-              localStorage.setItem(`kin_swarm_positions_${activeProjectId || 'default'}`, JSON.stringify(latestPositions));
-            } catch (err) {
-              console.warn('[SwarmMap] Failed to save positions to localStorage:', err);
-            }
+            writeSwarmStorage(`kin_swarm_positions_${activeProjectId || 'default'}`, JSON.stringify(latestPositions));
             return latestPositions;
           });
         }
@@ -564,8 +566,8 @@ export const SwarmMap: React.FC = () => {
     };
   }, [draggingAgentId, zoom, activeProjectId]);
 
-  const handleAutoFit = () => {
-    const nodes = Object.values(nodePositions);
+  const handleAutoFit = (overridePositions?: typeof nodePositions) => {
+    const nodes = Object.values(overridePositions ?? nodePositions);
     if (nodes.length === 0) return;
     const pad = 80;
     const minX = Math.min(...nodes.map((n) => n.x - 145)) - pad;
@@ -588,14 +590,10 @@ export const SwarmMap: React.FC = () => {
 
   const handleResetLayout = () => {
     setUserPositions({});
-    try {
-      localStorage.removeItem(`kin_swarm_positions_${activeProjectId || 'default'}`);
-      localStorage.removeItem(`kin_swarm_pan_${activeProjectId || 'default'}`);
-      localStorage.removeItem(`kin_swarm_zoom_${activeProjectId || 'default'}`);
-    } catch (err) {
-      console.warn('[SwarmMap] Failed to reset layout in localStorage:', err);
-    }
-    handleAutoFit();
+    removeSwarmStorage(`kin_swarm_positions_${activeProjectId || 'default'}`);
+    removeSwarmStorage(`kin_swarm_pan_${activeProjectId || 'default'}`);
+    removeSwarmStorage(`kin_swarm_zoom_${activeProjectId || 'default'}`);
+    handleAutoFit(computeSwarmNodePositions(displayedAgents, orchestrator, {}));
   };
 
   const toggleAccordion = (section: string) => {
@@ -809,10 +807,10 @@ export const SwarmMap: React.FC = () => {
             >
               {/* Infinite Subtle Grid Background */}
               <div
-                className="absolute inset-0 pointer-events-none opacity-20 dark:opacity-25"
+                className="absolute inset-0 pointer-events-none opacity-25 dark:opacity-30"
                 style={{
                   backgroundImage:
-                    'radial-gradient(#64748b 1.5px, transparent 1.5px), radial-gradient(#64748b 1.5px, #070b14 1.5px)',
+                    'radial-gradient(var(--kin-border) 1.5px, transparent 1.5px), radial-gradient(var(--kin-border) 1.5px, transparent 1.5px)',
                   backgroundSize: `${Math.round(24 * zoom)}px ${Math.round(24 * zoom)}px`,
                   backgroundPosition: `${pan.x}px ${pan.y}px, ${pan.x + 12 * zoom}px ${pan.y + 12 * zoom}px`,
                 }}
@@ -852,7 +850,7 @@ export const SwarmMap: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={handleAutoFit}
+                  onClick={() => handleAutoFit()}
                   className="flex items-center space-x-1 px-2.5 py-1 rounded-lg hover:bg-kin-cardHover text-xs font-semibold text-kin-text transition cursor-pointer"
                   title="Auto-fit all nodes to the canvas viewport"
                 >
@@ -1150,7 +1148,7 @@ export const SwarmMap: React.FC = () => {
                           >
                             {isOrch ? 'ROOT' : 'AGENT'}
                           </span>
-                          <GripVertical className="w-3.5 h-3.5 text-slate-400 dark:text-slate-600 group-hover/header:text-blue-400 transition" />
+                          <GripVertical className="w-3.5 h-3.5 text-kin-muted group-hover/header:text-blue-400 transition" />
                           {!isOrch && (
                             <button
                               type="button"
@@ -1166,11 +1164,7 @@ export const SwarmMap: React.FC = () => {
                                   setUserPositions((prev) => {
                                     const next = { ...prev };
                                     delete next[agent.id];
-                                    try {
-                                      localStorage.setItem(`kin_swarm_positions_${activeProjectId || 'default'}`, JSON.stringify(next));
-                                    } catch (err) {
-                                      console.warn('[SwarmMap] Failed to save updated positions to localStorage:', err);
-                                    }
+                                    writeSwarmStorage(`kin_swarm_positions_${activeProjectId || 'default'}`, JSON.stringify(next));
                                     return next;
                                   });
                                   const res = await decommissionAgent(agent.id);
@@ -1181,7 +1175,7 @@ export const SwarmMap: React.FC = () => {
                                   }
                                 }
                               }}
-                              className="p-1 rounded text-slate-400 hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
+                              className="p-1 rounded text-kin-muted hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
                               title={`Decommission ${agent.displayName}`}
                             >
                               <Trash2 className="w-3 h-3" />
@@ -1199,7 +1193,7 @@ export const SwarmMap: React.FC = () => {
                       )}
 
                       {agent.assignedChannels && agent.assignedChannels.length > 0 && (
-                        <div className="mt-1 px-2 py-0.5 rounded bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-400 flex items-center space-x-1">
+                        <div className="mt-1 px-2 py-0.5 rounded bg-kin-surface border border-kin-border text-[10px] font-mono text-kin-muted flex items-center space-x-1">
                           <Radio className="w-2.5 h-2.5 text-blue-500 shrink-0" />
                           <span className="truncate">#{channels.find((c) => c.id === agent.assignedChannels![0])?.name || agent.assignedChannels[0]}</span>
                         </div>
@@ -1252,7 +1246,7 @@ export const SwarmMap: React.FC = () => {
                           {isBusy ? (
                             <Lock className="w-2.5 h-2.5 text-amber-500 dark:text-amber-400 absolute right-1.5 pointer-events-none" />
                           ) : (
-                            <ChevronDown className="w-2.5 h-2.5 text-slate-400 dark:text-blue-400 absolute right-1.5 pointer-events-none" />
+                            <ChevronDown className="w-2.5 h-2.5 text-kin-muted dark:text-blue-400 absolute right-1.5 pointer-events-none" />
                           )}
                         </div>
                       </div>
@@ -1409,8 +1403,8 @@ export const SwarmMap: React.FC = () => {
           ) : (
             /* HIERARCHY OR MATRIX VIEWS */
             <div className="flex-1 bg-kin-bg p-8 overflow-auto relative flex flex-col items-center select-none">
-              {/* Orchestrator Tier */}
-              {orchestrator && (
+              {/* Orchestrator Tier (Hierarchy view only) */}
+              {orchestrator && viewMode === 'hierarchy' && (
                 <div className="relative z-10 flex flex-col items-center w-full max-w-5xl mb-4">
                   <div className="flex items-center space-x-2 px-3.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-xs font-mono font-bold tracking-wider mb-3">
                     <Shield className="w-4 h-4 text-amber-500" />
@@ -1456,6 +1450,7 @@ export const SwarmMap: React.FC = () => {
                       <select
                         value={orchestrator.activeModelId}
                         disabled={orchestrator.status === 'working' || orchestrator.status === 'thinking'}
+                        onClick={(e) => e.stopPropagation()}
                         onChange={async (e) => {
                           e.stopPropagation();
                           if (e.target.value === '__open_modal__') {
@@ -1637,7 +1632,7 @@ export const SwarmMap: React.FC = () => {
                                 </select>
                               </td>
 
-                              <td className="py-3 px-3 text-[11px] text-slate-700 dark:text-slate-300 font-mono">
+                              <td className="py-3 px-3 text-[11px] text-kin-text font-mono">
                                 {ag.isOrchestrator ? 'Workforce Orchestration' : (ag.capabilities?.[0] || 'Domain Specialist')}
                               </td>
 
@@ -1680,7 +1675,7 @@ export const SwarmMap: React.FC = () => {
                                 ) : (
                                   <div className="flex items-center space-x-1.5">
                                     <span className={`w-2 h-2 rounded-full ${isBusy ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'}`} />
-                                    <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400 capitalize">
+                                    <span className="text-[11px] font-mono text-kin-muted capitalize">
                                       {ag.status}
                                     </span>
                                   </div>
@@ -1810,7 +1805,7 @@ export const SwarmMap: React.FC = () => {
                                   Approval Needed
                                 </span>
                               )}
-                              <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                              <span className="text-[10px] font-mono text-kin-muted">
                                 Model: {spec.activeModelId} • Status: {spec.status}
                               </span>
                             </div>
@@ -1869,6 +1864,7 @@ export const SwarmMap: React.FC = () => {
                           <select
                             value={spec.activeModelId}
                             disabled={isBusy}
+                            onClick={(e) => e.stopPropagation()}
                             onChange={async (e) => {
                               e.stopPropagation();
                               const newModel = e.target.value;
@@ -1990,11 +1986,14 @@ export const SwarmMap: React.FC = () => {
 
                   <div className="flex items-center space-x-1.5">
                     <button
+                      type="button"
+                      disabled={!selectedAgent?.id}
                       onClick={() => {
+                        if (!selectedAgent?.id) return;
                         setSwarmMapOpen(false);
-                        setActiveChannel(`dm-${selectedAgent?.id}`);
+                        setActiveChannel(`dm-${selectedAgent.id}`);
                       }}
-                      className="px-2.5 py-1 rounded-md bg-kin-card hover:bg-blue-600 hover:text-white text-kin-text text-xs transition flex items-center space-x-1 cursor-pointer"
+                      className="px-2.5 py-1 rounded-md bg-kin-card hover:bg-blue-600 hover:text-white disabled:opacity-40 text-kin-text text-xs transition flex items-center space-x-1 cursor-pointer"
                       title="Open Direct Message Thread"
                     >
                       <MessageSquare className="w-3 h-3 text-blue-500" />

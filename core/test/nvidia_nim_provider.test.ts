@@ -5,6 +5,13 @@ import { MigrationRunner } from '../src/storage/migration_runner.js';
 
 describe('NVIDIA NIM Provider Support', () => {
   const originalFetch = globalThis.fetch;
+  const allowEgress = () => ({
+    masterEgressEnabled: true,
+    allowPrompts: true,
+    allowSharedMemory: false,
+    allowPrivateNotes: false,
+    allowDirectMessages: false,
+  });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
@@ -56,7 +63,7 @@ describe('NVIDIA NIM Provider Support', () => {
       );
     }) as any;
 
-    const gw = new ModelGateway();
+    const gw = new ModelGateway({ egressConsentResolver: allowEgress });
     const res = await gw.verifyProviderConnection('nvidia', 'nvapi-live-key-123');
 
     expect(capturedUrl).toBe('https://integrate.api.nvidia.com/v1/models');
@@ -94,7 +101,7 @@ describe('NVIDIA NIM Provider Support', () => {
       );
     }) as any;
 
-    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-secret-abc' });
+    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-secret-abc', egressConsentResolver: allowEgress });
     const result = await gw.invoke({
       modelId: 'nvidia/meta/llama-3.3-70b-instruct',
       messages: [{ role: 'user', content: 'Hi' }],
@@ -141,7 +148,7 @@ describe('NVIDIA NIM Provider Support', () => {
   });
 
   it('provides standard Llama 3.1 fallback catalog entries when offline or unverified', async () => {
-    const gw = new ModelGateway();
+    const gw = new ModelGateway({ egressConsentResolver: allowEgress });
     const models = await gw.discoverProviderModels('nvidia');
 
     const llama70b = models.find((m) => m.id === 'nvidia/meta/llama-3.1-70b-instruct');
@@ -202,7 +209,7 @@ describe('NVIDIA NIM Provider Support', () => {
 
     const thinkingTokens: string[] = [];
     const contentTokens: string[] = [];
-    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-stream-test' });
+    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-stream-test', egressConsentResolver: allowEgress });
 
     const result = await gw.invoke({
       modelId: 'nvidia/deepseek-ai/deepseek-r1',
@@ -248,6 +255,7 @@ describe('NVIDIA NIM Provider Support', () => {
     let reportedUsage: any = null;
     const gw = new ModelGateway({
       nvidiaApiKey: 'nvapi-usage-test',
+      egressConsentResolver: allowEgress,
       onUsage: (provider, tokens) => {
         if (provider === 'nvidia') {
           reportedUsage = tokens;
@@ -294,7 +302,7 @@ describe('NVIDIA NIM Provider Support', () => {
       );
     }) as any;
 
-    const gw = new ModelGateway();
+    const gw = new ModelGateway({ egressConsentResolver: allowEgress });
     gw.setApiKeyResolver((p) => (p === 'nvidia' ? 'nvapi-primary-429' : undefined));
     gw.setAllKeysResolver((p) => {
       if (p === 'nvidia') {
@@ -337,7 +345,7 @@ describe('NVIDIA NIM Provider Support', () => {
       );
     }) as any;
 
-    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-retry-test' });
+    const gw = new ModelGateway({ nvidiaApiKey: 'nvapi-retry-test', egressConsentResolver: allowEgress });
     const result = await gw.invoke({
       modelId: 'nvidia/meta/llama-3.1-8b-instruct',
       messages: [{ role: 'user', content: 'Test backoff retry' }],

@@ -220,6 +220,21 @@ export const ModelSelectorModal: React.FC = () => {
     setCustomModelInput('');
   };
 
+  useEffect(() => {
+    if (!isModelSelectorOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showAddMenu) {
+          setShowAddMenu(false);
+        } else {
+          closeModelSelector();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isModelSelectorOpen, showAddMenu, closeModelSelector]);
+
   if (!isModelSelectorOpen) return null;
 
   return (
@@ -443,7 +458,7 @@ export const ModelSelectorModal: React.FC = () => {
           >
             <span>All Models</span>
             <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${selectedProvider === 'all' ? 'bg-kin-bg/20 text-kin-bg' : 'bg-black/20 text-kin-muted'}`}>
-              {availableModels.length}
+              {verifiedModels.length}
             </span>
           </button>
 
@@ -531,7 +546,7 @@ export const ModelSelectorModal: React.FC = () => {
                   }}
                   className={`group grid grid-cols-12 gap-3 items-center px-4 py-2.5 rounded-lg transition border ${
                     isAgentBusy
-                      ? 'opacity-50 cursor-not-allowed bg-slate-900/30'
+                      ? 'opacity-50 cursor-not-allowed bg-kin-card/60'
                       : 'cursor-pointer hover:bg-kin-cardHover'
                   } ${
                     isActiveForAgent
@@ -543,7 +558,7 @@ export const ModelSelectorModal: React.FC = () => {
                   {/* Name Column: Eyeball Icon + Provider Icon + Name + ID */}
                   <div className="col-span-6 flex items-center space-x-2.5 min-w-0 pr-2">
                     <span title="Model visible in catalog" className="shrink-0 flex items-center">
-                      <Eye className="w-3.5 h-3.5 text-kin-subtle group-hover:text-slate-300" />
+                      <Eye className="w-3.5 h-3.5 text-kin-subtle group-hover:text-kin-text" />
                     </span>
                     <ProviderIcon provider={model.provider} className="w-4 h-4 shrink-0" />
                     <div className="min-w-0">
@@ -622,7 +637,7 @@ export const ModelSelectorModal: React.FC = () => {
                         }}
                         className={`px-2.5 py-1 rounded text-xs font-mono font-medium transition flex items-center space-x-1 ${
                           isAgentBusy
-                            ? 'opacity-40 cursor-not-allowed bg-slate-800 text-slate-500'
+                            ? 'opacity-40 cursor-not-allowed bg-kin-card text-kin-subtle border border-kin-border'
                             : 'cursor-pointer'
                         } ${
                           isActiveForAgent

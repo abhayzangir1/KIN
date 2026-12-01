@@ -106,6 +106,7 @@ export class KinDatabase {
           break;
         } catch (err: unknown) {
           if (this.isBusyError(err) && attempt < maxRetries) {
+            this.busyWaitSync(attempt);
             continue;
           }
           throw err;

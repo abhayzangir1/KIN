@@ -68,10 +68,10 @@ export const HumanTakeoverBanner: React.FC = () => {
     ? agents.find((a) => a.id === crossChannelAlert.agentId)?.displayName || 'Specialist'
     : 'Agent';
 
-  // Global Esc key binding for instant pause/resume takeover
+  // Global Esc key binding for instant pause/resume takeover (defer when any modal/dialog is open)
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
+      const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         if (e.key === 'Escape') {
           target.blur();
@@ -80,6 +80,32 @@ export const HumanTakeoverBanner: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
+        const s = useKinStore.getState();
+        const hasOpenModal = Boolean(
+          s.confirmDialog?.isOpen ||
+            s.isSwarmMapOpen ||
+            s.isSettingsModalOpen ||
+            s.isModelSelectorOpen ||
+            s.isAddProviderModalOpen ||
+            s.isNewProjectModalOpen ||
+            s.isCreateChannelModalOpen ||
+            s.isAddAgentModalOpen ||
+            s.isNewGoalModalOpen ||
+            s.isNewTaskModalOpen ||
+            s.isSkillsModalOpen ||
+            s.isConnectorsModalOpen ||
+            s.isAutomationsModalOpen ||
+            s.isDesktopControlModalOpen ||
+            s.isDecisionsModalOpen ||
+            s.isAgentSettingsModalOpen ||
+            s.isWorkforceModalOpen ||
+            s.isOnboardingWizardOpen ||
+            s.previewFile ||
+            s.modelUnavailableNotice ||
+            s.isPairingModalOpen
+        );
+        if (hasOpenModal) return;
+
         e.preventDefault();
         if (activeTakeover) {
           if (activeTakeover.isPaused) {
@@ -194,7 +220,7 @@ export const HumanTakeoverBanner: React.FC = () => {
             ? 'bg-red-50 dark:bg-red-950/70 border-red-300 dark:border-red-500/70 text-red-900 dark:text-red-100 shadow-red-500/10'
             : isApprovalGate
             ? 'bg-amber-50 dark:bg-amber-950/70 border-amber-300 dark:border-amber-500/70 text-amber-900 dark:text-amber-100 shadow-amber-500/10'
-            : 'bg-blue-50 dark:bg-slate-900/90 border-blue-200 dark:border-blue-500/60 text-slate-900 dark:text-blue-100 shadow-blue-500/10'
+            : 'bg-kin-surface/95 border-blue-500/50 text-kin-text shadow-blue-500/10'
         }`}
       >
         {/* Top Header Row */}
@@ -217,8 +243,8 @@ export const HumanTakeoverBanner: React.FC = () => {
             </span>
 
             <div className="flex items-center space-x-1.5 font-bold tracking-wide">
-              <span className="text-slate-900 dark:text-white text-[13px]">{agentDisplayName}</span>
-              <span className="text-slate-400 dark:text-slate-500">|</span>
+              <span className="text-kin-text text-[13px]">{agentDisplayName}</span>
+              <span className="text-kin-muted">|</span>
               <span
                 className={`uppercase text-[11px] px-2 py-0.5 rounded font-mono font-semibold ${
                   isAborted
@@ -304,7 +330,7 @@ export const HumanTakeoverBanner: React.FC = () => {
               className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
                 isSteerOpen
                   ? 'bg-blue-600 text-white border-blue-400'
-                  : 'bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-blue-300 border-slate-300 dark:border-blue-500/30'
+                  : 'bg-kin-surface hover:bg-kin-cardHover text-kin-text border-kin-border'
               }`}
               title="Steer active execution without stopping task"
             >
@@ -336,7 +362,7 @@ export const HumanTakeoverBanner: React.FC = () => {
             <button
               type="button"
               onClick={dismissTakeover}
-              className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 hover:text-slate-900 dark:text-gray-400 dark:hover:text-white transition cursor-pointer"
+              className="p-1.5 rounded-lg hover:bg-kin-cardHover text-kin-muted hover:text-kin-text transition cursor-pointer"
               title="Dismiss Takeover Banner"
             >
               <X className="w-3.5 h-3.5" />
@@ -361,7 +387,7 @@ export const HumanTakeoverBanner: React.FC = () => {
               value={steerText}
               onChange={(e) => setSteerText(e.target.value)}
               placeholder="Inject mid-execution steering directive (e.g., 'Skip login, navigate to pricing')..."
-              className="flex-1 bg-white dark:bg-kin-surface border border-slate-300 dark:border-kin-border rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-white placeholder-slate-400 dark:placeholder-gray-500 focus:outline-none focus:border-blue-500"
+              className="flex-1 bg-kin-surface border border-kin-border rounded-lg px-3 py-1.5 text-xs text-kin-text placeholder-kin-subtle focus:outline-none focus:border-blue-500"
             />
             <button
               type="submit"
@@ -405,14 +431,14 @@ export const HumanTakeoverBanner: React.FC = () => {
 
         {/* Active Tool Action Preview Banner */}
         {activeTakeover?.previewPayload && (
-          <div className="mt-2.5 p-2 rounded-lg bg-white/80 dark:bg-kin-card/80 border border-slate-200 dark:border-kin-border text-xs flex items-center justify-between gap-2">
+          <div className="mt-2.5 p-2 rounded-lg bg-kin-card/85 border border-kin-border text-xs flex items-center justify-between gap-2">
             <div className="flex items-center space-x-2 truncate">
               <Eye className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
               <div className="truncate">
                 <span className="font-mono text-blue-700 dark:text-blue-300 font-semibold">
                   {activeTakeover.previewPayload.toolName}:
                 </span>{' '}
-                <span className="text-slate-700 dark:text-gray-300">{activeTakeover.previewPayload.description}</span>
+                <span className="text-kin-text">{activeTakeover.previewPayload.description}</span>
                 {activeTakeover.previewPayload.target && (
                   <span className="ml-2 font-mono text-[11px] text-emerald-800 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-300 dark:border-emerald-800">
                     {activeTakeover.previewPayload.target}

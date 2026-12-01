@@ -174,15 +174,24 @@ export class GoalRepository {
       }
     }
 
+    let deletedCount = 0;
     if (toDelete.length > 0) {
       this.db.transactionSync(() => {
         for (const id of toDelete) {
-          this.deleteGoal(id);
+          const row = this.db.queryOne<{ count: number }>(
+            'SELECT COUNT(*) as count FROM tasks WHERE goal_id = ?',
+            id
+          );
+          if ((row?.count ?? 0) > 0) {
+            continue;
+          }
+          this.db.execute('DELETE FROM goals WHERE id = ?', id);
+          deletedCount++;
         }
       });
     }
 
-    return toDelete.length;
+    return deletedCount;
   }
 
   public proposeReplanning(goalId: string, replanningProposal: any): void {

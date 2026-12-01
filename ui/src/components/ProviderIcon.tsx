@@ -49,7 +49,7 @@ export const ProviderIcon: React.FC<{ provider: string; className?: string }> = 
   if (norm.includes('ollama')) {
     return <Terminal className={`${className} text-emerald-300`} />;
   }
-  return <Server className={`${className} text-slate-400`} />;
+  return <Server className={`${className} text-kin-muted`} />;
 };
 
 export function formatContextWindow(tokens?: number): string {

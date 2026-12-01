@@ -69,22 +69,53 @@ export class AgentRepository {
     if (cleanName.length < 2 || cleanName.length > 64) {
       throw new Error(`Agent displayName '${cleanName}' must be between 2 and 64 characters.`);
     }
+
+    let effectiveWorkspaceId = identity.workspaceId;
+    if (!effectiveWorkspaceId) {
+      if (identity.projectId) {
+        const projRow = this.db.queryOne<{ workspace_id: string }>(
+          'SELECT workspace_id FROM projects WHERE id = ?',
+          identity.projectId
+        );
+        if (projRow?.workspace_id) {
+          effectiveWorkspaceId = projRow.workspace_id;
+        }
+      }
+      if (!effectiveWorkspaceId) {
+        const wsRow = this.db.queryOne<{ id: string }>('SELECT id FROM workspaces LIMIT 1');
+        effectiveWorkspaceId = wsRow?.id || 'ws-default';
+      }
+    }
+
+    let effectiveModelId = identity.activeModelId;
+    if (!effectiveModelId) {
+      const defRow = this.db.queryOne<{ default_model_id: string }>(
+        'SELECT default_model_id FROM agent_definitions WHERE id = ?',
+        identity.definitionId
+      );
+      effectiveModelId = defRow?.default_model_id || DEFAULT_FALLBACK_MODEL_ID;
+    }
+
+    const now = Date.now();
+    const createdAt = identity.createdAt ?? now;
+    const updatedAt = identity.updatedAt ?? createdAt;
+
     this.db.execute(
       `INSERT INTO agent_identities (id, workspace_id, project_id, definition_id, parent_agent_id, display_name, avatar_url, active_model_id, fallback_model_id, is_orchestrator, is_ephemeral, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       identity.id,
-      identity.workspaceId ?? null,
+      effectiveWorkspaceId,
       identity.projectId ?? null,
       identity.definitionId,
       identity.parentAgentId ?? null,
       identity.displayName,
       identity.avatarUrl ?? null,
-      identity.activeModelId ?? null,
+      effectiveModelId,
       identity.fallbackModelId ?? null,
       identity.isOrchestrator ? 1 : 0,
       identity.isEphemeral ? 1 : 0,
-      identity.createdAt,
-      identity.updatedAt
+      createdAt,
+      updatedAt
     );
   }
 

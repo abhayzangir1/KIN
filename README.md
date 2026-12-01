@@ -5,7 +5,7 @@
 ![KIN Logo](docs/assets/logo.png)
 
 **The days of simply prompting and orchestrating AI from above are gone. KIN brings AI as a genuine teammate working alongside humans.**  
-Local-first execution • Hybrid model routing (Local Ollama, NVIDIA NIM & BYOK Cloud) • Autonomous Quota Guard • Native Desktop & Web Control • Proactive Routines • Path-jailed Git Worktrees • Encrypted SQLite State.
+Local-first execution • Hybrid model routing (Local Ollama, NVIDIA NIM & BYOK Cloud) • Autonomous Quota Guard • Native Desktop & Web Control • Proactive Routines • Path-jailed Git Worktrees • SQLite WAL State & Encrypted Credential Vault.
 
 [![CI Quality Gates](https://github.com/abhayzangir1/KIN/actions/workflows/ci.yml/badge.svg)](https://github.com/abhayzangir1/KIN/actions)
 [![Release Packaging](https://github.com/abhayzangir1/KIN/actions/workflows/release.yml/badge.svg)](https://github.com/abhayzangir1/KIN/actions)
@@ -18,7 +18,7 @@ Local-first execution • Hybrid model routing (Local Ollama, NVIDIA NIM & BYOK 
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)](https://tauri.app/)
 [![SQLite](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?logo=sqlite)](https://sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C267%20Passed-success)](docs/PROJECT_STATUS.md)
+[![Tests](https://img.shields.io/badge/Tests-1%2C447%20Passed-success)](docs/PROJECT_STATUS.md)
 
 [Overview](#-overview) •
 [Key Features](#-key-features) •
@@ -42,10 +42,10 @@ Every project in KIN forms an isolated organizational boundary equipped with:
 - Specialized **Domain Coworkers & Teammates** (e.g. `@DocWriter`, `@SecurityAuditor`, `@BackendEngineer`, `@QAEngineer`) with customizable role contracts, system instructions, and tool capabilities.
 - **Departmental Channels** (`#general`, `#dev-ops`, `#specs`) where humans and agents converse, debate, and share updates in real time.
 - **Private Peer-to-Peer Direct Messages** (`dm-${agentA}-${agentB}`) for deep focus and agent-to-agent collaboration with full operator transparency.
-- **Hybrid Model Routing**: Run unmetered local models through Ollama (fully offline, air-gapped, and private), NVIDIA NIM enterprise cloud models (Nemotron, Llama 3.1/3.3 70B & 8B, DeepSeek R1), or connect cloud API keys via OpenRouter (470+ models with live Free Tier discovery), OpenAI, Anthropic, Google Gemini, and Groq.
+- **Hybrid Model Routing**: Run unmetered local models through Ollama (fully offline, air-gapped, and private, with in-app model pulling), or explicitly opt into external egress (`masterEgressEnabled: false` by default) to connect NVIDIA NIM enterprise cloud models (Nemotron, Llama 3.1/3.3 70B & 8B, DeepSeek R1) or cloud API keys via OpenRouter (with live Free Tier discovery), OpenAI, Anthropic, Google Gemini, and Groq.
 - **Autonomous Quota Guard**: Gracefully detects upstream API rate limits (429) or token exhaustion, checkpoints execution state to SQLite, and provides one-click failover to unmetered local Ollama.
 - **Native Desktop & Web Control**: Inspect Windows GUI windows, discover installed applications, synthesize keystrokes, capture displays, and automate Chromium via headless Puppeteer.
-- **Proactive Background Routines**: Standard 5-field cron expressions and interval timers dispatching scheduled missions directly to channels without polling loops.
+- **Proactive Background Routines**: Standard 5-field cron expressions and interval timers using a 1-second SQLite scheduler tick loop (`core/src/automation/scheduler.ts`) so agents sleep between runs instead of busy-polling LLM loops.
 - **Path-Jailed Git Worktrees**: Isolated worktree sandboxes, live unified diff viewer, and instant rollback preventing rogue writes to your repository.
 
 ---
@@ -65,14 +65,14 @@ KIN implements a comprehensive 18-layer agent harness designed for mission-criti
 | **L6 (Model Gateway & Routing)** | ModelGateway | Multi-provider LLM gateway (Ollama, NVIDIA NIM, OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq), token quota budgeting, key rotation, and upstream error secret redaction (`core/src/execution/model_gateway.ts`). |
 | **L7 (Context Compilation)** | ContextCompiler | Sliding token budgets, 5-block prompt compilation, quote-reply thread trees, output spiller, and compaction engine (`core/src/context/`). |
 | **L8 (MCP Integration)** | McpClientManager | Model Context Protocol client supervisor with binary allowlists, dangerous environment stripping, clean process teardown, and live discovery (`core/src/execution/mcp_client.ts`). |
-| **L9 (Skills Engine & Sandbox)** | SkillEngine | Procedural skills registry, isolated VM sandbox execution with numeric timer handles, fail-closed prototype freezing, and lesson harvesting (`core/src/skills/skill_engine.ts`). |
+| **L9 (Skills Engine & Sandbox)** | SkillEngine | Procedural skills registry, isolated QuickJS-WASM worker sandbox execution (`core/src/execution/worker_quickjs.ts`, 64 MB cap, interrupt timeout, frozen prototypes), and lesson harvesting (`core/src/skills/skill_engine.ts`). |
 | **L10 (Kernel & Autonomous Loop)** | AgentLoopRunner & Kernel | Multi-turn ReAct agent loop, lease renewal watchdogs, turn timeouts, state transitions, and coalesced wakeup queue (`core/src/kernel/`). |
 | **L11 (Orchestration & DAG Scheduling)** | Task DAG & Scheduling | Task dependency DAG, cycle detection (`wouldCreateCycle`), dependency existence validation, task backlog promotion, and workforce coordination (`core/src/domain/task_repository.ts`, `core/src/kernel/`). |
 | **L12 (Automation & Cron)** | SchedulerService | 5-field cron parsing, one-shot timer schedules, iteration limits, and proactive routine execution (`core/src/automation/scheduler.ts`). |
 | **L13 (Communication & Channels)** | ChannelService & Routing | Multi-agent departmental channels, private peer DMs with `INSERT OR IGNORE` concurrency resilience, loop breaker, activation engine, and deterministic message ordering (`core/src/communication/`). |
 | **L14 (Recovery & Self-Healing)** | RecoveryEngine | Observation verification, pre/post-action state checks, turn checkpointing, and startup crash/timeout self-healing (`core/src/recovery/`). |
 | **L15 (Desktop Automation)** | DesktopController | Desktop window controller, host desktop input automation, installed application launcher, and screen capture (`core/src/computer/`). |
-| **L16 (Browser Automation)** | BrowserController | Persistent browser context, Playwright/Puppeteer driver, DOM inspection, and navigation history (`core/src/browser/`). |
+| **L16 (Browser Automation)** | BrowserController | Persistent browser context, Puppeteer driver (`puppeteer-core`), DOM inspection, and navigation history (`core/src/browser/`). |
 | **L17 (Networking & IPC Server)** | CoreServer | Core HTTP REST and SSE server, loopback IPC token authentication, strict CORS origin filtering, canonical symlink checks (`fs.realpathSync`), and git protected path guards (`core/src/server/core_server.ts`). |
 | **L18 (Frontend UI/UX)** | React 18, Zustand, Tauri Shell | 4-pane collaborative workbench (`ui/src/`), Zustand reactive store (`kinStore.ts`), Tailwind CSS, DAG task dependency selector (`CreateTaskModal.tsx`), and Tauri Rust desktop shell (`src-tauri/`). |
 
@@ -81,7 +81,7 @@ KIN implements a comprehensive 18-layer agent harness designed for mission-criti
 ## 📸 Interface Walkthrough
 
 ### 1. Collaborative Multi-Agent Workbench
-The core workspace features a 4-pane responsive interface: departmental channels, private peer DMs, live timeline with streaming thinking tokens, 1-click model badges, and dynamic project isolation (`D:\testkin`).
+The core workspace features a 4-pane responsive interface: departmental channels, private peer DMs, live timeline with streaming thinking tokens, 1-click model badges, `Ctrl+K` / `Cmd+K` `CommandPalette` quick-switching, and dynamic project isolation.
 
 ![KIN Multi-Agent Workbench](docs/assets/screenshots/01_app_interface_workbench.png)
 
@@ -151,12 +151,12 @@ State and context are stored across seven privacy scopes (`core/src/domain/types
 - **Tokenized Duplicate Interception**: Tool synthesis checks incoming specifications against existing tools using tokenized Jaccard similarity. Tools with $\ge 75\%$ similarity return an advisory duplicate warning with instructions to invoke the existing tool. To prevent infinite model debating loops, agents can pass `forceCreation: true` to bypass the similarity advisory directly to operator approval.
 - **Non-Blocking Pre-Approval & Graceful Fallback**: In `AUTO` or supervised modes, dynamic tool creation creates a pending approval record. If an operator denies creation, the agent receives a descriptive denial observation without crashing or halting the active ReAct loop. On approval, the tool activates swarm-wide and is injected into ContextCompiler Block 3 across all agents in the project.
 - **Harness² Recursive Upgrades & Cross-Task Library**: Grounded in Google Research Harness² principles, agents record proven domain adaptations and self-healing fixes in the `harness_improvements` table (`recordImprovement`, `findImprovements`) and can test prospective code patches within isolated git worktrees via `probeWorktree<T>()`.
-- **Autonomous Disposal & Chat Management**: Agents can destroy disposable tools via `delete_custom_tool` or `dispose_tool` without blocking gates. Operators can manage skills and tools via `/skills list`, `/skills create`, and `/skills delete <idOrName>`.
+- **Autonomous Disposal & Chat Management**: Agents can destroy disposable tools via `delete_custom_tool` or `dispose_tool` without blocking gates. Operators can manage skills and tools via `/skills list`, `/skills create`, `/skills import`, and `/skills delete <idOrName>`.
 
 ### 🔀 Hybrid Model Gateway & Instant Switching
-- **Local Ollama Integration**: Auto-detects local Ollama instances on `127.0.0.1:11434`, pulling local tags (`gemma4:e2b`, `qwen2.5-coder:3b`, `nomic-embed-text`) with zero API costs.
+- **Local Ollama Integration**: Auto-detects local Ollama instances on `127.0.0.1:11434` and supports in-app model pulling (`POST /api/system/ollama/pull`, e.g., `gemma4:e2b`, `qwen2.5-coder:3b`, `nomic-embed-text`) with zero API costs.
 - **NVIDIA NIM Support**: Native environment key integration (`NVIDIA_NIM_API_KEY`) supporting high-throughput cloud models including Nemotron, Llama 3.1/3.3 (70B & 8B), and DeepSeek R1 with reasoning token streaming and automated 429 exponential backoff.
-- **OpenRouter & Cloud BYOK**: Live model catalog querying over 470+ cloud models with dedicated **Free Tier** filtering (`liquid/lfm-2.5-2.6b:free`, `google/gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, etc.).
+- **OpenRouter & Cloud BYOK**: Live model catalog querying with dedicated **Free Tier** filtering (`liquid/lfm-2.5-2.6b:free`, `google/gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, etc.).
 - **Instant Auto-Persistence**: Selecting any model in Agent Inspector or Swarm Map updates `agent_identities.active_model_id` in SQLite immediately and broadcasts updates across the UI without manual save clicks.
 
 ### 🛡️ Enterprise Crash Recovery & Quota Guard
@@ -191,12 +191,12 @@ curl -fsSL https://raw.githubusercontent.com/abhayzangir1/KIN/main/scripts/insta
 ```
 *Detects system architecture, downloads portable AppImage or .deb, verifies SHA-256 checksum, sets up `~/.local/bin/kin` and desktop launcher.*
 
-#### macOS (Apple Silicon & Intel)
+#### macOS (Apple Silicon)
 Open Terminal and run:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abhayzangir1/KIN/main/scripts/install-mac.sh | bash
 ```
-*Downloads Universal DMG from GitHub Releases, verifies SHA-256 checksum, mounts image, and installs `KIN.app` into `/Applications`.*
+*Downloads the Apple Silicon (`aarch64.dmg`) disk image from GitHub Releases, verifies SHA-256 checksum, mounts image, and installs `KIN.app` into `/Applications`. Intel Macs can build from source via `./install.sh` / `npm run package:desktop`.*
 
 ---
 
@@ -208,9 +208,9 @@ Download standalone releases directly from [GitHub Releases](https://github.com/
 | :--- | :--- | :--- | :--- |
 | **Windows** | Setup Executable (`.exe`) | [Download .exe](https://github.com/abhayzangir1/KIN/releases/latest) | NSIS installer with Desktop & Start Menu shortcuts |
 | **Windows** | Enterprise Installer (`.msi`) | [Download .msi](https://github.com/abhayzangir1/KIN/releases/latest) | WiX MSI installer for managed enterprise deployments |
-| **macOS** | Universal Disk Image (`.dmg`) | [Download .dmg](https://github.com/abhayzangir1/KIN/releases/latest) | Drag-and-drop bundle for Apple Silicon (M1/M2/M3/M4) & Intel |
-| **Linux** | Portable AppImage (`.AppImage`) | [Download .AppImage](https://github.com/abhayzangir1/KIN/releases/latest) | Single self-contained executable for all Linux distributions |
-| **Linux** | Debian Package (`.deb`) | [Download .deb](https://github.com/abhayzangir1/KIN/releases/latest) | Native package for Ubuntu, Debian, Pop!_OS, Mint |
+| **macOS** | Apple Silicon Disk Image (`.dmg`) | [Download .dmg](https://github.com/abhayzangir1/KIN/releases/latest) | Drag-and-drop `aarch64.dmg` bundle for Apple Silicon (M1/M2/M3/M4); Intel Macs build from source |
+| **Linux** | Portable AppImage (`.AppImage`) | [Download .AppImage](https://github.com/abhayzangir1/KIN/releases/latest) | Single self-contained executable (`amd64`, plus `arm64` via `ubuntu-24.04-arm`) |
+| **Linux** | Debian Package (`.deb`) | [Download .deb](https://github.com/abhayzangir1/KIN/releases/latest) | Native package for Ubuntu, Debian, Pop!_OS, Mint (`amd64`, plus `arm64` via `ubuntu-24.04-arm`) |
 
 *Every release includes a cryptographic `SHA256SUMS.txt` manifest attached to release assets.*
 
@@ -253,10 +253,10 @@ Clone and run KIN directly from source code:
    # Typecheck monorepo across all workspaces
    npm run typecheck
 
-   # Run core backend Vitest suite (91 files, 1,264 tests) and UI suite (1 file, 3 tests)
-   npm test --workspace=core
+   # Run full Vitest suite across core (94 files, 1,355 tests) and UI (5 files, 32 tests)
+   npm test
 
-   # Run Tauri process supervisor tests (15 tests)
+   # Run Tauri Rust supervisor, IPC, jail, and window-state tests (60 tests)
    cargo test --manifest-path src-tauri/Cargo.toml
    ```
 
@@ -272,9 +272,11 @@ KIN features built-in compound slash commands accessible from the chat input:
 | `/goal` | Spawns a tracked, long-running project goal with milestone DAG task decomposition. | `/goal Refactor auth module \| Session tokens & tests` |
 | `/boost` | Triggers deep multi-perspective analysis and rigorous verification for complex refactors. | `/boost Audit memory leaks in event ledger` |
 | `/teamwork-preview` | Activates multi-agent workforce collaboration and peer coordination protocols. | `/teamwork-preview Review API documentation` |
-| `/schedule` / `/routine` | Configures a one-shot timer (`/schedule`) or recurring cron routine (`/routine`). | `/routine 0 9 * * 1-5 Daily triage bot` |
-| `/decisions` | Proposes a new Architectural Decision Record (ADR) for team voting and consensus. | `/decisions Migrate to SQLite WAL mode` |
+| `/schedule` / `/routine` | Configures a one-shot timer (`/schedule`) or recurring cron/duration routine (`/routine`). | `/routine 0 9 * * 1-5 Daily triage bot` |
+| `/decisions` | Proposes an Architectural Decision Record (ADR) for team review (`propose`/`create`/`choose`). | `/decisions propose Migrate to SQLite WAL mode \| Concurrent readers need non-blocking access` |
 | `/browser` | Dispatches browser automation commands to the active Puppeteer controller. | `/browser https://news.ycombinator.com` |
+
+See [`docs/SLASH_COMMANDS.md`](docs/SLASH_COMMANDS.md) for the complete command reference including `/skills`, `/mcp`, `/btw`, `/grill-me`, `/compact`, `/learn`, `/undo`, `/redo`, and `/fork`.
 
 ---
 
@@ -286,7 +288,7 @@ Comprehensive guides, technical references, and tutorials are available in the [
 - **[REST & IPC API Reference](docs/API.md)**: Full endpoint specification covering Channels, Messages, Agents, Models, Desktop, Browser, and Automations.
 - **[Product Requirements Document (PRD)](PRD.md)**: Product vision, user personas, UX architecture, and functional requirements.
 - **[Technical Requirements Document (TRD)](docs/TRD.md)**: Non-functional requirements, security model, and performance boundaries.
-- **[Project Status & Verification Audit](docs/PROJECT_STATUS.md)**: Live verification status of all 1,267 tests, audit remediations, and roadmap.
+- **[Project Status & Verification Audit](docs/PROJECT_STATUS.md)**: Live verification status of all 1,447 tests (1,355 core + 32 UI + 60 Rust), audit remediations, and roadmap.
 - **[Tutorials & Guides](docs/TUTORIALS.md)**:
   - [01: Assembling a Research Swarm](docs/TUTORIALS/01-research-swarm.md)
   - [02: Automating Daily Proactive Routines](docs/TUTORIALS/02-daily-routines.md)
@@ -307,8 +309,8 @@ Comprehensive guides, technical references, and tutorials are available in the [
 ## 🔒 Security Posture & Boundary Hardening
 
 KIN implements defense-in-depth across the entire execution perimeter:
-- **VM Sandbox Timer Isolation**: Custom skills execute inside an isolated Node.js VM context (`core/src/skills/skill_engine.ts`). Rather than returning host `NodeJS.Timeout` objects (which expose constructor traversals to the outer V8 realm's `Function` constructor), `safeSetTimeout` generates pure numeric handles mapped to an internal map and returns only primitive numbers.
-- **Fail-Closed Prototype Freezing**: Prototype freezing in the sandbox realm fails closed: if prototype sealing or context freezing encounters an error, the execution environment throws `CRITICAL_SANDBOX_FAILURE` immediately rather than proceeding with unfrozen objects.
+- **Default-Deny Cloud Egress (`masterEgressEnabled: false`)**: External outbound network calls across model discovery, inference, OAuth, browser navigation, web tools, and remote MCP transports are blocked fail-closed by `core/src/security/egress_policy.ts` unless explicitly consented, while local loopback/Ollama remains available offline.
+- **QuickJS-WASM Sandbox Isolation**: Both `SkillEngine` (64 MB cap) and `ToolEngine` (128 MB cap) execute untrusted JS handlers inside isolated QuickJS-WASM (`core/src/execution/worker_quickjs.ts`) inside `worker_threads` with interrupt timeouts, numeric timer handles, disabled `eval`/`Function`/constructor traversal, and frozen prototypes.
 - **Canonical Symlink Checks**: Endpoints serving artifacts (`/api/projects/:id/artifacts/file`) and validating project boundaries evaluate target paths using `fs.realpathSync`. Canonical targets are verified against project boundaries and denylist patterns (`vault.key`, `ipc_auth.token`, `.env`, `.git/config`, `kin_storage.sqlite*`), eliminating symlink directory traversal escapes.
 - **Terminal Environment Sanitization**: Subprocess executions in `core_server.ts` pass sanitized environments via `McpClientManager.sanitizeMcpEnv()`, stripping sensitive variables (`KIN_VAULT_KEY`, `KIN_IPC_TOKEN`, cloud tokens) to prevent secret inheritance by child shell commands.
 - **Timing-Safe Sign-Off Tokens**: Manual task completion verification compares operator sign-off tokens using `crypto.timingSafeEqual`, preventing timing side-channel attacks.

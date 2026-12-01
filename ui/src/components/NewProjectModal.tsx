@@ -1,6 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useKinStore, getIpcToken } from '../store/kinStore.js';
 import { FolderPlus, FolderOpen, X, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
+
+export function isValidAbsolutePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(trimmed);
+}
 
 export const NewProjectModal: React.FC = () => {
   const {
@@ -18,6 +24,17 @@ export const NewProjectModal: React.FC = () => {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isBrowsing, setIsBrowsing] = useState(false);
+
+  useEffect(() => {
+    if (!isNewProjectModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNewProjectModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isNewProjectModalOpen, setNewProjectModalOpen]);
 
   if (!isNewProjectModalOpen) return null;
 
@@ -90,15 +107,13 @@ export const NewProjectModal: React.FC = () => {
         console.warn('[Browse] Backend browse-folder fallback:', backendErr);
       }
 
-      // 3. Fallback to HTML5 showDirectoryPicker if available
-      if ('showDirectoryPicker' in window) {
+      // 3. Browser environments do not expose full OS paths via showDirectoryPicker;
+      // optionally prefill project name only without fabricating a fake root path.
+      if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
         try {
           const dirHandle = await (window as any).showDirectoryPicker();
-          if (dirHandle?.name) {
-            if (!name) setName(dirHandle.name);
-            // Default to Windows drive path if on Windows environment
-            const defaultBase = navigator.platform.includes('Win') ? 'C:\\' : '/';
-            setRepoPath(`${defaultBase}${dirHandle.name}`);
+          if (dirHandle?.name && !name) {
+            setName(dirHandle.name);
           }
         } catch (pickerErr: any) {
           if (pickerErr?.name !== 'AbortError') {
@@ -106,6 +121,10 @@ export const NewProjectModal: React.FC = () => {
           }
         }
       }
+
+      setError(
+        'Native folder picker did not return a filesystem path. Please paste or enter the full absolute path below (e.g. C:\\Projects\\my-app or /home/user/my-app).'
+      );
     } finally {
       setIsBrowsing(false);
     }
@@ -123,21 +142,15 @@ export const NewProjectModal: React.FC = () => {
       return;
     }
 
-    let finalRepoPath = repoPath.trim();
-    // If user provided a bare folder name (e.g. "my-project") without path separators, normalize to drive root
-    if (finalRepoPath && !finalRepoPath.includes('\\') && !finalRepoPath.includes('/')) {
-      const defaultDrive = navigator.platform.includes('Win') ? 'C:\\' : '/';
-      finalRepoPath = `${defaultDrive}${finalRepoPath}`;
-      setRepoPath(finalRepoPath);
+    const finalRepoPath = repoPath.trim();
+    if (finalRepoPath && !isValidAbsolutePath(finalRepoPath)) {
+      setError('Please enter a full absolute path (e.g. C:\\Projects\\my-app or /home/user/my-app).');
+      return;
     }
 
     try {
       setIsSubmitting(true);
       setError('');
-      // If not yet connected, attempt a rapid reconnect check
-      if (!isConnected) {
-        await fetchState().catch((err) => console.warn('[NewProjectModal] Background fetchState sync failed:', err));
-      }
       await createProject(name.trim(), finalRepoPath || undefined);
       addToast({
         title: 'Workspace Created',

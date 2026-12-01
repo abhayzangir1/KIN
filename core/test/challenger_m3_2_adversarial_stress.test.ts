@@ -136,8 +136,10 @@ describe('Adversarial Challenger M3-2: BYOK Vault, Scoped Egress, Banners & Diff
         expect(res.key).toBe(rawKey);
       }
 
-      // System / operator also resolves
-      const sysRes = broker.resolvePlaceholders({ key: '{{vault:OPENAI_SHARED_KEY}}' });
+      // Explicit system / operator also resolves, while missing caller fails closed
+      const missingRes = broker.resolvePlaceholders({ key: '{{vault:OPENAI_SHARED_KEY}}' });
+      expect(missingRes.key).toBe('[DENIED_UNAUTHORIZED_KEY_ACCESS:OPENAI_SHARED_KEY]');
+      const sysRes = broker.resolvePlaceholders({ key: '{{vault:OPENAI_SHARED_KEY}}' }, 'system');
       expect(sysRes.key).toBe(rawKey);
     });
 

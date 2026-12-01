@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { McpClientManager } from '../../execution/mcp_client.js';
+import { assertEgressAllowed, EgressBlockedError } from '../../security/egress_policy.js';
 import { BaseController } from './base_controller.js';
 
 export class McpController extends BaseController {
@@ -244,8 +244,21 @@ export class McpController extends BaseController {
       // 35i. GET /api/mcp/registry — Search Official MCP Registry (with resilient offline fallback)
       if (req.method === 'GET' && pathname === '/api/mcp/registry') {
         const query = (parsedUrl.searchParams.get('q') || '').trim();
+        const url = `https://registry.modelcontextprotocol.io/v0/servers?search=${encodeURIComponent(query)}&limit=20`;
         try {
-          const url = `https://registry.modelcontextprotocol.io/v0/servers?search=${encodeURIComponent(query)}&limit=20`;
+          assertEgressAllowed(url, 'mcp', () => this.server.egressConsent);
+        } catch (err) {
+          if (err instanceof EgressBlockedError || (err as any)?.code === 'EGRESS_BLOCKED') {
+            return this.sendJson(res, 403, {
+              error: (err as Error).message,
+              code: 'EGRESS_BLOCKED',
+              source: 'egress_blocked',
+              servers: [],
+            });
+          }
+          throw err;
+        }
+        try {
           const regRes = await fetch(url, { signal: AbortSignal.timeout(4000) });
           if (regRes.ok) {
             const data = (await regRes.json()) as any;

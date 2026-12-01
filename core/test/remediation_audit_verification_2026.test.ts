@@ -397,11 +397,12 @@ describe('Audit Remediation & Vision Verification Suite', () => {
       const addr = testServer.address() as any;
       const testUrl = `http://127.0.0.1:${addr.port}/data.json`;
 
+      const gateway = (server as any).toolGateway as ToolGateway;
+      gateway.setAllowPrivateNetworkInTests(true);
       try {
-        const gateway = (server as any).toolGateway as ToolGateway;
         const result = await gateway.executeTool(
           'fetchUrl',
-          { url: testUrl },
+          { url: testUrl, allowPrivateNetwork: true },
           {
             agentId: 'agent-boss',
             projectId: 'proj-kin',
@@ -417,6 +418,7 @@ describe('Audit Remediation & Vision Verification Suite', () => {
         expect(out.contentType).toContain('application/json');
         expect(out.content).toContain('KIN');
       } finally {
+        gateway.setAllowPrivateNetworkInTests(false);
         await new Promise<void>((resolve) => testServer.close(() => resolve()));
       }
     });

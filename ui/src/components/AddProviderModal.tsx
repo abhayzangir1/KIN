@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useKinStore } from '../store/kinStore.js';
 import { ProviderIcon } from './ProviderIcon.js';
 import {
@@ -153,6 +153,24 @@ export const AddProviderModal: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAddProviderModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSubmitting) {
+        closeAddProviderModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isAddProviderModalOpen, isSubmitting, closeAddProviderModal]);
 
   useEffect(() => {
     if (addProviderPreselected && PROVIDER_DEFAULTS[addProviderPreselected.toLowerCase()]) {
@@ -246,7 +264,9 @@ export const AddProviderModal: React.FC = () => {
       const count = discRes.count || (customModelId.trim() ? 1 : 0);
       setSuccessMsg(`Successfully configured ${config.name}! Discovered ${count} model(s).`);
 
-      setTimeout(() => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
         setIsSubmitting(false);
         closeAddProviderModal();
       }, 1200);
@@ -272,7 +292,7 @@ export const AddProviderModal: React.FC = () => {
               <ProviderIcon provider={provider} className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-white tracking-wide">
+              <h2 className="text-sm font-semibold text-kin-text tracking-wide">
                 Add Provider &amp; API Key
               </h2>
               <p className="text-[11px] text-kin-muted">
@@ -283,7 +303,7 @@ export const AddProviderModal: React.FC = () => {
           <button
             type="button"
             onClick={closeAddProviderModal}
-            className="p-1.5 rounded-lg hover:bg-white/5 text-kin-muted hover:text-white transition cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-kin-cardHover text-kin-muted hover:text-kin-text transition cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -301,7 +321,7 @@ export const AddProviderModal: React.FC = () => {
             <select
               value={provider}
               onChange={(e) => handleProviderChange(e.target.value)}
-              className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-sans cursor-pointer"
+              className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-kin-text focus:outline-none focus:border-emerald-500 font-sans cursor-pointer"
             >
               <option value="openrouter">OpenRouter (100+ Models, Claude, DeepSeek, Llama)</option>
               <option value="anthropic">Anthropic (Claude 3.7 Sonnet, Claude 3.5)</option>
@@ -340,12 +360,12 @@ export const AddProviderModal: React.FC = () => {
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder={currentDef.placeholderKey}
-                className="w-full bg-kin-card border border-kin-border rounded-lg pl-3 pr-10 py-2 text-xs text-white font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
+                className="w-full bg-kin-card border border-kin-border rounded-lg pl-3 pr-10 py-2 text-xs text-kin-text font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
               />
               <button
                 type="button"
                 onClick={() => setShowKey(!showKey)}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-kin-muted hover:text-white cursor-pointer"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-kin-muted hover:text-kin-text cursor-pointer"
                 title={showKey ? 'Hide Key' : 'Show Key'}
               >
                 {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -364,7 +384,7 @@ export const AddProviderModal: React.FC = () => {
               value={endpointUrl}
               onChange={(e) => setEndpointUrl(e.target.value)}
               placeholder="e.g. https://api.openai.com/v1"
-              className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
+              className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-kin-text font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
             />
           </div>
 
@@ -380,7 +400,7 @@ export const AddProviderModal: React.FC = () => {
                 value={keyAlias}
                 onChange={(e) => setKeyAlias(e.target.value)}
                 placeholder="e.g. My OpenRouter Key"
-                className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-white placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
+                className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-kin-text placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
               />
             </div>
 
@@ -394,7 +414,7 @@ export const AddProviderModal: React.FC = () => {
                 value={customModelId}
                 onChange={(e) => setCustomModelId(e.target.value)}
                 placeholder="e.g. meta-llama/llama-3.3-70b"
-                className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
+                className="w-full bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs text-kin-text font-mono placeholder-kin-subtle focus:outline-none focus:border-emerald-500"
               />
             </div>
           </div>

@@ -6,14 +6,14 @@ KIN is an open-source, local-first workspace for AI chats and agent workflows. I
 
 1. **Local-first data handling:** keep application state on the user's machine by default. Make hosted model, browser, and MCP data flows explicit; do not claim data remains local when an integration sends it elsewhere.
 2. **Durability as an engineering goal:** persist important state and add recovery coverage for changes to SQLite, runs, tasks, or checkpoints. Describe recovery capabilities only when they have been demonstrated.
-3. **Bounded execution:** document the actual limits of concurrency, worktree separation, and desktop control. A worktree or Node VM is not a host-level sandbox.
+3. **Bounded execution:** document the actual limits of concurrency, worktree separation, and desktop control. A worktree or QuickJS-WASM worker is not a host-level sandbox.
 4. **Evidence-based communication:** separate source presence from tested behavior and avoid unsupported claims in product copy and documentation.
 
 ## Development setup
 
 ### Requirements
 
-- Node.js 20 or later
+- Node.js >=22.5.0 (required for built-in `node:sqlite`)
 - npm
 - Rust and Cargo only when building the Tauri shell
 - Ollama only when testing local inference
@@ -27,7 +27,7 @@ npm install
 npm run build
 ~~~
 
-Start the core daemon and UI in separate terminals:
+Start the core daemon and UI in separate terminals (or launch the desktop shell via `npm run tauri:dev`):
 
 ~~~sh
 npm run daemon --workspace=core
@@ -68,8 +68,10 @@ Before filing, search existing issues. Include:
 ## Useful commands
 
 ~~~sh
+npm run typecheck
 npm run build
-npm test --workspace=core
+npm test
+cargo test --manifest-path src-tauri/Cargo.toml
 ~~~
 
-Report test results from the exact checkout and environment used. A successful type check or unit test suite does not by itself establish a provider call, desktop interaction, recovery flow, or packaged installation.
+`npm test` executes both `@kin/core` (94 files, 1,355 tests) and `@kin/ui` (5 files, 32 tests), and `cargo test` executes the 60 Rust tests in `src-tauri/`. Report test results from the exact checkout and environment used. A successful type check or unit test suite does not by itself establish a provider call, desktop interaction, recovery flow, or packaged installation.

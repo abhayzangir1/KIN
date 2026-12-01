@@ -24,7 +24,7 @@ KIN runs natively on:
 **Absolutely.** KIN provides native integration with **Ollama**. You can run state-of-the-art open-weights models (such as `qwen2.5-coder`, `llama3.3`, `deepseek-r1-distill`, `mistral`, or `phi-4`) entirely on your CPU/GPU for free, with zero network egress.
 
 #### How does BYOK (Bring Your Own Key) work?
-You can enter API keys for any supported cloud provider in the **Settings & Credentials** modal. Keys are encrypted via AES-256-GCM and stored locally in your SQLite database. KIN never transmits your keys anywhere except directly to the designated provider's official API endpoint.
+You can enter API keys for any supported cloud provider in the **Settings & Credentials** modal. Keys are encrypted via AES-256-GCM using `SecretVault` (`<dataDir>/vault.key`) and stored locally in your SQLite database. Cloud egress is disabled by default (`masterEgressEnabled: false`) and requires explicit opt-in before requests leave the device directly to the designated provider's official API endpoint.
 
 #### What happens if I hit a provider's rate limit or run out of quota?
 KIN features an intelligent **Quota Guard** mechanism. When an API returns HTTP 429 (Rate Limit Exceeded) or insufficient quota, the active run is automatically paused without losing state. The UI displays an alert banner allowing you to either wait for quota reset or switch to local Ollama with a single click.
@@ -61,12 +61,12 @@ By default, KIN's **Sentinel** security gateway intercepts high-risk commands (s
 ### Storage & Backups
 
 #### Where is my data stored?
-By default, all data is stored in the KIN platform app-data directory (`getDataDirectory()`, e.g., `%APPDATA%\kin\kin_storage.sqlite` on Windows or `~/.local/share/kin/kin_storage.sqlite` on Linux, configurable via `KIN_DB_PATH`):
+By default, all data is stored in the KIN platform app-data directory (`getDataDirectory()`, overridable via `KIN_DATA_DIR`, e.g., `%APPDATA%\kin\kin_storage.sqlite` on Windows, `~/Library/Application Support/kin/kin_storage.sqlite` on macOS, or `~/.local/share/kin/kin_storage.sqlite` on Linux; the database path itself can be overridden via `KIN_DB_PATH`):
 - `kin_storage.sqlite` (and `-wal` / `-shm` sidecars)
 - Local Git worktrees (`.kin/worktrees/` inside project roots)
 
 #### How do I back up my KIN workspace?
-Stop the KIN Core Daemon and make a copy of `kin_storage.sqlite` along with its WAL files (`kin_storage.sqlite-wal` and `kin_storage.sqlite-shm`). Alternatively, use SQLite's native backup CLI command:
+Stop the KIN Core Daemon and make a copy of `kin_storage.sqlite` along with its WAL files (`kin_storage.sqlite-wal` and `kin_storage.sqlite-shm`). Alternatively, use KIN's online `VACUUM INTO` endpoint (`GET /api/system/backup`) and staged restore (`POST /api/system/restore`), or SQLite's native backup CLI command:
 ```bash
 sqlite3 kin_storage.sqlite ".backup backup.sqlite"
 ```

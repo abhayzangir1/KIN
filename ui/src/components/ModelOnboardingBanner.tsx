@@ -33,15 +33,15 @@ export const ModelOnboardingBanner: React.FC = () => {
     <div
       role="region"
       aria-label="AI Model Setup Onboarding Banner"
-      className="bg-gradient-to-r from-indigo-950/80 via-blue-950/70 to-slate-900/90 border-b border-indigo-500/30 text-indigo-100 px-4 py-2 text-xs flex items-center justify-between z-30 transition-all shrink-0 shadow-sm"
+      className="bg-kin-card border-b border-indigo-500/30 text-kin-text px-4 py-2 text-xs flex items-center justify-between z-30 transition-all shrink-0 shadow-sm"
     >
       <div className="flex items-center space-x-2.5">
-        <div className="w-6 h-6 rounded-md bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center shrink-0 text-indigo-300">
+        <div className="w-6 h-6 rounded-md bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center shrink-0 text-indigo-500 dark:text-indigo-300">
           <Sparkles className="w-3.5 h-3.5 animate-pulse" />
         </div>
         <div className="flex flex-col sm:flex-row sm:items-center sm:space-x-2">
-          <span className="font-semibold text-indigo-200">Welcome to KIN — Get Started with AI Models</span>
-          <span className="text-indigo-300/75 text-[11px] hidden md:inline">
+          <span className="font-semibold text-kin-text">Welcome to KIN — Get Started with AI Models</span>
+          <span className="text-kin-muted text-[11px] hidden md:inline">
             Connect an API provider (Anthropic, OpenAI, Gemini) or local Ollama instance to power your agents.
           </span>
         </div>
@@ -61,7 +61,7 @@ export const ModelOnboardingBanner: React.FC = () => {
         <button
           type="button"
           onClick={handleDismiss}
-          className="p-1 rounded text-indigo-400 hover:text-indigo-200 hover:bg-indigo-500/20 transition cursor-pointer"
+          className="p-1 rounded text-kin-muted hover:text-kin-text hover:bg-kin-surface transition cursor-pointer"
           title="Dismiss banner for this session"
           aria-label="Dismiss onboarding banner"
         >

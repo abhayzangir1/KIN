@@ -15,9 +15,9 @@ use supervisor::ProcessSupervisor;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
@@ -58,13 +58,13 @@ pub fn clamp_window_state_to_monitors(mut state: WindowState, monitor_bounds: &[
     // 2. Validate that at least 100x100 of the window lies within an active monitor
     let mut is_on_any_monitor = false;
     for m in monitor_bounds {
-        let m_right = m.x + m.width as i32;
-        let m_bottom = m.y + m.height as i32;
-        let win_right = state.x + state.width as i32;
-        let win_bottom = state.y + state.height as i32;
+        let m_right = m.x as i64 + m.width as i64;
+        let m_bottom = m.y as i64 + m.height as i64;
+        let win_right = state.x as i64 + state.width as i64;
+        let win_bottom = state.y as i64 + state.height as i64;
 
-        let overlap_left = state.x.max(m.x);
-        let overlap_top = state.y.max(m.y);
+        let overlap_left = (state.x as i64).max(m.x as i64);
+        let overlap_top = (state.y as i64).max(m.y as i64);
         let overlap_right = win_right.min(m_right);
         let overlap_bottom = win_bottom.min(m_bottom);
 
@@ -81,8 +81,10 @@ pub fn clamp_window_state_to_monitors(mut state: WindowState, monitor_bounds: &[
         let clamped_h = state.height.min(primary.height).max(MIN_WINDOW_HEIGHT);
         state.width = clamped_w;
         state.height = clamped_h;
-        state.x = primary.x + ((primary.width.saturating_sub(clamped_w)) / 2) as i32;
-        state.y = primary.y + ((primary.height.saturating_sub(clamped_h)) / 2) as i32;
+        let offset_x = ((primary.width.saturating_sub(clamped_w)) / 2).min(i32::MAX as u32) as i32;
+        let offset_y = ((primary.height.saturating_sub(clamped_h)) / 2).min(i32::MAX as u32) as i32;
+        state.x = primary.x.saturating_add(offset_x);
+        state.y = primary.y.saturating_add(offset_y);
     }
 
     state
@@ -97,12 +99,239 @@ pub fn window_state_path() -> std::path::PathBuf {
     kin_dir.join("window_state.json")
 }
 
-static WINDOW_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+struct DebounceState<T> {
+    pending: Option<T>,
+    deadline: Option<Instant>,
+    stopped: bool,
+}
+
+struct DebouncedInner<T> {
+    state: Mutex<DebounceState<T>>,
+    cv: Condvar,
+    handler: Mutex<Box<dyn FnMut(T) + Send>>,
+    running_handler_thread: Mutex<Option<thread::ThreadId>>,
+}
+
+struct RunningThreadGuard<'a> {
+    slot: &'a Mutex<Option<thread::ThreadId>>,
+}
+
+impl<'a> RunningThreadGuard<'a> {
+    fn set(slot: &'a Mutex<Option<thread::ThreadId>>, id: thread::ThreadId) -> Self {
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(id);
+        Self { slot }
+    }
+}
+
+impl Drop for RunningThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+}
+
+/// Bounded single-worker debouncer with sliding deadline, cancellation, synchronous flush, and idempotent shutdown.
+pub struct DebouncedWorker<T: Send + 'static> {
+    inner: Arc<DebouncedInner<T>>,
+    delay: Duration,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl<T: Send + 'static> DebouncedWorker<T> {
+    pub fn new<F>(delay: Duration, on_flush: F) -> Self
+    where
+        F: FnMut(T) + Send + 'static,
+    {
+        let inner = Arc::new(DebouncedInner {
+            state: Mutex::new(DebounceState {
+                pending: None,
+                deadline: None,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            handler: Mutex::new(Box::new(on_flush)),
+            running_handler_thread: Mutex::new(None),
+        });
+
+        let inner_worker = Arc::clone(&inner);
+        let worker_fn = move || loop {
+            {
+                let mut guard = inner_worker.state.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if guard.stopped {
+                        return;
+                    }
+                    match (guard.pending.is_some(), guard.deadline) {
+                        (true, Some(deadline)) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let wait_dur = deadline.saturating_duration_since(now);
+                            let (next_guard, _) = inner_worker
+                                .cv
+                                .wait_timeout(guard, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            guard = next_guard;
+                        }
+                        _ => {
+                            guard = inner_worker
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(|p| p.into_inner());
+                        }
+                    }
+                }
+            }
+
+            // Strict lock order for execution: handler -> running_handler_thread (leaf) / state.
+            // Item is taken only after acquiring handler so flush() cannot overtake an already-dequeued item.
+            let mut handler = inner_worker.handler.lock().unwrap_or_else(|p| p.into_inner());
+            let _running_guard = RunningThreadGuard::set(
+                &inner_worker.running_handler_thread,
+                thread::current().id(),
+            );
+
+            let item_to_run = {
+                let mut guard = inner_worker.state.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.stopped {
+                    return;
+                }
+                match (guard.pending.is_some(), guard.deadline) {
+                    (true, Some(deadline)) if Instant::now() >= deadline => {
+                        guard.deadline = None;
+                        guard.pending.take()
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(val) = item_to_run {
+                (handler)(val);
+            }
+        };
+
+        let handle = thread::Builder::new()
+            .name("kin-debouncer".to_string())
+            .spawn(worker_fn)
+            .expect("Failed to spawn kin-debouncer worker thread");
+
+        Self {
+            inner,
+            delay,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn schedule(&self, item: T) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.stopped {
+            return;
+        }
+        guard.pending = Some(item);
+        guard.deadline = Some(Instant::now() + self.delay);
+        self.inner.cv.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending = None;
+        guard.deadline = None;
+        self.inner.cv.notify_all();
+    }
+
+    /// Flushes any pending item synchronously and waits for any in-flight worker execution to complete.
+    /// Returns `false` immediately as a safe no-op if called re-entrantly from inside `on_flush`.
+    pub fn flush(&self) -> bool {
+        {
+            let running = self
+                .inner
+                .running_handler_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *running == Some(thread::current().id()) {
+                return false;
+            }
+        }
+
+        let mut handler = self.inner.handler.lock().unwrap_or_else(|p| p.into_inner());
+        let _running_guard = RunningThreadGuard::set(
+            &self.inner.running_handler_thread,
+            thread::current().id(),
+        );
+
+        let item = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.stopped {
+                return false;
+            }
+            guard.deadline = None;
+            guard.pending.take()
+        };
+
+        if let Some(val) = item {
+            (handler)(val);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.stopped = true;
+            guard.pending = None;
+            guard.deadline = None;
+            self.inner.cv.notify_all();
+        }
+        let is_reentrant_handler = *self
+            .inner
+            .running_handler_thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            == Some(thread::current().id());
+        if !is_reentrant_handler {
+            let mut w_guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            let should_join = w_guard
+                .as_ref()
+                .map_or(false, |h| h.thread().id() != thread::current().id());
+            if should_join {
+                if let Some(h) = w_guard.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for DebouncedWorker<T> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+static WINDOW_SAVE_DEBOUNCER: OnceLock<DebouncedWorker<tauri::Window>> = OnceLock::new();
+static WINDOW_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn window_save_debouncer() -> &'static DebouncedWorker<tauri::Window> {
+    WINDOW_SAVE_DEBOUNCER.get_or_init(|| {
+        DebouncedWorker::new(Duration::from_millis(300), |win| {
+            save_window_state(&win);
+        })
+    })
+}
 
 pub fn save_window_state(window: &tauri::Window) {
+    if window.label() != "main" {
+        return;
+    }
     if window.is_minimized().unwrap_or(false) {
         return;
     }
+
+    let _save_guard = WINDOW_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     let is_max = window.is_maximized().unwrap_or(false);
     let path = window_state_path();
@@ -140,13 +369,24 @@ pub fn save_window_state(window: &tauri::Window) {
             state.y = pos.y;
         }
         if let Ok(size) = window.inner_size() {
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
             state.width = size.width;
             state.height = size.height;
         }
     }
 
     if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = std::fs::write(path, json);
+        let tmp_path = path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, &json).is_ok() {
+            if std::fs::rename(&tmp_path, &path).is_err() {
+                let _ = std::fs::write(&path, &json);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(&path, &json);
+        }
     }
 }
 
@@ -263,6 +503,10 @@ pub fn run() {
                             }
                         }
                         "quit" => {
+                            if let Some(d) = WINDOW_SAVE_DEBOUNCER.get() {
+                                d.flush();
+                                d.shutdown();
+                            }
                             supervisor::ProcessSupervisor::shutdown();
                             app.exit(0);
                         }
@@ -311,25 +555,29 @@ pub fn run() {
         .on_window_event(|window, event| {
             match event {
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
-                    let seq = WINDOW_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-                    let win_clone = window.clone();
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(300));
-                        if WINDOW_SAVE_SEQ.load(Ordering::SeqCst) == seq {
-                            save_window_state(&win_clone);
-                        }
-                    });
+                    if window.label() == "main" {
+                        window_save_debouncer().schedule(window.clone());
+                    }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     log_diagnostic(&format!("[KIN SHELL] Window close requested: {}", window.label()));
-                    WINDOW_SAVE_SEQ.fetch_add(1, Ordering::SeqCst);
-                    save_window_state(window);
+                    if window.label() == "main" {
+                        if let Some(d) = WINDOW_SAVE_DEBOUNCER.get() {
+                            d.cancel();
+                        }
+                        save_window_state(window);
+                    }
                     // PRD § 5.4: Close to tray
                     api.prevent_close();
                     let _ = window.hide();
                 }
                 tauri::WindowEvent::Destroyed => {
                     log_diagnostic(&format!("[KIN SHELL] Window destroyed: {}", window.label()));
+                    if window.label() == "main" {
+                        if let Some(d) = WINDOW_SAVE_DEBOUNCER.get() {
+                            d.cancel();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -352,6 +600,9 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 log_diagnostic("[KIN SHELL] RunEvent::Exit received.");
+                if let Some(d) = WINDOW_SAVE_DEBOUNCER.get() {
+                    d.shutdown();
+                }
                 supervisor::ProcessSupervisor::shutdown();
             }
             tauri::RunEvent::Ready => {

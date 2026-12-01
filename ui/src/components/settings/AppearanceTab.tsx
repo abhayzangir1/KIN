@@ -99,9 +99,9 @@ export const AppearanceTab: React.FC = () => {
               )}
             </div>
             <div className="flex items-center space-x-1 mb-2">
-              <span className="w-4 h-4 rounded-full bg-[#0b1326] border border-cyan-500/30" title="60% Canvas (#0b1326)" />
-              <span className="w-4 h-4 rounded-full bg-[#132247] border border-cyan-500/30" title="30% Surfaces (#132247)" />
-              <span className="w-4 h-4 rounded-full bg-[#00d2ff]" title="10% Accent (#00d2ff)" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#0b1326' }} title="60% Canvas (#0b1326)" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#132247' }} title="30% Surfaces (#132247)" />
+              <span className="w-4 h-4 rounded-full" style={{ backgroundColor: '#00d2ff' }} title="10% Accent (#00d2ff)" />
               <span className="text-[9px] font-mono text-kin-muted ml-1">60/30/10</span>
             </div>
             <p className="text-[11px] text-kin-muted leading-tight">
@@ -129,9 +129,9 @@ export const AppearanceTab: React.FC = () => {
               )}
             </div>
             <div className="flex items-center space-x-1 mb-2">
-              <span className="w-4 h-4 rounded-full bg-[#eef6fc] border border-sky-300" title="60% Canvas (#eef6fc)" />
-              <span className="w-4 h-4 rounded-full bg-[#ffffff] border border-sky-300" title="30% Surfaces (#ffffff)" />
-              <span className="w-4 h-4 rounded-full bg-[#0284c7]" title="10% Accent (#0284c7)" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#eef6fc' }} title="60% Canvas (#eef6fc)" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#ffffff' }} title="30% Surfaces (#ffffff)" />
+              <span className="w-4 h-4 rounded-full" style={{ backgroundColor: '#0284c7' }} title="10% Accent (#0284c7)" />
               <span className="text-[9px] font-mono text-kin-muted ml-1">60/30/10</span>
             </div>
             <p className="text-[11px] text-kin-muted leading-tight">
@@ -159,9 +159,9 @@ export const AppearanceTab: React.FC = () => {
               )}
             </div>
             <div className="flex items-center space-x-1 mb-2">
-              <span className="w-4 h-4 rounded-full bg-[#07151e] border border-emerald-500/30" title="60% Canvas" />
-              <span className="w-4 h-4 rounded-full bg-[#0e2a3b] border border-emerald-500/30" title="30% Surfaces" />
-              <span className="w-4 h-4 rounded-full bg-[#10b981]" title="10% Accent" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#07151e' }} title="60% Canvas" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#0e2a3b' }} title="30% Surfaces" />
+              <span className="w-4 h-4 rounded-full" style={{ backgroundColor: '#10b981' }} title="10% Accent" />
               <span className="text-[9px] font-mono text-kin-muted ml-1">60/30/10</span>
             </div>
             <p className="text-[11px] text-kin-muted leading-tight">
@@ -189,9 +189,9 @@ export const AppearanceTab: React.FC = () => {
               )}
             </div>
             <div className="flex items-center space-x-1 mb-2">
-              <span className="w-4 h-4 rounded-full bg-[#050507] border border-slate-700" title="60% Canvas" />
-              <span className="w-4 h-4 rounded-full bg-[#101117] border border-slate-700" title="30% Surfaces" />
-              <span className="w-4 h-4 rounded-full bg-[#38bdf8]" title="10% Accent" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#050507' }} title="60% Canvas" />
+              <span className="w-4 h-4 rounded-full border border-kin-border" style={{ backgroundColor: '#101117' }} title="30% Surfaces" />
+              <span className="w-4 h-4 rounded-full" style={{ backgroundColor: '#38bdf8' }} title="10% Accent" />
               <span className="text-[9px] font-mono text-kin-muted ml-1">60/30/10</span>
             </div>
             <p className="text-[11px] text-kin-muted leading-tight">
@@ -479,10 +479,10 @@ export const AppearanceTab: React.FC = () => {
                 setThemeSettings({ auroraBackground: next });
               }}
               className={`w-12 h-6 rounded-full transition p-0.5 cursor-pointer flex items-center shrink-0 ${
-                themeSettings.auroraBackground ? 'bg-cyan-500 justify-end' : 'bg-slate-600 justify-start'
+                themeSettings.auroraBackground ? 'bg-cyan-500 justify-end' : 'bg-kin-border justify-start'
               }`}
             >
-              <div className="w-5 h-5 rounded-full bg-white shadow-xs" />
+              <div className="w-5 h-5 rounded-full bg-kin-surface border border-kin-border shadow-xs" />
             </button>
           </div>
 
@@ -522,32 +522,36 @@ export const AppearanceTab: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          {AVAILABLE_FONTS.map((font) => (
-            <button
-              key={font.id}
-              type="button"
-              onClick={() => {
-                setThemeSettings({ fontFamily: font.family });
-                addToast(`Typography font set to ${font.name}`, 'info');
-              }}
-              className={`p-3 rounded-lg border text-left transition cursor-pointer ${
-                themeSettings.fontFamily === font.family || (font.id === 'system' && !themeSettings.fontFamily.includes('Inter'))
-                  ? 'bg-kin-surface border-kin-accent text-kin-text ring-1 ring-kin-accent/40 shadow-xs'
-                  : 'bg-kin-surface/60 hover:bg-kin-surface border-kin-border text-kin-muted hover:text-kin-text'
-              }`}
-              style={{ fontFamily: font.family }}
-            >
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs font-bold truncate">{font.name}</span>
-                {(themeSettings.fontFamily === font.family || (font.id === 'system' && !themeSettings.fontFamily.includes('Inter'))) && (
-                  <Check className="w-3.5 h-3.5 text-kin-accent" />
-                )}
-              </div>
-              <p className="text-[11px] opacity-80">
-                Aa Bb Gg 123
-              </p>
-            </button>
-          ))}
+          {AVAILABLE_FONTS.map((font) => {
+            const isSelected =
+              themeSettings.fontFamily === font.family ||
+              (font.id === 'system' &&
+                !AVAILABLE_FONTS.some((f) => f.id !== 'system' && f.family === themeSettings.fontFamily));
+            return (
+              <button
+                key={font.id}
+                type="button"
+                onClick={() => {
+                  setThemeSettings({ fontFamily: font.family });
+                  addToast(`Typography font set to ${font.name}`, 'info');
+                }}
+                className={`p-3 rounded-lg border text-left transition cursor-pointer ${
+                  isSelected
+                    ? 'bg-kin-surface border-kin-accent text-kin-text ring-1 ring-kin-accent/40 shadow-xs'
+                    : 'bg-kin-surface/60 hover:bg-kin-surface border-kin-border text-kin-muted hover:text-kin-text'
+                }`}
+                style={{ fontFamily: font.family }}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-xs font-bold truncate">{font.name}</span>
+                  {isSelected && <Check className="w-3.5 h-3.5 text-kin-accent" />}
+                </div>
+                <p className="text-[11px] opacity-80">
+                  Aa Bb Gg 123
+                </p>
+              </button>
+            );
+          })}
         </div>
       </div>
 

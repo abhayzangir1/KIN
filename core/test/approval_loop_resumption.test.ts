@@ -2,27 +2,33 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execSync } from 'node:child_process';
 import { CoreServer } from '../src/server/core_server.js';
 
 describe('Approval Loop Resumption & Task Lease Management', () => {
-  const testDbPath = path.resolve(os.tmpdir(), 'kin_test_approval.sqlite');
+  const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin_test_approval_'));
+  const testRepoDir = path.join(testDir, 'repo');
+  const testDbPath = path.join(testDir, 'approval.sqlite');
   let server: CoreServer;
   let port: number;
 
   beforeAll(async () => {
-    if (fs.existsSync(testDbPath)) {
-      try { fs.unlinkSync(testDbPath); } catch {}
-    }
+    fs.mkdirSync(testRepoDir, { recursive: true });
+    execSync('git init --initial-branch=main', { cwd: testRepoDir, stdio: 'ignore' });
+    execSync('git config user.email "test@kin.local"', { cwd: testRepoDir, stdio: 'ignore' });
+    execSync('git config user.name "KIN Test"', { cwd: testRepoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(testRepoDir, 'README.md'), '# Approval Loop Test\n', 'utf-8');
+    execSync('git add README.md && git commit -m "init"', { cwd: testRepoDir, stdio: 'ignore' });
 
-    server = new CoreServer({ port: 0, dbPath: testDbPath });
+    server = new CoreServer({ port: 0, dbPath: testDbPath, defaultRepoPath: testRepoDir });
     port = await server.start();
   });
 
   afterAll(async () => {
     await server.stop();
-    if (fs.existsSync(testDbPath)) {
-      try { fs.unlinkSync(testDbPath); } catch {}
-    }
+    try {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    } catch {}
   });
 
   it('POST /api/approvals/:approvalId/resolve with approved: true marks approval approved and executes tool', async () => {

@@ -158,7 +158,67 @@ export class MigrationRunner {
           this.db.exec("UPDATE agent_identities SET project_id = 'proj-kin' WHERE project_id IS NULL;");
         }
         if (!agentCols.includes('parent_agent_id')) {
-          this.db.exec('ALTER TABLE agent_identities ADD COLUMN parent_agent_id TEXT REFERENCES agent_identities(id);');
+          this.db.exec('ALTER TABLE agent_identities ADD COLUMN parent_agent_id TEXT REFERENCES agent_identities(id) ON DELETE SET NULL;');
+        }
+
+        const agentIdentitiesSql = this.db.queryOne<{ sql: string }>(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_identities';"
+        )?.sql || '';
+        if (!/parent_agent_id\s+TEXT\s+REFERENCES\s+agent_identities\s*\(\s*id\s*\)\s+ON\s+DELETE\s+SET\s+NULL/i.test(agentIdentitiesSql)) {
+          const updatedAgentCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_identities);").map((c) => c.name);
+          const hasProjectId = updatedAgentCols.includes('project_id');
+          const hasParentAgentId = updatedAgentCols.includes('parent_agent_id');
+          const hasAvatarUrl = updatedAgentCols.includes('avatar_url');
+          const hasFallbackModelId = updatedAgentCols.includes('fallback_model_id');
+          const hasIsOrchestrator = updatedAgentCols.includes('is_orchestrator');
+          const hasIsEphemeral = updatedAgentCols.includes('is_ephemeral');
+
+          if (hasParentAgentId) {
+            this.db.exec(
+              'UPDATE agent_identities SET parent_agent_id = NULL WHERE parent_agent_id IS NOT NULL AND parent_agent_id NOT IN (SELECT id FROM agent_identities);'
+            );
+          }
+
+          this.db.exec(`
+            CREATE TABLE agent_identities_dg_tmp (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+              project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+              definition_id TEXT NOT NULL REFERENCES agent_definitions(id),
+              parent_agent_id TEXT REFERENCES agent_identities(id) ON DELETE SET NULL,
+              display_name TEXT NOT NULL COLLATE NOCASE,
+              avatar_url TEXT,
+              active_model_id TEXT NOT NULL,
+              fallback_model_id TEXT,
+              is_orchestrator BOOLEAN NOT NULL DEFAULT 0,
+              is_ephemeral BOOLEAN NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              UNIQUE(project_id, display_name COLLATE NOCASE)
+            );
+            INSERT INTO agent_identities_dg_tmp (
+              id, workspace_id, project_id, definition_id, parent_agent_id,
+              display_name, avatar_url, active_model_id, fallback_model_id,
+              is_orchestrator, is_ephemeral, created_at, updated_at
+            )
+            SELECT
+              id,
+              workspace_id,
+              ${hasProjectId ? 'project_id' : 'NULL'},
+              definition_id,
+              ${hasParentAgentId ? 'parent_agent_id' : 'NULL'},
+              display_name,
+              ${hasAvatarUrl ? 'avatar_url' : 'NULL'},
+              active_model_id,
+              ${hasFallbackModelId ? 'fallback_model_id' : 'NULL'},
+              ${hasIsOrchestrator ? 'COALESCE(is_orchestrator, 0)' : '0'},
+              ${hasIsEphemeral ? 'COALESCE(is_ephemeral, 0)' : '0'},
+              created_at,
+              updated_at
+            FROM agent_identities;
+            DROP TABLE agent_identities;
+            ALTER TABLE agent_identities_dg_tmp RENAME TO agent_identities;
+          `);
         }
       }
 

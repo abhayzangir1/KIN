@@ -39,6 +39,7 @@ export class SecretVault {
   private keyFilePath: string;
   private keyRing: Buffer[] = [];
   private passphraseRaw?: string;
+  private rawBufferKey?: Buffer;
 
   constructor(options?: SecretVaultOptions) {
     const cwd = process.cwd();
@@ -67,6 +68,7 @@ export class SecretVault {
         if (options.masterKey.length === 32) {
           this.masterKey = options.masterKey;
         } else {
+          this.rawBufferKey = Buffer.from(options.masterKey);
           this.legacyMasterKey = crypto.createHash('sha256').update(options.masterKey).digest();
           this.masterKey = crypto.scryptSync(options.masterKey, 'kin-vault-salt-v1', 32, { N: 16384, r: 8, p: 1 });
         }
@@ -162,9 +164,10 @@ export class SecretVault {
       return plaintext; // Already encrypted
     }
 
-    if (this.passphraseRaw) {
+    const kdfInput = this.passphraseRaw ?? this.rawBufferKey;
+    if (kdfInput) {
       const salt = crypto.randomBytes(16);
-      const derivedKey = crypto.scryptSync(this.passphraseRaw, salt, 32, { N: 16384, r: 8, p: 1 });
+      const derivedKey = crypto.scryptSync(kdfInput, salt, 32, { N: 16384, r: 8, p: 1 });
       const iv = crypto.randomBytes(12);
       const cipher = crypto.createCipheriv('aes-256-gcm', derivedKey, iv);
       const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
@@ -204,10 +207,11 @@ export class SecretVault {
       const iv = Buffer.from(parts[3], 'hex');
       const authTag = Buffer.from(parts[4], 'hex');
       const encryptedText = Buffer.from(parts[5], 'hex');
-      if (!this.passphraseRaw) {
-        throw new Error('vault:v2 token requires a string passphrase master key');
+      const kdfInput = this.passphraseRaw ?? this.rawBufferKey;
+      if (!kdfInput) {
+        throw new Error('vault:v2 token requires a string passphrase or non-32-byte Buffer master key');
       }
-      const derivedKey = crypto.scryptSync(this.passphraseRaw, salt, 32, { N: 16384, r: 8, p: 1 });
+      const derivedKey = crypto.scryptSync(kdfInput, salt, 32, { N: 16384, r: 8, p: 1 });
       const decipher = crypto.createDecipheriv('aes-256-gcm', derivedKey, iv);
       decipher.setAuthTag(authTag);
       return Buffer.concat([decipher.update(encryptedText), decipher.final()]).toString('utf-8');
@@ -284,6 +288,7 @@ export class SecretVault {
       this.keyRing.unshift(this.masterKey);
       this.masterKey = newKey;
       this.passphraseRaw = undefined;
+      this.rawBufferKey = undefined;
       try {
         fs.renameSync(nextKeyPath, this.keyFilePath);
       } catch {

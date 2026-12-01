@@ -110,6 +110,23 @@ export const SkillsModal: React.FC = () => {
     }
   }, [activeTab, isSkillsModalOpen]);
 
+  useEffect(() => {
+    if (!isSkillsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (validatingCandidate) {
+          setValidatingCandidate(null);
+        } else if (versionHistorySkill) {
+          setVersionHistorySkill(null);
+        } else {
+          setSkillsModalOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isSkillsModalOpen, validatingCandidate, versionHistorySkill, setSkillsModalOpen]);
+
   if (!isSkillsModalOpen) return null;
 
   const isBuiltIn = (skill: SkillItem) => {
@@ -373,8 +390,8 @@ export const SkillsModal: React.FC = () => {
               onClick={() => setActiveTab('active')}
               className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition flex items-center space-x-1.5 ${
                 activeTab === 'active'
-                  ? 'border-emerald-500 text-emerald-400 bg-emerald-500/5'
-                  : 'border-transparent text-gray-400 hover:text-gray-200'
+                  ? 'border-emerald-500 text-emerald-500 dark:text-emerald-400 bg-emerald-500/5'
+                  : 'border-transparent text-kin-muted hover:text-kin-text'
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
@@ -385,8 +402,8 @@ export const SkillsModal: React.FC = () => {
               onClick={() => setActiveTab('candidates')}
               className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition flex items-center space-x-1.5 ${
                 activeTab === 'candidates'
-                  ? 'border-amber-500 text-amber-400 bg-amber-500/5'
-                  : 'border-transparent text-gray-400 hover:text-gray-200'
+                  ? 'border-amber-500 text-amber-500 dark:text-amber-400 bg-amber-500/5'
+                  : 'border-transparent text-kin-muted hover:text-kin-text'
               }`}
             >
               <Zap className="w-3.5 h-3.5" />
@@ -400,8 +417,8 @@ export const SkillsModal: React.FC = () => {
               onClick={() => setActiveTab('experiences')}
               className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition flex items-center space-x-1.5 ${
                 activeTab === 'experiences'
-                  ? 'border-blue-500 text-blue-400 bg-blue-500/5'
-                  : 'border-transparent text-gray-400 hover:text-gray-200'
+                  ? 'border-blue-500 text-blue-500 dark:text-blue-400 bg-blue-500/5'
+                  : 'border-transparent text-kin-muted hover:text-kin-text'
               }`}
             >
               <History className="w-3.5 h-3.5" />
@@ -412,8 +429,8 @@ export const SkillsModal: React.FC = () => {
               onClick={() => setActiveTab('metrics')}
               className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition flex items-center space-x-1.5 ${
                 activeTab === 'metrics'
-                  ? 'border-purple-500 text-purple-400 bg-purple-500/5'
-                  : 'border-transparent text-gray-400 hover:text-gray-200'
+                  ? 'border-purple-500 text-purple-500 dark:text-purple-400 bg-purple-500/5'
+                  : 'border-transparent text-kin-muted hover:text-kin-text'
               }`}
             >
               <Activity className="w-3.5 h-3.5" />
@@ -424,8 +441,8 @@ export const SkillsModal: React.FC = () => {
               onClick={() => setActiveTab('mcp')}
               className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition flex items-center space-x-1.5 ${
                 activeTab === 'mcp'
-                  ? 'border-cyan-500 text-cyan-400 bg-cyan-500/5'
-                  : 'border-transparent text-gray-400 hover:text-gray-200'
+                  ? 'border-cyan-500 text-cyan-500 dark:text-cyan-400 bg-cyan-500/5'
+                  : 'border-transparent text-kin-muted hover:text-kin-text'
               }`}
             >
               <Server className="w-3.5 h-3.5 text-cyan-400" />
@@ -665,9 +682,9 @@ export const SkillsModal: React.FC = () => {
         {activeTab === 'active' && (
           <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-kin-surface">
             {isLoadingSkills && skills.length === 0 ? (
-              <div className="text-center py-12 text-gray-400">Loading skills registry...</div>
+              <div className="text-center py-12 text-kin-muted">Loading skills registry...</div>
             ) : filteredSkills.length === 0 ? (
-              <div className="text-center py-12 text-gray-500 italic">No active skills found matching filter.</div>
+              <div className="text-center py-12 text-kin-muted italic">No active skills found matching filter.</div>
             ) : (
               filteredSkills.map((skill) => {
                 const builtIn = isBuiltIn(skill);
@@ -686,13 +703,13 @@ export const SkillsModal: React.FC = () => {
                         <div>
                           <div className="flex items-center space-x-2">
                             <span className="font-bold text-kin-text text-[13px]">{skill.name}</span>
-                            <span className="font-mono text-[10px] text-gray-400">v{skill.version}</span>
+                            <span className="font-mono text-[10px] text-kin-muted">v{skill.version}</span>
                             {builtIn ? (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] uppercase font-bold tracking-wider">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 border border-emerald-500/40 text-[9px] uppercase font-bold tracking-wider">
                                 Core Built-in
                               </span>
                             ) : (
-                              <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/40 text-[9px] uppercase font-bold tracking-wider">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-600 dark:text-blue-300 border border-blue-500/40 text-[9px] uppercase font-bold tracking-wider">
                                 Custom
                               </span>
                             )}
@@ -700,8 +717,8 @@ export const SkillsModal: React.FC = () => {
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold ${
                                   winRate >= 80
-                                    ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
-                                    : 'bg-amber-950/60 text-amber-300 border border-amber-500/30'
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
                                 }`}
                                 title={`${skill.successCount} wins / ${totalRuns} total runs`}
                               >
@@ -728,7 +745,7 @@ export const SkillsModal: React.FC = () => {
 
                         <button
                           onClick={() => handleExportSingle(skill)}
-                          className="p-1.5 rounded hover:bg-kin-cardHover text-gray-400 hover:text-emerald-400 transition cursor-pointer"
+                          className="p-1.5 rounded hover:bg-kin-cardHover text-kin-muted hover:text-emerald-400 transition cursor-pointer"
                           title="Export Single Skill (.json)"
                         >
                           <Download className="w-3.5 h-3.5" />
@@ -738,7 +755,7 @@ export const SkillsModal: React.FC = () => {
                           <>
                             <button
                               onClick={() => startEditing(skill)}
-                              className="p-1.5 rounded hover:bg-kin-cardHover text-gray-400 hover:text-blue-400 transition cursor-pointer"
+                              className="p-1.5 rounded hover:bg-kin-cardHover text-kin-muted hover:text-blue-400 transition cursor-pointer"
                               title="Edit Custom Skill"
                             >
                               <Edit2 className="w-3.5 h-3.5" />
@@ -760,7 +777,7 @@ export const SkillsModal: React.FC = () => {
                                   }
                                 }
                               }}
-                              className="p-1.5 rounded hover:bg-red-950/40 text-gray-400 hover:text-red-400 transition cursor-pointer"
+                              className="p-1.5 rounded hover:bg-red-500/15 text-kin-muted hover:text-red-400 transition cursor-pointer"
                               title="Delete Custom Skill"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -770,7 +787,7 @@ export const SkillsModal: React.FC = () => {
 
                         <button
                           onClick={() => setExpandedSkillId(isExpanded ? null : skill.id)}
-                          className="p-1.5 rounded hover:bg-kin-cardHover text-gray-400 hover:text-kin-text transition cursor-pointer"
+                          className="p-1.5 rounded hover:bg-kin-cardHover text-kin-muted hover:text-kin-text transition cursor-pointer"
                           title={isExpanded ? 'Collapse Instructions' : 'View Instructions'}
                         >
                           {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -784,9 +801,9 @@ export const SkillsModal: React.FC = () => {
                         {skill.tags.map((tag) => (
                           <span
                             key={tag}
-                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-kin-card border border-kin-border text-[10px] text-gray-300 font-mono"
+                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-kin-surface border border-kin-border text-[10px] text-kin-text font-mono"
                           >
-                            <Tag className="w-2.5 h-2.5 text-gray-500" />
+                            <Tag className="w-2.5 h-2.5 text-kin-muted" />
                             <span>{tag}</span>
                           </span>
                         ))}
@@ -795,12 +812,12 @@ export const SkillsModal: React.FC = () => {
 
                     {/* Expandable Instructions View */}
                     {isExpanded && (
-                      <div className="mt-2 p-3 rounded-lg bg-kin-card border border-kin-border space-y-1.5">
-                        <div className="flex items-center space-x-1 text-gray-400 text-[10px] uppercase font-bold tracking-wider">
+                      <div className="mt-2 p-3 rounded-lg bg-kin-surface border border-kin-border space-y-1.5">
+                        <div className="flex items-center space-x-1 text-kin-muted text-[10px] uppercase font-bold tracking-wider">
                           <FileCode className="w-3 h-3 text-emerald-400" />
                           <span>Procedural Execution Instructions</span>
                         </div>
-                        <pre className="text-[11px] font-mono text-gray-200 whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto">
+                        <pre className="text-[11px] font-mono text-kin-text whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto">
                           {skill.instructions}
                         </pre>
                       </div>
@@ -860,7 +877,7 @@ export const SkillsModal: React.FC = () => {
                           {candidate.evidenceCount || 1} Evidence Trace(s)
                         </span>
                       </div>
-                      <p className="text-xs text-gray-300 mt-1">{candidate.description}</p>
+                      <p className="text-xs text-kin-muted mt-1">{candidate.description}</p>
                     </div>
 
                     <div className="flex items-center space-x-2 shrink-0">
@@ -898,12 +915,12 @@ export const SkillsModal: React.FC = () => {
                   </div>
 
                   {/* Synthesized Instructions */}
-                  <div className="p-3 rounded-lg bg-kin-card border border-kin-border">
-                    <div className="text-[10px] uppercase font-bold text-amber-400 tracking-wider mb-1 flex items-center space-x-1">
+                  <div className="p-3 rounded-lg bg-kin-surface border border-kin-border">
+                    <div className="text-[10px] uppercase font-bold text-amber-500 dark:text-amber-400 tracking-wider mb-1 flex items-center space-x-1">
                       <FileCode className="w-3 h-3" />
                       <span>Proposed Procedural Rule:</span>
                     </div>
-                    <pre className="text-xs font-mono text-gray-200 whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
+                    <pre className="text-xs font-mono text-kin-text whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
                       {candidate.instructions}
                     </pre>
                   </div>
@@ -917,7 +934,7 @@ export const SkillsModal: React.FC = () => {
         {activeTab === 'experiences' && (
           <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-kin-surface">
             {skillExperiences.length === 0 ? (
-              <div className="text-center py-16 text-gray-500 italic">
+              <div className="text-center py-16 text-kin-muted italic">
                 No execution or recovery experiences recorded yet. Run agent tasks to capture traces.
               </div>
             ) : (
@@ -930,23 +947,23 @@ export const SkillsModal: React.FC = () => {
                     <div className="space-y-1">
                       <div className="flex items-center space-x-2">
                         {exp.outcome === 'success' ? (
-                          <span className="flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-mono text-[9px] uppercase font-bold">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          <span className="flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-600 dark:text-emerald-300 font-mono text-[9px] uppercase font-bold">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-500 dark:text-emerald-400" />
                             <span>Success</span>
                           </span>
                         ) : (
-                          <span className="flex items-center space-x-1 px-2 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-red-300 font-mono text-[9px] uppercase font-bold">
-                            <XCircle className="w-3 h-3 text-red-400" />
+                          <span className="flex items-center space-x-1 px-2 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-red-600 dark:text-red-300 font-mono text-[9px] uppercase font-bold">
+                            <XCircle className="w-3 h-3 text-red-500 dark:text-red-400" />
                             <span>Failure</span>
                           </span>
                         )}
                         {exp.toolName && (
-                          <span className="px-2 py-0.5 rounded bg-blue-500/20 border border-blue-500/40 text-blue-300 font-mono text-[9px]">
+                          <span className="px-2 py-0.5 rounded bg-blue-500/20 border border-blue-500/40 text-blue-600 dark:text-blue-300 font-mono text-[9px]">
                             {exp.toolName}
                           </span>
                         )}
-                        <span className="font-mono text-[10px] text-gray-400">Run: {exp.runId.slice(0, 8)}</span>
-                        <span className="text-[10px] text-gray-500">
+                        <span className="font-mono text-[10px] text-kin-muted">Run: {exp.runId.slice(0, 8)}</span>
+                        <span className="text-[10px] text-kin-subtle">
                           {new Date(exp.createdAt).toLocaleTimeString()}
                         </span>
                       </div>
@@ -954,22 +971,22 @@ export const SkillsModal: React.FC = () => {
                     </div>
 
                     {exp.repairStrategy && (
-                      <span className="px-2 py-1 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300 font-mono text-[10px] shrink-0">
+                      <span className="px-2 py-1 rounded bg-purple-500/20 border border-purple-500/40 text-purple-600 dark:text-purple-300 font-mono text-[10px] shrink-0">
                         Repair: {exp.repairStrategy}
                       </span>
                     )}
                   </div>
 
                   {exp.failureReason && (
-                    <div className="p-2.5 rounded bg-red-950/30 border border-red-500/30 text-red-200 text-[11px] font-mono">
-                      <span className="text-red-400 font-bold block mb-0.5">Failure Reason:</span>
+                    <div className="p-2.5 rounded bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-200 text-[11px] font-mono">
+                      <span className="text-red-600 dark:text-red-400 font-bold block mb-0.5">Failure Reason:</span>
                       {exp.failureReason}
                     </div>
                   )}
 
                   {exp.lessonsLearned && (
-                    <div className="p-2.5 rounded bg-kin-card border border-kin-border text-gray-300 text-[11px]">
-                      <span className="text-cyan-400 font-bold block mb-0.5">Lesson Extracted:</span>
+                    <div className="p-2.5 rounded bg-kin-surface border border-kin-border text-kin-text text-[11px]">
+                      <span className="text-cyan-600 dark:text-cyan-400 font-bold block mb-0.5">Lesson Extracted:</span>
                       {exp.lessonsLearned}
                     </div>
                   )}
@@ -991,20 +1008,20 @@ export const SkillsModal: React.FC = () => {
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-kin-card border border-kin-border">
-                <div className="text-[10px] text-emerald-400 uppercase font-semibold">Active Validated Skills</div>
-                <div className="text-2xl font-bold text-emerald-300 mt-1">
+                <div className="text-[10px] text-emerald-500 dark:text-emerald-400 uppercase font-semibold">Active Validated Skills</div>
+                <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-300 mt-1">
                   {learningMetrics?.activeSkillsCount ?? skills.length}
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-kin-card border border-kin-border">
-                <div className="text-[10px] text-amber-400 uppercase font-semibold">Pending Candidates</div>
-                <div className="text-2xl font-bold text-amber-300 mt-1">
+                <div className="text-[10px] text-amber-500 dark:text-amber-400 uppercase font-semibold">Pending Candidates</div>
+                <div className="text-2xl font-bold text-amber-600 dark:text-amber-300 mt-1">
                   {learningMetrics?.candidateSkillsCount ?? candidateSkills.length}
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-kin-card border border-kin-border">
-                <div className="text-[10px] text-blue-400 uppercase font-semibold">Adaptive Heuristics</div>
-                <div className="text-2xl font-bold text-blue-300 mt-1">
+                <div className="text-[10px] text-blue-500 dark:text-blue-400 uppercase font-semibold">Adaptive Heuristics</div>
+                <div className="text-2xl font-bold text-blue-600 dark:text-blue-300 mt-1">
                   {learningMetrics?.recoveryStrategies?.length ?? 4} Active
                 </div>
               </div>
@@ -1017,12 +1034,12 @@ export const SkillsModal: React.FC = () => {
                 <span>Empirical Tool Reliability Telemetry</span>
               </h3>
               {(!learningMetrics?.toolReliability || learningMetrics.toolReliability.length === 0) ? (
-                <div className="text-xs text-gray-500 py-4 italic">No tool reliability data recorded yet.</div>
+                <div className="text-xs text-kin-muted py-4 italic">No tool reliability data recorded yet.</div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
-                      <tr className="border-b border-kin-border text-gray-400 font-semibold text-[10px] uppercase">
+                      <tr className="border-b border-kin-border text-kin-muted font-semibold text-[10px] uppercase">
                         <th className="pb-2">Tool Name</th>
                         <th className="pb-2">Invocations</th>
                         <th className="pb-2">Passes</th>
@@ -1033,13 +1050,13 @@ export const SkillsModal: React.FC = () => {
                     <tbody className="divide-y divide-kin-borderSubtle">
                       {learningMetrics.toolReliability.map((t) => (
                         <tr key={t.toolName} className="hover:bg-kin-cardHover transition">
-                          <td className="py-2 font-mono text-cyan-300">{t.toolName}</td>
-                          <td className="py-2 text-gray-300">{t.invocations}</td>
-                          <td className="py-2 text-emerald-400">{t.successes}</td>
-                          <td className="py-2 text-red-400">{t.failures}</td>
+                          <td className="py-2 font-mono text-cyan-600 dark:text-cyan-300">{t.toolName}</td>
+                          <td className="py-2 text-kin-text">{t.invocations}</td>
+                          <td className="py-2 text-emerald-500 dark:text-emerald-400">{t.successes}</td>
+                          <td className="py-2 text-red-500 dark:text-red-400">{t.failures}</td>
                           <td className="py-2">
                             <div className="flex items-center space-x-2">
-                              <div className="w-24 h-1.5 rounded-full bg-gray-700 overflow-hidden">
+                              <div className="w-24 h-1.5 rounded-full bg-kin-border overflow-hidden">
                                 <div
                                   className={`h-full rounded-full ${
                                     t.successRate >= 80 ? 'bg-emerald-400' : t.successRate >= 50 ? 'bg-amber-400' : 'bg-red-400'
@@ -1047,7 +1064,7 @@ export const SkillsModal: React.FC = () => {
                                   style={{ width: `${t.successRate}%` }}
                                 />
                               </div>
-                              <span className="font-mono text-[10px] text-gray-300">{t.successRate}%</span>
+                              <span className="font-mono text-[10px] text-kin-text">{t.successRate}%</span>
                             </div>
                           </td>
                         </tr>
@@ -1065,20 +1082,20 @@ export const SkillsModal: React.FC = () => {
                 <span>Self-Healing Recovery Strategy Win Rates</span>
               </h3>
               {(!learningMetrics?.recoveryStrategies || learningMetrics.recoveryStrategies.length === 0) ? (
-                <div className="text-xs text-gray-500 py-4 italic">No recovery events recorded yet.</div>
+                <div className="text-xs text-kin-muted py-4 italic">No recovery events recorded yet.</div>
               ) : (
                 <div className="grid grid-cols-2 gap-3">
                   {learningMetrics.recoveryStrategies.map((s) => (
                     <div key={s.strategy} className="p-3 rounded-lg bg-kin-surface border border-kin-border flex items-center justify-between">
                       <div>
                         <div className="font-bold text-kin-text font-mono text-xs">{s.strategy}</div>
-                        <div className="text-[10px] text-gray-400 mt-0.5">
+                        <div className="text-[10px] text-kin-muted mt-0.5">
                           {s.successfulCount} resolved / {s.suggestedCount} suggested
                         </div>
                       </div>
                       <div className="text-right">
-                        <div className="text-base font-bold text-emerald-400">{s.successRate}%</div>
-                        <div className="text-[9px] text-gray-500 uppercase">Conversion</div>
+                        <div className="text-base font-bold text-emerald-500 dark:text-emerald-400">{s.successRate}%</div>
+                        <div className="text-[9px] text-kin-subtle uppercase">Conversion</div>
                       </div>
                     </div>
                   ))}
@@ -1136,9 +1153,9 @@ export const SkillsModal: React.FC = () => {
 
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-kin-surface">
                 {isLoadingVersions ? (
-                  <div className="text-center py-8 text-gray-400">Loading version snapshots...</div>
+                  <div className="text-center py-8 text-kin-muted">Loading version snapshots...</div>
                 ) : versionsList.length === 0 ? (
-                  <div className="text-center py-8 text-gray-500 italic">
+                  <div className="text-center py-8 text-kin-muted italic">
                     No prior version snapshots recorded yet. When a skill is updated or imported, snapshots are captured automatically.
                   </div>
                 ) : (
@@ -1149,14 +1166,14 @@ export const SkillsModal: React.FC = () => {
                     >
                       <div className="flex items-center justify-between">
                         <div className="flex items-center space-x-2">
-                          <span className="font-mono font-bold text-cyan-300 text-xs">v{ver.version}</span>
-                          <span className="text-[10px] text-gray-400">
+                          <span className="font-mono font-bold text-cyan-500 dark:text-cyan-300 text-xs">v{ver.version}</span>
+                          <span className="text-[10px] text-kin-muted">
                             Archived by {ver.promotedBy} on {new Date(ver.createdAt).toLocaleString()}
                           </span>
                         </div>
                         <button
                           onClick={() => handleRollback(ver.id)}
-                          className="flex items-center space-x-1 px-2.5 py-1 rounded bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/40 font-medium transition cursor-pointer"
+                          className="flex items-center space-x-1 px-2.5 py-1 rounded bg-amber-600/20 border border-amber-500/40 text-amber-600 dark:text-amber-300 hover:bg-amber-600/40 font-medium transition cursor-pointer"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>Roll Back to This Version</span>
@@ -1164,10 +1181,10 @@ export const SkillsModal: React.FC = () => {
                       </div>
 
                       {ver.changeSummary && (
-                        <p className="text-[11px] text-gray-300 italic">{ver.changeSummary}</p>
+                        <p className="text-[11px] text-kin-muted italic">{ver.changeSummary}</p>
                       )}
 
-                      <pre className="text-[10px] font-mono text-gray-300 bg-kin-card p-2 rounded max-h-28 overflow-y-auto whitespace-pre-wrap">
+                      <pre className="text-[10px] font-mono text-kin-text bg-kin-surface p-2 rounded max-h-28 overflow-y-auto whitespace-pre-wrap">
                         {ver.instructions}
                       </pre>
                     </div>

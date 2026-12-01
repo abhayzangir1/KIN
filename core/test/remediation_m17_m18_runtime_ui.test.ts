@@ -51,8 +51,11 @@ describe('Milestones 17 & 18: Desktop Supervisor, Runtime Automation & Frontend 
 
     it('verifies ipc.rs inspects Linux Zenity and Kdialog exit code 1 to treat cancel as Ok(None)', () => {
       const content = fs.readFileSync(ipcRsPath, 'utf8');
-      expect(content).toContain('output.status.code() == Some(1)');
-      expect(content).toContain('return Ok(None)');
+      expect(content).toContain('pub fn parse_linux_picker_output(');
+      expect(content).toContain('if exit_code == Some(1)');
+      expect(content).toContain('return Ok(None);');
+      expect(content).toMatch(/parse_linux_picker_output\(\s*"zenity",\s*output\.status\.success\(\),\s*output\.status\.code\(\),/);
+      expect(content).toMatch(/parse_linux_picker_output\(\s*"kdialog",\s*output\.status\.success\(\),\s*output\.status\.code\(\),/);
     });
 
     it('verifies start_daemon.ts redirects daemon_error.log to getDataDirectory()', () => {

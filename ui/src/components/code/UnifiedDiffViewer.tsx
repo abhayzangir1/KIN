@@ -41,10 +41,16 @@ export function parseUnifiedDiff(rawDiff: string): ParsedDiff {
     return result;
   }
 
-  const lines = rawDiff.split('\n');
+  const normalized = rawDiff.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (normalized.endsWith('\n') && lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
   let currentHunk: DiffHunk | null = null;
   let currentOldLine = 0;
   let currentNewLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
   let inHunk = false;
 
   const hunkHeaderRegex = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
@@ -63,6 +69,8 @@ export function parseUnifiedDiff(rawDiff: string): ParsedDiff {
 
       currentOldLine = oldStart;
       currentNewLine = newStart;
+      oldRemaining = oldCount;
+      newRemaining = newCount;
 
       currentHunk = {
         header: line,
@@ -83,21 +91,45 @@ export function parseUnifiedDiff(rawDiff: string): ParsedDiff {
     }
 
     if (currentHunk) {
-      if (line.startsWith('+') && !line.startsWith('+++')) {
+      const nextLine = lines[i + 1];
+      const isExplicitFileHeaderPair =
+        (line.startsWith('--- a/') || line === '--- /dev/null') &&
+        (nextLine?.startsWith('+++ b/') || nextLine === '+++ /dev/null');
+      const isHunkExhaustedFileHeaderPair =
+        oldRemaining <= 0 &&
+        newRemaining <= 0 &&
+        line.startsWith('--- ') &&
+        Boolean(nextLine?.startsWith('+++ '));
+
+      if (line.startsWith('diff --git') || line.startsWith('index ')) {
+        // Next file diff header
+        inHunk = false;
+        currentHunk = null;
+        result.fileHeader.push(line);
+      } else if (isExplicitFileHeaderPair || isHunkExhaustedFileHeaderPair) {
+        // Next file diff header without diff --git prefix
+        inHunk = false;
+        currentHunk = null;
+        result.fileHeader.push(line);
+      } else if (line.startsWith('+')) {
         result.totalAdditions++;
+        if (newRemaining > 0) newRemaining--;
         currentHunk.lines.push({
           type: 'add',
           text: line.slice(1),
           newLineNumber: currentNewLine++,
         });
-      } else if (line.startsWith('-') && !line.startsWith('---')) {
+      } else if (line.startsWith('-')) {
         result.totalDeletions++;
+        if (oldRemaining > 0) oldRemaining--;
         currentHunk.lines.push({
           type: 'delete',
           text: line.slice(1),
           oldLineNumber: currentOldLine++,
         });
       } else if (line.startsWith(' ')) {
+        if (oldRemaining > 0) oldRemaining--;
+        if (newRemaining > 0) newRemaining--;
         currentHunk.lines.push({
           type: 'context',
           text: line.slice(1),
@@ -110,13 +142,10 @@ export function parseUnifiedDiff(rawDiff: string): ParsedDiff {
           type: 'context',
           text: line,
         });
-      } else if (line.startsWith('diff --git') || line.startsWith('index ')) {
-        // Next file diff header
-        inHunk = false;
-        currentHunk = null;
-        result.fileHeader.push(line);
       } else {
         // Treat as context fallback
+        if (oldRemaining > 0) oldRemaining--;
+        if (newRemaining > 0) newRemaining--;
         currentHunk.lines.push({
           type: 'context',
           text: line,
@@ -155,15 +184,19 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
   const parsed = useMemo(() => parseUnifiedDiff(diff || ''), [diff]);
 
   const handleCopy = () => {
-    if (!diff) return;
-    navigator.clipboard.writeText(diff);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (!diff || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(diff)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   if (isLoading) {
     return (
-      <div className={`p-8 text-center text-slate-500 font-mono text-xs ${className}`}>
+      <div className={`p-8 text-center text-kin-muted font-mono text-xs ${className}`}>
         <div className="inline-block animate-spin mr-2">⚙️</div> Loading diff...
       </div>
     );
@@ -171,10 +204,10 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
 
   if (isBinary || (diff && (diff.includes('Binary files ') || diff.includes('\0') || diff.startsWith('GIT binary patch')))) {
     return (
-      <div className={`p-8 text-center space-y-2 font-mono text-xs bg-slate-50 dark:bg-slate-900/40 rounded-lg border border-slate-200 dark:border-slate-800 ${className}`}>
+      <div className={`p-8 text-center space-y-2 font-mono text-xs bg-kin-card rounded-lg border border-kin-border ${className}`}>
         <AlertCircle className="w-8 h-8 mx-auto text-amber-500" />
-        <p className="font-semibold text-slate-800 dark:text-slate-200">Binary File Detected</p>
-        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+        <p className="font-semibold text-kin-text">Binary File Detected</p>
+        <p className="text-[11px] text-kin-muted">
           Unified text diff cannot be computed for binary asset files ({filePath || 'active file'}).
         </p>
       </div>
@@ -183,9 +216,9 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
 
   if (!diff || parsed.hunks.length === 0) {
     return (
-      <div className={`p-8 text-center space-y-2 font-mono text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/20 rounded-lg border border-slate-200 dark:border-slate-800 ${className}`}>
-        <FileText className="w-8 h-8 mx-auto text-slate-400 dark:text-slate-600" />
-        <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">No Differences Detected</p>
+      <div className={`p-8 text-center space-y-2 font-mono text-xs text-kin-muted bg-kin-card rounded-lg border border-kin-border ${className}`}>
+        <FileText className="w-8 h-8 mx-auto text-kin-subtle" />
+        <p className="text-xs font-semibold text-kin-text">No Differences Detected</p>
         <p className="text-[11px]">Working tree matches HEAD or file is clean.</p>
       </div>
     );
@@ -195,13 +228,13 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
     <div
       role="region"
       aria-label={`Diff view for ${filePath || 'file'}`}
-      className={`flex flex-col bg-white dark:bg-[#060911] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden font-mono text-xs shadow-xs ${className}`}
+      className={`flex flex-col bg-kin-bg border border-kin-border rounded-lg overflow-hidden font-mono text-xs shadow-xs ${className}`}
     >
       {/* Diff Toolbar */}
-      <div className="flex flex-wrap items-center justify-between px-3 py-2 bg-slate-100 dark:bg-[#0c1322] border-b border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 gap-2">
+      <div className="flex flex-wrap items-center justify-between px-3 py-2 bg-kin-surface border-b border-kin-border text-kin-text gap-2">
         <div className="flex items-center space-x-2 min-w-0">
           <FileText className="w-4 h-4 text-blue-500 shrink-0" />
-          <span className="font-bold text-slate-800 dark:text-slate-200 truncate" title={filePath}>
+          <span className="font-bold text-kin-text truncate" title={filePath}>
             {filePath || 'Diff Viewer'}
           </span>
           <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-300 dark:border-emerald-800/40">
@@ -236,8 +269,8 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
           <button
             type="button"
             onClick={() => setWrapLines(!wrapLines)}
-            className={`p-1 rounded text-slate-500 hover:text-slate-800 dark:hover:text-white transition cursor-pointer ${
-              wrapLines ? 'bg-slate-200 dark:bg-slate-800 text-blue-600 dark:text-blue-400' : ''
+            className={`p-1 rounded text-kin-muted hover:text-kin-text transition cursor-pointer ${
+              wrapLines ? 'bg-kin-card text-blue-600 dark:text-blue-400' : ''
             }`}
             title="Toggle line wrapping"
           >
@@ -246,7 +279,7 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
           <button
             type="button"
             onClick={handleCopy}
-            className="p-1 rounded text-slate-500 hover:text-slate-800 dark:hover:text-white transition cursor-pointer"
+            className="p-1 rounded text-kin-muted hover:text-kin-text transition cursor-pointer"
             title="Copy raw unified diff to clipboard"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
@@ -258,24 +291,24 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
       <div className="overflow-x-auto overflow-y-auto max-h-[600px] select-text">
         <div className="min-w-full inline-block">
           {parsed.hunks.map((hunk, hIdx) => (
-            <div key={hIdx} className="border-b border-slate-200 dark:border-slate-800/60 last:border-b-0">
+            <div key={hIdx} className="border-b border-kin-border last:border-b-0">
               {/* Hunk Header */}
               <div className="px-3 py-1 bg-blue-50/80 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 font-bold border-y border-blue-200/50 dark:border-blue-900/30 text-[11px] flex items-center justify-between">
                 <span>{hunk.header}</span>
                 {hunk.heading && (
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-normal truncate max-w-xs">
+                  <span className="text-[10px] text-kin-muted font-normal truncate max-w-xs">
                     {hunk.heading}
                   </span>
                 )}
               </div>
 
               {/* Hunk Lines */}
-              <div className="divide-y divide-slate-100 dark:divide-slate-900/30">
+              <div className="divide-y divide-kin-borderSubtle">
                 {hunk.lines.map((line, lIdx) => {
                   const isAdd = line.type === 'add';
                   const isDel = line.type === 'delete';
 
-                  let rowBg = 'hover:bg-slate-50 dark:hover:bg-slate-900/40 text-slate-700 dark:text-slate-300';
+                  let rowBg = 'hover:bg-kin-cardHover text-kin-text';
                   let symbol = ' ';
                   let borderLeft = 'border-l-2 border-transparent';
 
@@ -295,17 +328,17 @@ export const UnifiedDiffViewer: React.FC<UnifiedDiffViewerProps> = ({
                       className={`flex items-start text-[11px] leading-5 font-mono ${rowBg} ${borderLeft} transition-colors`}
                     >
                       {/* Old Line Number */}
-                      <span className="w-10 text-right pr-2 text-slate-400 dark:text-slate-600 select-none shrink-0 font-mono text-[10px]">
+                      <span className="w-10 text-right pr-2 text-kin-subtle select-none shrink-0 font-mono text-[10px]">
                         {line.oldLineNumber !== undefined ? line.oldLineNumber : ''}
                       </span>
                       {/* New Line Number */}
-                      <span className="w-10 text-right pr-2 text-slate-400 dark:text-slate-600 select-none shrink-0 font-mono text-[10px] border-r border-slate-200 dark:border-slate-800">
+                      <span className="w-10 text-right pr-2 text-kin-subtle select-none shrink-0 font-mono text-[10px] border-r border-kin-border">
                         {line.newLineNumber !== undefined ? line.newLineNumber : ''}
                       </span>
                       {/* Operation Symbol (+/-/space) */}
                       <span
                         className={`w-5 text-center select-none shrink-0 font-bold ${
-                          isAdd ? 'text-emerald-600 dark:text-emerald-400' : isDel ? 'text-red-600 dark:text-red-400' : 'text-slate-400'
+                          isAdd ? 'text-emerald-600 dark:text-emerald-400' : isDel ? 'text-red-600 dark:text-red-400' : 'text-kin-subtle'
                         }`}
                       >
                         {symbol}

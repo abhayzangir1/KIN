@@ -17,7 +17,8 @@ import {
 } from '../domain/types.js';
 import * as path from 'node:path';
 import { CompactionSnapshot } from './context_compactor.js';
-import { RulesLoader } from './rules_loader.js';
+import { RulesLoader, sanitizeRuleContent } from './rules_loader.js';
+import { WorkspaceTrustManager } from '../policy/workspace_trust.js';
 
 export interface ToolDefinitionSchema {
   name: string;
@@ -279,27 +280,53 @@ export class ContextCompiler {
 
     const totalMemoryBudget = input.tokenBudget ? Math.floor(input.tokenBudget * 0.35) : 10000;
     const perTierBudget = Math.max(250, Math.floor(totalMemoryBudget / 3));
+    const enforceBudget = Boolean(input.tokenBudget);
 
     const formatMemoryList = (
       mems?: Array<{ key: string; type: string; value: unknown; updatedAt?: number }>,
       maxTierTokens: number = perTierBudget
-    ) => this.formatMemoryList(mems, maxTierTokens, Boolean(input.tokenBudget));
+    ) => this.formatMemoryList(mems, maxTierTokens, enforceBudget);
 
     const effectiveProjectMemories = (input.projectMemories && input.projectMemories.length > 0)
       ? input.projectMemories
       : (input.scopedMemories || []);
 
+    const departmentMems = input.assignedDepartmentMemories || (input as any).departmentMemories;
+    const nonEmptyDepts = Array.isArray(departmentMems)
+      ? departmentMems.filter((d) => d && Array.isArray(d.memories) && d.memories.length > 0)
+      : [];
+    const hasChannelMems = Boolean(input.channelMemories && input.channelMemories.length > 0);
+    const channelShare = enforceBudget && nonEmptyDepts.length > 0
+      ? Math.max(1, Math.floor(perTierBudget * 0.5))
+      : perTierBudget;
+    const channelText = formatMemoryList(input.channelMemories, channelShare);
+    const channelTokensUsed = hasChannelMems && channelText !== 'None recorded.' ? Math.ceil(channelText.length / 4) : 0;
+    let remainingTier2Tokens = enforceBudget ? Math.max(0, perTierBudget - channelTokensUsed) : perTierBudget;
+
     const tier2Sections: string[] = [
       `### TIER 2: CONVERSATION & CHANNEL-SCOPED CONTEXT:`,
-      `Channel Working Memory:\n${formatMemoryList(input.channelMemories)}`,
+      `Channel Working Memory:\n${channelText}`,
     ];
 
-    const departmentMems = input.assignedDepartmentMemories || (input as any).departmentMemories;
-    if (Array.isArray(departmentMems) && departmentMems.length > 0) {
-      for (const dept of departmentMems) {
-        if (dept.memories && dept.memories.length > 0) {
-          const deptName = dept.channelName ? (dept.channelName.startsWith('#') ? dept.channelName : `#${dept.channelName}`) : 'Department';
-          tier2Sections.push(`Other Assigned Department (${deptName}) Structured Memory:\n${formatMemoryList(dept.memories)}`);
+    if (nonEmptyDepts.length > 0) {
+      for (let idx = 0; idx < nonEmptyDepts.length; idx++) {
+        const dept = nonEmptyDepts[idx];
+        if (enforceBudget && remainingTier2Tokens <= 0) {
+          break;
+        }
+        const deptsLeft = nonEmptyDepts.length - idx;
+        const deptBudget = enforceBudget
+          ? Math.max(1, Math.floor(remainingTier2Tokens / deptsLeft))
+          : perTierBudget;
+        const deptFormatted = formatMemoryList(dept.memories, deptBudget);
+        const deptTokens = deptFormatted !== 'None recorded.' ? Math.ceil(deptFormatted.length / 4) : 0;
+        if (enforceBudget && deptTokens > remainingTier2Tokens && (hasChannelMems || idx > 0)) {
+          break;
+        }
+        const deptName = dept.channelName ? (dept.channelName.startsWith('#') ? dept.channelName : `#${dept.channelName}`) : 'Department';
+        tier2Sections.push(`Other Assigned Department (${deptName}) Structured Memory:\n${deptFormatted}`);
+        if (enforceBudget) {
+          remainingTier2Tokens = Math.max(0, remainingTier2Tokens - deptTokens);
         }
       }
     }
@@ -334,11 +361,36 @@ export class ContextCompiler {
 
     // Block 4: Dynamic Operational State, Rules, Hybrid Recall, Roster, Compaction Snapshot & Cross-Channel Memory
     const block4Parts: string[] = [];
-    const loadedRules = input.workspaceRules && input.workspaceRules.length > 0
-      ? [...input.workspaceRules]
-      : (input.project?.repoPath && input.project.repoPath !== '.' ? RulesLoader.loadRootRules(input.project.repoPath) : []);
+    const loadedRules: string[] = [];
+    const MAX_BLOCK4_RULES_CHARS = 16000;
+    let totalRulesChars = 0;
+    const pushRuleEntry = (entry: string): void => {
+      if (!entry || totalRulesChars >= MAX_BLOCK4_RULES_CHARS) return;
+      const remaining = MAX_BLOCK4_RULES_CHARS - totalRulesChars;
+      const bounded = entry.length > remaining ? entry.slice(0, remaining) : entry;
+      if (bounded.trim().length > 0) {
+        loadedRules.push(bounded);
+        totalRulesChars += bounded.length;
+      }
+    };
 
-    if (input.project?.repoPath && input.project.repoPath !== '.') {
+    const repoPath = input.project?.repoPath;
+    const isRepoTrustedForRules = Boolean(
+      repoPath && repoPath !== '.' && WorkspaceTrustManager.getInstance().isTrusted(repoPath)
+    );
+
+    if (input.workspaceRules && input.workspaceRules.length > 0) {
+      for (const r of input.workspaceRules) {
+        const sanitized = sanitizeRuleContent(String(r || ''), 6000);
+        if (sanitized) pushRuleEntry(sanitized);
+      }
+    } else if (isRepoTrustedForRules && repoPath) {
+      for (const r of RulesLoader.loadRootRules(repoPath)) {
+        pushRuleEntry(r);
+      }
+    }
+
+    if (isRepoTrustedForRules && repoPath) {
       const refPaths = new Set<string>();
       for (const f of input.referencedFiles || []) {
         if (f && typeof f === 'string') refPaths.add(f);
@@ -357,11 +409,15 @@ export class ContextCompiler {
       }
       const seenRuleFiles = new Set<string>();
       for (const refPath of refPaths) {
-        const matched = RulesLoader.loadMatchingPathRules(input.project.repoPath, refPath);
+        const matched = RulesLoader.loadMatchingPathRules(repoPath, refPath);
         for (const rule of matched) {
           if (!seenRuleFiles.has(rule.filePath)) {
             seenRuleFiles.add(rule.filePath);
-            loadedRules.push(`[${path.basename(rule.filePath)}]\n${rule.content}`);
+            const safeBasename = sanitizeRuleContent(path.basename(rule.filePath), 256).replace(/[\r\n]/g, ' ');
+            const safeContent = sanitizeRuleContent(rule.content, 3000);
+            if (safeContent) {
+              pushRuleEntry(`[${safeBasename}]\n${safeContent}`);
+            }
           }
         }
       }
@@ -444,18 +500,20 @@ export class ContextCompiler {
     let dynamicTrajectoryBlock = input.trajectoryMessages;
     if (input.tokenBudget && input.tokenBudget > 0) {
       const estimatedSystemTokens = Math.ceil(fullAssembled.length / 4);
-      const remainingTrajectoryTokens = Math.max(200, input.tokenBudget - estimatedSystemTokens);
+      const remainingTrajectoryTokens = Math.max(0, input.tokenBudget - estimatedSystemTokens);
 
       const packedMsgs: Message[] = [];
-      let trajectoryTokens = 0;
-      for (let i = input.trajectoryMessages.length - 1; i >= 0; i--) {
-        const msg = input.trajectoryMessages[i];
-        const msgTokens = Math.ceil((msg.content?.length || 0) / 4) + 10;
-        if (trajectoryTokens + msgTokens > remainingTrajectoryTokens && packedMsgs.length > 0) {
-          break;
+      if (remainingTrajectoryTokens > 0) {
+        let trajectoryTokens = 0;
+        for (let i = input.trajectoryMessages.length - 1; i >= 0; i--) {
+          const msg = input.trajectoryMessages[i];
+          const msgTokens = Math.ceil((msg.content?.length || 0) / 4) + 10;
+          if (trajectoryTokens + msgTokens > remainingTrajectoryTokens) {
+            break;
+          }
+          packedMsgs.unshift(msg);
+          trajectoryTokens += msgTokens;
         }
-        packedMsgs.unshift(msg);
-        trajectoryTokens += msgTokens;
       }
       dynamicTrajectoryBlock = packedMsgs;
     }

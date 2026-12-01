@@ -8,6 +8,8 @@ echo  Chats • Projects • Agent Workflows
 echo =====================================================================
 echo.
 
+cd /d "%~dp0"
+
 :: Parse argument: --dev for development Vite HMR server, default is production
 set "DEV_MODE=0"
 if "%1"=="--dev" set "DEV_MODE=1"
@@ -111,7 +113,7 @@ if "%DEV_MODE%"=="1" (
     echo  KIN is running! Press Ctrl+C in this terminal to shut down cleanly.
     echo =====================================================================
     echo.
-    start "" /B cmd /c "timeout /t 2 /nobreak >nul & set \"IPC_TOKEN=\" & (if defined KIN_DATA_DIR if exist \"%KIN_DATA_DIR%\ipc_auth.token\" set /p IPC_TOKEN=<\"%KIN_DATA_DIR%\ipc_auth.token\") & (if not defined IPC_TOKEN if defined APPDATA if exist \"%APPDATA%\kin\ipc_auth.token\" set /p IPC_TOKEN=<\"%APPDATA%\kin\ipc_auth.token\") & (if not defined IPC_TOKEN if exist \".kin\ipc_auth.token\" set /p IPC_TOKEN=<\".kin\ipc_auth.token\") & if defined IPC_TOKEN (start http://127.0.0.1:54321/?token=!IPC_TOKEN!) else (start http://127.0.0.1:54321)"
+    start "" /B powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Sleep -Seconds 2; $candidates = @(); if ($env:KIN_DATA_DIR) { $candidates += (Join-Path $env:KIN_DATA_DIR 'ipc_auth.token') }; if ($env:APPDATA) { $candidates += (Join-Path $env:APPDATA 'kin\ipc_auth.token'); $candidates += (Join-Path $env:APPDATA 'kin\.kin\ipc_auth.token') }; $candidates += '.kin\ipc_auth.token'; $tokFile = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1; $url = 'http://127.0.0.1:54321'; if ($tokFile) { $tok = (Get-Content $tokFile -Raw).Trim(); if ($tok) { $url = $url + '/?token=' + $tok } }; Start-Process $url"
     node core\dist\start_daemon.js
     exit /b %ERRORLEVEL%
 )

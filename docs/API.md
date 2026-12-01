@@ -72,6 +72,30 @@ Returns host dynamic memory, CPU utilization, and worker pool capacity.
 ### `GET /api/system/actions`
 Returns audit ledger entries recorded by the security sentinel.
 
+### `GET /api/system/health`
+Detailed system diagnostics covering Ollama availability, Chromium detection, Git availability, and database health.
+
+### `POST /api/system/optimize`
+Runs SQLite maintenance (`PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA optimize`).
+
+### `GET /api/system/backup`
+Streams an online SQLite `VACUUM INTO` snapshot download.
+
+### `POST /api/system/restore`
+Validates a streamed SQLite database upload (integrity & schema checks) and stages `.pending_restore` for restart; requires `x-kin-restore`, `x-kin-auth`, or `authorization`.
+
+### `POST /api/system/dialog/browse-folder`
+Opens the native host folder picker dialog and returns the selected directory path.
+
+### `POST /api/supervisor/recover`
+Triggers a manual supervisor scan for stale or interrupted agent runs.
+
+### `GET /api/exceptions` & `POST /api/exceptions/:id/resolve`
+Lists and resolves queued runtime exceptions.
+
+### `GET /api/artifacts`
+Queries persisted file-write, file-edit, and verification records from the `artifacts` table.
+
 ---
 
 ## 📁 2. Projects & Workspace Confinement
@@ -102,6 +126,30 @@ Reverts working tree modifications for a specified file path.
   { "path": "src/utils.ts" }
   ```
 
+### `DELETE /api/projects/:id`
+Deletes a registered project and its scoped metadata.
+
+### `GET /api/projects/:id/teamwork-preview` (alias `GET /api/teamwork-preview`)
+Returns project workforce pulse, active agents, models, and Ollama readiness.
+
+### `GET /api/projects/:id/analytics`
+Returns project-level execution, task, and agent analytics.
+
+### `GET /api/projects/:id/artifacts/file?path=<path>`
+Downloads or previews a project file after canonical `fs.realpathSync` boundary and denylist validation.
+
+### `POST /api/projects/:id/git/stage` & `POST /api/projects/:id/git/review`
+Stages a project-bounded file path or triggers an AI review of working tree changes.
+
+### `POST /api/channels/:id/worktree/undo` (and `/redo`, `/fork`)
+Reverts, restores, or forks the active git worktree branch for a channel.
+
+### `GET /api/projects/:id/trust` & `POST /api/projects/:id/trust`
+Inspects or approves SHA-256 Workspace Trust for repository-local `.kin/*` and `.kin-plugin/*` configs.
+
+### `DELETE /api/projects/:id/uploads/:uploadId` & `GET /api/projects/:id/uploads/:uploadId/download`
+Deletes or downloads a specific uploaded project attachment.
+
 ---
 
 ## 💬 3. Channels & Timeline Communication
@@ -117,7 +165,7 @@ Create a new departmental collaboration channel.
   ```
 
 ### `GET /api/channels/:id/messages`
-Retrieve timeline messages for a channel (supports `limit` and `before` pagination).
+Retrieve the latest timeline messages for a channel (up to 100 messages).
 
 ### `POST /api/channels/:id/messages`
 Post a message to a channel or direct message thread. Triggers agent activation if an agent is mentioned (`@AgentName`) or directly messaged.
@@ -128,16 +176,25 @@ Post a message to a channel or direct message thread. Triggers agent activation 
     "isSteer": false
   }
   ```
-- **Response `200`**:
+- **Response `201`**:
   ```json
   {
-    "id": "msg-1792216850",
-    "channelId": "chan-general",
-    "senderId": "user-operator",
-    "content": "...",
+    "message": {
+      "id": "msg-1792216850",
+      "channelId": "chan-general",
+      "senderId": "user-operator",
+      "content": "..."
+    },
+    "triggeredCount": 1,
     "routing": { "matchedAgentId": "agent-boss", "matchReason": "DIRECT_MENTION" }
   }
   ```
+
+### `GET /api/channels/:id` & `DELETE /api/channels/:id`
+Retrieve or delete a specific channel.
+
+### `GET /api/channels/:id/members`, `POST /api/channels/:id/members`, `DELETE /api/channels/:id/members/:agentId`
+List, enroll, or remove agent members on a channel.
 
 ### `GET /api/channels/:id/queue`
 Retrieve currently queued messages awaiting turn admission.
@@ -145,15 +202,15 @@ Retrieve currently queued messages awaiting turn admission.
 ### `POST /api/channels/:id/queue`
 Enqueue a message during an active agent loop turn without race conditions.
 
-### `DELETE /api/channels/:channelId/messages/:messageId`
-Delete a message from the channel timeline.
+### `DELETE /api/channels/:channelId/queue/:msgId`
+Remove a pending message from a channel's admission queue.
 
 ---
 
 ## 🤖 4. Autonomous Workforce & Agents
 
-### `GET /api/agents`
-List all active agent identities across the active project.
+### `GET /api/projects/:id/agents`
+List all active agent identities for the specified project.
 
 ### `POST /api/agents`
 Recruit a new specialist coworker into the workforce.
@@ -201,6 +258,18 @@ Fetch benchmark evaluation history for an agent.
 ### `POST /api/agents/:id/evaluate`
 Trigger an autonomous benchmark evaluation evaluating tool accuracy and reasoning.
 
+### `PATCH /api/agents/:id`
+Directly update an agent's model, contract, or capability set.
+
+### `GET /api/agents/:id/analytics`
+Retrieve per-agent run and evaluation analytics.
+
+### `GET /api/runs/active`
+List currently executing or paused active agent runs.
+
+### `POST /api/runs/:runId/pause`, `POST /api/runs/:runId/resume`, `POST /api/runs/:runId/abort`
+Pause, resume, or abort a specific agent run.
+
 ---
 
 ## 🧠 5. Model Gateway & Provider Credentials
@@ -210,7 +279,7 @@ Retrieve the dynamic model catalog combining local Ollama models and discovered 
 - **Query Parameters**:
   - `freeOnly=true`: Filter exclusively to verified unmetered and free-tier models.
 
-### `GET /api/models/readiness`
+### `GET /api/models/readiness` (alias `GET /api/system/models/readiness`)
 Inspect provider configuration and validation states:
 ```json
 {
@@ -232,11 +301,17 @@ Trigger live model discovery against a configured provider using API credentials
   ```
 
 ### `POST /api/models/custom`
-Register a user-defined model ID.
+Register a user-defined model ID (with optional `name`, `contextWindow`, `baseUrl`, and `apiKey` fields).
 - **Request Body**:
   ```json
   { "modelId": "custom/my-fine-tune:7b", "provider": "custom" }
   ```
+
+### `POST /api/system/ollama/start` & `POST /api/system/ollama/pull`
+Start the local Ollama service or pull a model tag (`{ "model": "..." }`, validated with regex and loopback/SSRF guards).
+
+### `POST /api/models/verify-key`
+Validate a provider API key and optional base URL (`{ "provider": "...", "apiKey"?: "...", "baseUrl"?: "..." }`).
 
 ### `POST /api/system/model/invoke`
 Direct test invocation probe verifying model responsiveness and latency.
@@ -254,18 +329,37 @@ Store or update an encrypted provider API key.
 ### `DELETE /api/settings/credentials/:id`
 Revoke and purge a credential from the vault.
 
+### `PUT /api/settings/credentials/:id`
+Update an existing encrypted provider credential record.
+
+### `GET /api/settings/credentials/scan-host` (alias `GET /api/credentials/scan-host`)
+Scan supported host environment variables and local provider configurations for importable credentials.
+
+### `POST /api/settings/credentials/import-discovered` (alias `POST /api/credentials/import-discovered`)
+Import selected discovered host credentials into the encrypted vault.
+
+### `GET /api/settings/egress` & `POST /api/settings/egress`
+Inspect or update the `EgressConsentPolicy` (`masterEgressEnabled` and per-category cloud egress consent).
+
+### `POST /api/oauth/github/device`, `POST /api/oauth/github/device/poll`, `POST /api/oauth/mcp/discover`, `POST /api/oauth/authorize/:provider`, `GET /api/oauth/callback`
+OAuth device-flow, MCP OAuth discovery, provider authorization initiation, and browser redirect callback handling (gated by `EgressConsentPolicy`).
+
 ---
 
 ## 🛡️ 6. Autonomy & Action Gates
 
-### `PATCH /api/workspace/autonomy`
+### `PATCH /api/workspace/autonomy` (also `POST`)
 Set global autonomy policy:
 - `AUTO`: Low and medium-risk tools execute autonomously; high-risk tools require operator approval.
 - `ALWAYS_ASK`: All write, execute, or network operations prompt for approval.
 - `FULL_ACCESS`: All verified tools execute without manual approval gates.
+- `READ_ONLY`: Restricts workspace execution to read-only inspection operations.
 
 ### `GET /api/approvals`
 List pending action approvals.
+
+### `POST /api/approvals`
+Create a new approval request record.
 
 ### `POST /api/approvals/:id/resolve`
 Approve or reject a gated tool invocation using atomic Compare-And-Swap (CAS) resolution.
@@ -355,7 +449,13 @@ Create a task node in the goal's Directed Acyclic Graph (DAG) with prerequisite 
 Update task DAG prerequisites (`{ "dependsOnTaskIds": ["task-1"] }`).
 
 ### `PATCH /api/tasks/:id/status`
-Update task progress (`backlog`, `ready`, `running`, `completed`, `failed`, `blocked`) and handle operator verification sign-off.
+Update task progress (`backlog`, `ready`, `running`, `completed`, `failed`, `blocked`) and handle operator verification sign-off. Transitioning to `completed` requires an IPC auth token along with `evidenceId` or an HMAC `operatorSignoff`.
+
+### `GET /api/goals`, `GET /api/goals/:id`, `PATCH /api/goals/:id`, `DELETE /api/goals/:id`
+List, inspect, update, or delete goals across/within projects.
+
+### `GET /api/tasks` & `DELETE /api/tasks/:id`
+List or delete tasks.
 
 ### `GET /api/projects/:id/decisions`
 List Architectural Decision Records (ADRs).
@@ -365,6 +465,9 @@ Submit a new architectural proposal.
 
 ### `PATCH /api/decisions/:id/status`
 Update decision status (`proposed`, `authoritative`, `superseded`, `rejected`).
+
+### `GET /api/decisions`, `POST /api/decisions`, `DELETE /api/decisions/:id`, `POST /api/decisions/grill-me-answers`
+Query, create, delete Architectural Decision Records, or submit interactive `/grill-me` questionnaire selections.
 
 ---
 
@@ -427,6 +530,15 @@ Immediately trigger a scheduled routine out-of-band.
 ### `DELETE /api/schedules/:id`
 Cancel and remove a schedule.
 
+### `POST /api/schedules/:id/retry` (alias `POST /api/automations/:id/retry`)
+Reset failure state and retry a failed schedule immediately.
+
+### `GET /api/schedules/:id/attempts` (alias `GET /api/automations/:id/attempts`)
+Retrieve execution attempt history (`event_journal` entries) for a schedule.
+
+### `GET /api/projects/:id/routines`, `POST /api/projects/:id/routines`, `DELETE /api/routines/:id`
+List, create, or delete project routines.
+
 ---
 
 ## 🖥️ 9. Desktop & Browser Control
@@ -469,20 +581,11 @@ Extract interactive DOM elements, Set-of-Mark bounding boxes, CDP Accessibility 
 ### `POST /api/browser/screenshot`
 Capture screenshot of current browser web page.
 
-### `POST /api/channels/:id/worktree/undo` (and `/redo`, `/fork`)
-Revert, restore, or fork the active git worktree branch for a channel.
+### `POST /api/browser/close`
+Close the active Puppeteer browser session.
 
-### `GET /api/projects/:id/trust` & `POST /api/projects/:id/trust`
-Inspect or approve SHA-256 Workspace Trust for repository-local `.kin/*` and `.kin-plugin/*` configs.
-
-### `GET /api/exceptions` & `POST /api/exceptions/:id/resolve`
-List and resolve queued runtime exceptions.
-
-### `GET /api/artifacts`
-List persisted file-write, file-edit, and verification artifacts.
-
-### `GET /api/mcp/registry`, `/api/mcp/apps/read`, `/api/mcp/elicitations`
-Search the Official MCP Registry, fetch `ui://` MCP App HTML resources, and list/respond to pending MCP elicitation requests.
+### `POST /api/system/windows/focus` & `POST /api/system/windows/close`
+Focus or close a top-level desktop GUI window.
 
 ---
 
@@ -509,6 +612,9 @@ Failover an interrupted or quota-paused run to local unmetered Ollama and update
 
 ### `POST /api/system/recovery/discard`
 Discard interrupted run checkpoints.
+
+### `POST /api/system/recovery/clear-quota`
+Clear active quota-pause state after rate-limit cooldown or provider switch.
 
 ---
 
@@ -680,3 +786,38 @@ Record a verified cross-task adaptation or domain lesson into the Harness² impr
     "id": { "id": "imp-uuid-1", "domain": "sqlite_concurrency", "componentType": "tool" }
   }
   ```
+
+---
+
+## 📚 14. Skills, Learning & Memory
+
+### `GET /api/skills`, `POST /api/skills`, `PATCH`/`PUT /api/skills/:id`, `DELETE /api/skills/:id`
+List, register, update, or delete procedural skills.
+
+### `POST /api/skills/import`, `GET /api/skills/:id/export`, `GET /api/skills/export-all`
+Import skill bundles or export individual/all skills.
+
+### `GET /api/skills/:id/versions` & `POST /api/skills/:id/rollback`
+List version history and rollback a skill to an earlier revision.
+
+### `GET /api/skills/experiences` & `POST /api/skills/experiences` (alias `/api/learning/experiences`)
+List or record skill execution experiences.
+
+### `GET /api/learning/candidates`, `POST /api/learning/harvest`, `POST /api/learning/candidates/:id/validate`, `GET /api/learning/metrics`
+Manage harvested learning candidates, trigger lesson harvesting, validate candidates, and query learning metrics.
+
+### `GET /api/memories`, `POST /api/memories`, `DELETE /api/memories/:id`
+Query, store, or delete scoped memories across the 7 memory scopes.
+
+---
+
+## 🔌 15. MCP Connectors & Elicitations (`mcp_controller.ts`)
+
+### `GET /api/mcp/tools`, `GET /api/mcp/servers`, `POST /api/mcp/reload`
+List discovered MCP tools, active MCP servers, or hot-reload configured MCP servers.
+
+### `GET /api/mcp/connectors`, `GET /api/mcp/connectors/:name`, `POST /api/mcp/connectors/save` (alias `/api/mcp/connectors`), `POST /api/mcp/connectors/toggle`, `DELETE /api/mcp/connectors/:name` (alias `POST /api/mcp/connectors/delete`), `POST /api/mcp/connectors/test` (alias `/api/mcp/test`)
+List, inspect, save, enable/disable, delete, or connection-test MCP connectors.
+
+### `GET /api/mcp/registry`, `GET /api/mcp/apps/read`, `GET /api/mcp/elicitations`, `POST /api/mcp/elicitation/:id/respond`
+Search the Official MCP Registry (gated by `EgressConsentPolicy`), fetch `ui://` MCP App HTML resources, and list or respond to pending MCP elicitation requests.

@@ -74,10 +74,14 @@ export const HeaderBar: React.FC = () => {
 
   const handleCopyPath = () => {
     const path = activeProject?.repoPath || '';
-    if (!path) return;
-    navigator.clipboard.writeText(path);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (!path || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(path)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   };
 
   return (

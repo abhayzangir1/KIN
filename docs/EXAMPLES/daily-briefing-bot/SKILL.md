@@ -21,7 +21,7 @@ parameters: {"interval": "0 9 * * *", "includeHealth": true}
 
 # Daily Briefing Bot Skill
 
-> Example only. The included implementation returns canned values such as two active goals, five pending tasks, and “All services operational.” It does not collect live workspace or health data.
+> Example only. The included implementation (`implementation.ts`) returns a scaffold payload (`activeGoalsCount: 0`, `pendingTasksCount: 0`, `systemStatus: 'scaffold'`, `isSampleScaffold: true`). It does not collect live workspace or health data.
 
 Describes a possible workflow for compiling a workspace briefing. The included handler returns scaffold output and does not query or post live workspace data.
 

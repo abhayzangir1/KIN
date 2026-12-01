@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useKinStore } from '../store/kinStore.js';
 import {
   Clock,
@@ -47,6 +47,22 @@ export const AutomationsModal: React.FC = () => {
   const [targetChannelId, setTargetChannelId] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleFeedbackClear = (ms: number, afterClear?: () => void) => {
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setActionFeedback(null);
+      afterClear?.();
+    }, ms);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
 
   // Keep now updated every second for real-time countdowns
   useEffect(() => {
@@ -95,7 +111,7 @@ export const AutomationsModal: React.FC = () => {
     }
     setActiveTab('create');
     setActionFeedback(`Loaded ${bp.title}: Directive loaded into composer.`);
-    setTimeout(() => setActionFeedback(null), 3000);
+    scheduleFeedbackClear(3000);
   };
 
   const handleCreateSchedule = async (e: React.FormEvent) => {
@@ -122,10 +138,7 @@ export const AutomationsModal: React.FC = () => {
     if (res.success) {
       setActionFeedback('Automation created and armed successfully!');
       setPrompt('');
-      setTimeout(() => {
-        setActionFeedback(null);
-        setActiveTab('active');
-      }, 1200);
+      scheduleFeedbackClear(1200, () => setActiveTab('active'));
     } else {
       setActionFeedback(`Error: ${res.error || 'Failed to create automation'}`);
     }
@@ -139,7 +152,7 @@ export const AutomationsModal: React.FC = () => {
     } else {
       setActionFeedback(`Trigger error: ${res.error}`);
     }
-    setTimeout(() => setActionFeedback(null), 2500);
+    scheduleFeedbackClear(2500);
   };
 
   const openFullWorkspace = () => {

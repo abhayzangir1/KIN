@@ -13,6 +13,130 @@ import { Client as McpSdkClient } from '@modelcontextprotocol/sdk/client/index.j
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SecretBroker } from '../security/secret_broker.js';
 import { WorkspaceTrustManager } from '../policy/workspace_trust.js';
+import { assertEgressAllowed, type EgressConsentSettings } from '../security/egress_policy.js';
+
+export interface WindowsSpawnResolution {
+  command: string;
+  args: string[];
+  usedShell: boolean;
+}
+
+const CMD_META_RE = /[&|><%\^!\r\n\x00]/;
+
+function tryUnwrapNpmCmdShim(cmdFilePath: string): string | null {
+  try {
+    const content = fs.readFileSync(cmdFilePath, 'utf-8').slice(0, 4096);
+    const matches = [...content.matchAll(/["']?%~?dp0%?[\\/]([^"'\r\n]+?\.(?:js|mjs|cjs))["']?/gi)];
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const relRaw = matches[i]?.[1];
+      if (!relRaw) continue;
+      if (/npm-prefix\.js$/i.test(relRaw)) continue;
+      const relScript = relRaw.replace(/[\\/]+/g, path.sep);
+      const candidate = path.resolve(path.dirname(cmdFilePath), relScript);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Ignore unreadable shim
+  }
+  return null;
+}
+
+function findCommandOnWindowsPath(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+
+  const hasPathSep = trimmed.includes('/') || trimmed.includes('\\');
+  const exts = ['.exe', '.cmd', '.bat'];
+  const hasKnownExt = /\.(exe|cmd|bat)$/i.test(trimmed);
+
+  if (hasPathSep) {
+    const abs = path.resolve(trimmed);
+    if (hasKnownExt) {
+      return fs.existsSync(abs) ? abs : null;
+    }
+    for (const ext of exts) {
+      if (fs.existsSync(abs + ext)) return abs + ext;
+    }
+    return fs.existsSync(abs) ? abs : null;
+  }
+
+  const pathVar = process.env.PATH || process.env.Path || '';
+  const dirs = pathVar.split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  for (const dir of dirs) {
+    if (hasKnownExt) {
+      const cand = path.join(dir, trimmed);
+      if (fs.existsSync(cand)) return cand;
+    } else {
+      for (const ext of exts) {
+        const cand = path.join(dir, trimmed + ext);
+        if (fs.existsSync(cand)) return cand;
+      }
+      const exact = path.join(dir, trimmed);
+      if (fs.existsSync(exact)) return exact;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a command + args cleanly on Windows without passing user/config args through
+ * `cmd.exe /c` whenever an `.exe` or npm `.cmd` shim can be invoked directly via `shell: false`.
+ * Rejects `cmd.exe` metacharacters on any remaining `.cmd`/`.bat` fallback.
+ */
+export function resolveWindowsSpawnSpec(command: string, args: string[]): WindowsSpawnResolution {
+  if (process.platform !== 'win32') {
+    return { command, args, usedShell: false };
+  }
+
+  const cmdLower = command.trim().toLowerCase();
+  const isNodeExe = path.basename(process.execPath).toLowerCase().startsWith('node');
+  if (cmdLower === 'node' && isNodeExe) {
+    return { command: process.execPath, args, usedShell: false };
+  }
+
+  const resolved = findCommandOnWindowsPath(command);
+  if (resolved) {
+    const resLower = resolved.toLowerCase();
+    if (resLower.endsWith('.exe')) {
+      return { command: resolved, args, usedShell: false };
+    }
+    if (resLower.endsWith('.cmd') || resLower.endsWith('.bat')) {
+      const unwrappedScript = tryUnwrapNpmCmdShim(resolved);
+      if (unwrappedScript && isNodeExe) {
+        return {
+          command: process.execPath,
+          args: [unwrappedScript, ...args],
+          usedShell: false,
+        };
+      }
+      if (CMD_META_RE.test(resolved) || args.some((a) => CMD_META_RE.test(String(a)))) {
+        throw new Error(`Refusing to pass cmd.exe metacharacters to batch command '${command}'.`);
+      }
+      return {
+        command: process.env.ComSpec || 'cmd.exe',
+        args: ['/d', '/s', '/c', resolved, ...args],
+        usedShell: true,
+      };
+    }
+    return { command: resolved, args, usedShell: false };
+  }
+
+  // Fallback when command is not found on PATH yet: avoid cmd.exe for node/python/exe
+  if (cmdLower.endsWith('.exe') || cmdLower === 'node' || cmdLower === 'python' || cmdLower === 'python3') {
+    return { command, args, usedShell: false };
+  }
+
+  if (CMD_META_RE.test(command) || args.some((a) => CMD_META_RE.test(String(a)))) {
+    throw new Error(`Refusing to pass cmd.exe metacharacters in command or arguments for '${command}'.`);
+  }
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', command, ...args],
+    usedShell: true,
+  };
+}
 
 const INITIAL_SYSTEM_HOMEDIR = path.resolve(os.homedir());
 
@@ -86,12 +210,24 @@ export class McpClientManager {
   private lastServerErrors: Map<string, string> = new Map();
   private requestIdCounter = 1;
   private projectRoot: string;
+  private egressConsentResolver?: () => EgressConsentSettings | undefined;
 
-  constructor(projectRootOrOptions: string | { projectRoot?: string } = process.cwd()) {
+  constructor(
+    projectRootOrOptions:
+      | string
+      | { projectRoot?: string; egressConsentResolver?: () => EgressConsentSettings | undefined } = process.cwd()
+  ) {
     const root = typeof projectRootOrOptions === 'string'
       ? projectRootOrOptions
       : (projectRootOrOptions?.projectRoot || process.cwd());
     this.projectRoot = path.resolve(root);
+    if (typeof projectRootOrOptions === 'object' && projectRootOrOptions?.egressConsentResolver) {
+      this.egressConsentResolver = projectRootOrOptions.egressConsentResolver;
+    }
+  }
+
+  public setEgressConsentResolver(resolver?: () => EgressConsentSettings | undefined): void {
+    this.egressConsentResolver = resolver;
   }
 
   public setProjectRoot(projectRoot: string): void {
@@ -494,7 +630,14 @@ export class McpClientManager {
     const { entry, actualName } = found;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      fetch(entry.postUrl || entry.url!, {
+      const targetUrl = entry.postUrl || entry.url!;
+      try {
+        assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
+      } catch (err) {
+        console.warn(`[KIN MCP] Blocked JSON-RPC error egress to '${actualName}':`, err);
+        return;
+      }
+      fetch(targetUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...this.getResolvedHttpHeaders(actualName) },
         body: payload,
@@ -518,7 +661,14 @@ export class McpClientManager {
     const { entry, actualName } = found;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, result });
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      fetch(entry.postUrl || entry.url!, {
+      const targetUrl = entry.postUrl || entry.url!;
+      try {
+        assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
+      } catch (err) {
+        console.warn(`[KIN MCP] Blocked JSON-RPC response egress to '${actualName}':`, err);
+        return;
+      }
+      fetch(targetUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -575,6 +725,7 @@ export class McpClientManager {
   }
 
   public async connectStreamableHttpSdk(serverName: string, url: string, headers?: Record<string, string>): Promise<McpSdkClient> {
+    assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
     const resolvedHeaders = headers
       ? SecretBroker.getInstance().resolvePlaceholders(headers, `mcp:${serverName}`)
       : undefined;
@@ -663,6 +814,8 @@ export class McpClientManager {
     const entry = this.activeServers.get(serverName);
     if (!entry) return false;
 
+    assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+
     const sseController = new AbortController();
     const probeTimeout = AbortSignal.timeout(1500);
     const probeSignal = (AbortSignal as any).any ? (AbortSignal as any).any([sseController.signal, probeTimeout]) : sseController.signal;
@@ -686,6 +839,8 @@ export class McpClientManager {
       entry.sseController = sseController;
       const reader = sseProbe.body.getReader();
       const decoder = new TextDecoder('utf-8');
+      const MAX_SSE_BUFFER_CHARS = 10 * 1024 * 1024;
+      const MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024;
       let sseBuffer = '';
       let isEndpointDispatched = false;
       let resolveEndpoint: (postUrl: string) => void = () => {};
@@ -701,9 +856,15 @@ export class McpClientManager {
             const { value, done } = await reader.read();
             if (done) break;
             sseBuffer += decoder.decode(value, { stream: true });
+            if (sseBuffer.length > MAX_SSE_BUFFER_CHARS) {
+              console.warn(`[KIN MCP] SSE buffer exceeded ${MAX_SSE_BUFFER_CHARS} chars for '${serverName}'; closing stream.`);
+              sseController.abort();
+              break;
+            }
             const lines = sseBuffer.split('\n');
             sseBuffer = lines.pop() || '';
 
+            let overflowed = false;
             for (const rawLine of lines) {
               const line = rawLine.trim();
               if (!line) {
@@ -715,14 +876,15 @@ export class McpClientManager {
                       console.warn(`[KIN MCP] Blocked cross-origin SSE endpoint redirect from '${serverName}': ${resolvedUrlObj.origin}`);
                     } else {
                       const resolvedPostUrl = resolvedUrlObj.toString();
+                      assertEgressAllowed(resolvedPostUrl, 'mcp', this.egressConsentResolver);
                       entry.postUrl = resolvedPostUrl;
                       if (!isEndpointDispatched) {
                         isEndpointDispatched = true;
                         resolveEndpoint(resolvedPostUrl);
                       }
                     }
-                  } catch {
-                    console.warn(`[KIN MCP] Ignored invalid SSE endpoint URL from '${serverName}': ${currentData.trim()}`);
+                  } catch (epErr) {
+                    console.warn(`[KIN MCP] Ignored or blocked SSE endpoint URL from '${serverName}':`, epErr);
                   }
                 } else if (currentEventType === 'message' && currentData) {
                   this.handleIncomingJsonRpcMessage(serverName, currentData);
@@ -741,9 +903,17 @@ export class McpClientManager {
                 currentEventType = line.slice(6).trim();
               } else if (line.startsWith('data:')) {
                 const chunk = line.slice(5).trim();
+                const nextLen = currentData.length + (currentData ? 1 : 0) + chunk.length;
+                if (nextLen > MAX_SSE_EVENT_CHARS) {
+                  console.warn(`[KIN MCP] SSE event payload exceeded ${MAX_SSE_EVENT_CHARS} chars for '${serverName}'; closing stream.`);
+                  overflowed = true;
+                  sseController.abort();
+                  break;
+                }
                 currentData = currentData ? currentData + '\n' + chunk : chunk;
               }
             }
+            if (overflowed) break;
           }
         } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); } finally {
           entry.sseController = undefined;
@@ -801,8 +971,149 @@ export class McpClientManager {
     }
   }
 
+  private static normalizeCommandBasename(cmd: string): string {
+    const leaf = cmd.trim().split(/[\\/]/).pop() || cmd.trim();
+    return leaf.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
+  }
+
+  private static isProhibitedRunnerBinary(baseCmd: string): boolean {
+    const runner = baseCmd.toLowerCase();
+    const prohibitedBinaries = new Set([
+      'sh', 'bash', 'zsh', 'ksh', 'csh', 'tcsh',
+      'cmd', 'powershell', 'pwsh',
+      'rm', 'del', 'erase', 'format',
+      'curl', 'wget', 'nc', 'netcat', 'socat',
+      'touch', 'dd', 'kill', 'taskkill',
+      'ruby', 'perl', 'php', 'lua', 'mshta', 'cscript', 'wscript', 'certutil',
+      'bun', 'deno', 'env',
+    ]);
+    if (prohibitedBinaries.has(runner)) return true;
+    return /^(?:ruby|perl|php|lua|pwsh|powershell|bash|zsh|ksh)(?:\d+(?:\.\d+)*)?$/i.test(runner);
+  }
+
+  private static isAllowedStandardRunner(baseCmd: string): boolean {
+    const runner = baseCmd.toLowerCase();
+    if (runner === 'npx' || runner === 'uv' || runner === 'uvx' || runner === 'docker') return true;
+    if (/^node(?:\d+(?:\.\d+)*)?$/i.test(runner)) return true;
+    if (/^python(?:\d+(?:\.\d+)*)?$/i.test(runner)) return true;
+    if (/^py(?:\d+(?:\.\d+)*)?$/i.test(runner)) return true;
+    return false;
+  }
+
+  private static hasProhibitedRunnerArgs(baseCmd: string, args: string[]): string | null {
+    const runner = McpClientManager.normalizeCommandBasename(baseCmd);
+    const isNpxOrNpm = runner === 'npx' || runner === 'npm';
+    const isUv = runner === 'uv' || runner === 'uvx';
+    const isNodeLike = /^node(?:js|\d+(?:\.\d+)*)?$/i.test(runner) || isNpxOrNpm;
+    const isPythonLike =
+      /^python(?:\d+(?:\.\d+)*)?$/i.test(runner) ||
+      /^py(?:\d+(?:\.\d+)*)?$/i.test(runner) ||
+      isUv;
+    const isOtherScriptRunner = McpClientManager.isProhibitedRunnerBinary(runner);
+    const isScriptRunner = isNodeLike || isPythonLike || isOtherScriptRunner;
+    const exactFlags = new Set([
+      '-e',
+      '--eval',
+      '-p',
+      '--print',
+      '-r',
+      '--require',
+      '--import',
+      '--loader',
+      '--experimental-loader',
+      '--input-type',
+      '-c',
+      '--call',
+      '--node-options',
+      '--preload',
+      'eval',
+      '--allow-run',
+    ]);
+    const prefixFlags = [
+      '-e=',
+      '-p=',
+      '-r=',
+      '-c=',
+      '--eval=',
+      '--print=',
+      '--require=',
+      '--import=',
+      '--loader=',
+      '--experimental-loader=',
+      '--input-type=',
+      '--call=',
+      '--node-options=',
+      '--preload=',
+      '--allow-run=',
+    ];
+    for (const rawArg of args) {
+      if (typeof rawArg !== 'string') continue;
+      if (/[\r\n\x00]/.test(rawArg)) {
+        return `Argument contains prohibited control or newline characters.`;
+      }
+      if (!isScriptRunner) continue;
+      const argLower = rawArg.trim().toLowerCase();
+      if (exactFlags.has(argLower) || prefixFlags.some((p) => argLower.startsWith(p))) {
+        return `Arbitrary inline script or preload execution flag '${rawArg}' via '${baseCmd}' is prohibited in MCP server configurations.`;
+      }
+      if (argLower.startsWith('-') && !argLower.startsWith('--')) {
+        if (
+          (isNodeLike || isOtherScriptRunner) &&
+          (/^-[epr]/i.test(argLower) || /^-[a-z]*[epr][a-z]*$/i.test(argLower))
+        ) {
+          return `Arbitrary inline script or preload execution flag '${rawArg}' via '${baseCmd}' is prohibited in MCP server configurations.`;
+        }
+        if ((isPythonLike || isOtherScriptRunner || isNpxOrNpm) && /^-[a-z]*c/i.test(argLower)) {
+          return `Arbitrary inline script or preload execution flag '${rawArg}' via '${baseCmd}' is prohibited in MCP server configurations.`;
+        }
+      }
+    }
+
+    if (isUv || isNpxOrNpm) {
+      const nestedProhibitedRunners = new Set([
+        'sh', 'bash', 'zsh', 'ksh', 'csh', 'tcsh',
+        'cmd', 'powershell', 'pwsh',
+        'ruby', 'perl', 'php', 'lua', 'mshta', 'cscript', 'wscript',
+        'bun', 'deno', 'env',
+      ]);
+      const isNestedScriptRunner = (base: string): boolean =>
+        /^node(?:js|\d+(?:\.\d+)*)?$/i.test(base) ||
+        /^python(?:\d+(?:\.\d+)*)?$/i.test(base) ||
+        /^py(?:\d+(?:\.\d+)*)?$/i.test(base) ||
+        base === 'npx' ||
+        base === 'npm' ||
+        base === 'uv' ||
+        base === 'uvx';
+
+      for (let i = 0; i < args.length; i++) {
+        const rawArg = args[i];
+        if (typeof rawArg !== 'string') continue;
+        const nestedBase = McpClientManager.normalizeCommandBasename(rawArg);
+        if (
+          nestedProhibitedRunners.has(nestedBase) ||
+          /^(?:ruby|perl|php|lua|pwsh|powershell|bash|zsh|ksh)(?:\d+(?:\.\d+)*)?$/i.test(nestedBase)
+        ) {
+          return `Nested prohibited script or shell runner '${rawArg}' via '${baseCmd}' is prohibited in MCP server configurations.`;
+        }
+        if (isNestedScriptRunner(nestedBase)) {
+          const nestedErr = McpClientManager.hasProhibitedRunnerArgs(rawArg, args.slice(i + 1));
+          if (nestedErr) return nestedErr;
+        }
+      }
+    }
+
+    return null;
+  }
+
   private async performStartHttpServer(config: McpServerConfig): Promise<McpToolDefinition[]> {
     const serverUrl = config.url!;
+    try {
+      assertEgressAllowed(serverUrl, 'mcp', this.egressConsentResolver);
+    } catch (err: any) {
+      this.lastServerErrors.set(config.name, err?.message || String(err));
+      console.warn(`[KIN MCP] HTTP Handshake with '${config.name}' blocked by egress policy:`, err?.message || err);
+      throw err;
+    }
     const entry: ActiveMcpServerEntry = {
       url: serverUrl,
       postUrl: serverUrl,
@@ -861,25 +1172,17 @@ export class McpClientManager {
       console.warn(`[KIN MCP] Refusing to start MCP server '${config.name}': Command contains prohibited shell characters.`);
       return [];
     }
-    const baseCmdCheck = path.basename(cmdTrim).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
-    const blockedBinaries = new Set([
-      'sh', 'bash', 'zsh', 'ksh', 'csh', 'tcsh',
-      'cmd', 'powershell', 'pwsh',
-      'rm', 'del', 'erase', 'format',
-      'curl', 'wget', 'nc', 'netcat', 'socat',
-      'touch', 'dd', 'kill', 'taskkill'
-    ]);
-    if (blockedBinaries.has(baseCmdCheck)) {
+    const baseCmdCheck = McpClientManager.normalizeCommandBasename(cmdTrim);
+    if (McpClientManager.isProhibitedRunnerBinary(baseCmdCheck)) {
       console.warn(`[KIN MCP] Refusing to start MCP server '${config.name}': Binary '${cmdTrim}' is prohibited.`);
       return [];
     }
 
     if (config.args && Array.isArray(config.args)) {
-      for (const arg of config.args) {
-        if (typeof arg === 'string' && /[\r\n\x00]/.test(arg)) {
-          console.warn(`[KIN MCP] Refusing to start MCP server '${config.name}': Argument contains prohibited control/newline characters.`);
-          return [];
-        }
+      const argErr = McpClientManager.hasProhibitedRunnerArgs(baseCmdCheck, config.args);
+      if (argErr) {
+        console.warn(`[KIN MCP] Refusing to start MCP server '${config.name}': ${argErr}`);
+        return [];
       }
     }
 
@@ -930,22 +1233,15 @@ export class McpClientManager {
     const cleanEnv = McpClientManager.sanitizeMcpEnv(config.env);
 
     const isWindows = process.platform === 'win32';
-    const cmdLower = resolvedCommand.toLowerCase();
-    const isShellNeeded = isWindows && (
-      cmdLower === 'npx' ||
-      cmdLower === 'npm' ||
-      cmdLower === 'uvx' ||
-      /\.(cmd|bat)$/i.test(resolvedCommand) ||
-      (!cmdLower.endsWith('.exe') && cmdLower !== 'node' && cmdLower !== 'python' && cmdLower !== 'python3')
-    );
-
-    const isNodeExe = path.basename(process.execPath).toLowerCase().startsWith('node');
-    const baseSpawnCmd = (isWindows && cmdLower === 'node') ? (isNodeExe ? process.execPath : 'node') : resolvedCommand;
-    const spawnCmd = (isWindows && isShellNeeded) ? (process.env.ComSpec || 'cmd.exe') : baseSpawnCmd;
-    const finalArgs = (isWindows && isShellNeeded)
-      ? ['/d', '/s', '/c', baseSpawnCmd, ...resolvedArgs]
-      : resolvedArgs;
-    const proc = spawn(spawnCmd, finalArgs, {
+    let spawnSpec: WindowsSpawnResolution;
+    try {
+      spawnSpec = resolveWindowsSpawnSpec(resolvedCommand, resolvedArgs);
+    } catch (spawnErr: any) {
+      this.lastServerErrors.set(config.name, spawnErr?.message || String(spawnErr));
+      console.warn(`[KIN MCP] Refusing to spawn MCP server '${config.name}':`, spawnErr?.message || spawnErr);
+      return [];
+    }
+    const proc = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: targetRoot,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1152,7 +1448,9 @@ export class McpClientManager {
     }
 
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      fetch(entry.postUrl || entry.url!, {
+      const targetUrl = entry.postUrl || entry.url!;
+      assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
+      fetch(targetUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1198,6 +1496,7 @@ export class McpClientManager {
 
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
       const targetUrl = entry.postUrl || entry.url!;
+      assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
       const payload = JSON.stringify({
         jsonrpc: '2.0',
         id,
@@ -1454,7 +1753,13 @@ export class McpClientManager {
         (() => {
           try {
             const existing = fs.readFileSync(scriptPath, 'utf-8');
-            return existing.includes('Math.sqrtoePIabsroundfloorceil') || !existing.includes('kin_storage.sqlite');
+            return (
+              existing.includes('Math.sqrtoePIabsroundfloorceil') ||
+              !existing.includes('kin_storage.sqlite') ||
+              !existing.includes('realpathSync') ||
+              !existing.includes('setAuthorizer') ||
+              existing.includes('new Function')
+            );
           } catch {
             return true;
           }
@@ -1466,10 +1771,27 @@ export class McpClientManager {
         }
         const scriptSource = `#!/usr/bin/env node
 // KIN STANDARD CONNECTORS MCP SERVER (Zero-dependency stdio server)
+import * as fs from 'node:fs';
 import * as readline from 'node:readline';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import * as sqlite from 'node:sqlite';
+const { DatabaseSync, constants: sqliteConstants = {} } = sqlite;
+const SQLITE_OK = sqliteConstants.SQLITE_OK ?? 0;
+const SQLITE_DENY = sqliteConstants.SQLITE_DENY ?? 1;
+const SQLITE_PRAGMA = sqliteConstants.SQLITE_PRAGMA ?? 19;
+const SQLITE_ATTACH = sqliteConstants.SQLITE_ATTACH ?? 24;
+const SQLITE_DETACH = sqliteConstants.SQLITE_DETACH ?? 25;
+const SQLITE_FUNCTION = sqliteConstants.SQLITE_FUNCTION ?? 31;
+const BLOCKED_SQLITE_PRAGMAS = new Set([
+  'writable_schema',
+  'temp_store_directory',
+  'data_store_directory',
+  'legacy_file_format',
+  'trusted_schema',
+  'fts3_tokenizer',
+  'enable_load_extension',
+]);
 
 const TOOLS = [
   {
@@ -1518,16 +1840,286 @@ function resolvePath(p) {
   return p;
 }
 
-function safeEvalMath(expr) {
-  let sanitized = expr.replace(/\\s+/g, '').replace(/\\^/g, '**');
-  const checkExpr = sanitized
-    .replace(/Math\\.(PI|E|abs|ceil|floor|round|trunc|sqrt|cbrt|pow|min|max|sin|cos|tan|asin|acos|atan|log|log10|log2|exp)/g, '')
-    .replace(/(PI|E|abs|ceil|floor|round|trunc|sqrt|cbrt|pow|min|max|sin|cos|tan|asin|acos|atan|log|log10|log2|exp)/g, '');
-  if (!/^[0-9+\\-*/%().,]*$/.test(checkExpr)) {
+const MATH_CONSTANTS = {
+  PI: Math.PI,
+  E: Math.E,
+  'Math.PI': Math.PI,
+  'Math.E': Math.E,
+};
+
+const MATH_FUNCTIONS = {
+  abs: Math.abs,
+  ceil: Math.ceil,
+  floor: Math.floor,
+  round: Math.round,
+  trunc: Math.trunc,
+  sqrt: Math.sqrt,
+  cbrt: Math.cbrt,
+  pow: Math.pow,
+  min: Math.min,
+  max: Math.max,
+  sin: Math.sin,
+  cos: Math.cos,
+  tan: Math.tan,
+  asin: Math.asin,
+  acos: Math.acos,
+  atan: Math.atan,
+  log: Math.log,
+  log10: Math.log10,
+  log2: Math.log2,
+  exp: Math.exp,
+};
+
+function tokenizeMath(expr) {
+  if (typeof expr !== 'string' || expr.length === 0 || expr.length > 4096) {
+    throw new Error('Invalid or oversized mathematical expression.');
+  }
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if ((ch >= '0' && ch <= '9') || ch === '.') {
+      const rest = expr.slice(i);
+      const m = rest.match(/^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?/);
+      if (!m) {
+        throw new Error('Invalid numeric literal in mathematical expression.');
+      }
+      const num = Number(m[0]);
+      if (!Number.isFinite(num)) {
+        throw new Error('Numeric literal overflow in mathematical expression.');
+      }
+      tokens.push({ type: 'num', value: num });
+      i += m[0].length;
+      continue;
+    }
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      const rest = expr.slice(i);
+      const m = rest.match(/^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?/);
+      if (!m) {
+        throw new Error('Invalid identifier in mathematical expression.');
+      }
+      tokens.push({ type: 'ident', value: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    if (ch === '*' && expr[i + 1] === '*') {
+      tokens.push({ type: 'op', value: '^' });
+      i += 2;
+      continue;
+    }
+    if ('+-*/%^(),'.includes(ch)) {
+      tokens.push({ type: ch === '(' || ch === ')' || ch === ',' ? ch : 'op', value: ch });
+      i++;
+      continue;
+    }
     throw new Error('Invalid or unsafe characters in mathematical expression.');
   }
-  const fn = new Function('Math', 'PI,E,abs,ceil,floor,round,trunc,sqrt,cbrt,pow,min,max,sin,cos,tan,asin,acos,atan,log,log10,log2,exp', '"use strict"; return (' + sanitized + ');');
-  return fn(Math, Math.PI, Math.E, Math.abs, Math.ceil, Math.floor, Math.round, Math.trunc, Math.sqrt, Math.cbrt, Math.pow, Math.min, Math.max, Math.sin, Math.cos, Math.tan, Math.asin, Math.acos, Math.atan, Math.log, Math.log10, Math.log2, Math.exp);
+  return tokens;
+}
+
+function safeEvalMath(expr) {
+  const tokens = tokenizeMath(expr);
+  let pos = 0;
+  const MAX_DEPTH = 64;
+
+  function peek() {
+    return tokens[pos];
+  }
+  function consume() {
+    return tokens[pos++];
+  }
+
+  function parseExpr(depth) {
+    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
+    let left = parseTerm(depth + 1);
+    while (peek()?.type === 'op' && (peek().value === '+' || peek().value === '-')) {
+      const op = consume().value;
+      const right = parseTerm(depth + 1);
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  }
+
+  function parseTerm(depth) {
+    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
+    let left = parseUnary(depth + 1);
+    while (peek()?.type === 'op' && (peek().value === '*' || peek().value === '/' || peek().value === '%')) {
+      const op = consume().value;
+      const right = parseUnary(depth + 1);
+      if (op === '*') left = left * right;
+      else if (op === '/') left = left / right;
+      else left = left % right;
+    }
+    return left;
+  }
+
+  function parseUnary(depth) {
+    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
+    if (peek()?.type === 'op' && (peek().value === '+' || peek().value === '-')) {
+      const op = consume().value;
+      const val = parseUnary(depth + 1);
+      return op === '-' ? -val : val;
+    }
+    return parsePower(depth + 1);
+  }
+
+  function parsePower(depth) {
+    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
+    const base = parsePrimary(depth + 1);
+    if (peek()?.type === 'op' && peek().value === '^') {
+      consume();
+      const expVal = parseUnary(depth + 1);
+      return Math.pow(base, expVal);
+    }
+    return base;
+  }
+
+  function parsePrimary(depth) {
+    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
+    const tok = peek();
+    if (!tok) throw new Error('Unexpected end of mathematical expression.');
+    if (tok.type === 'num') {
+      consume();
+      return tok.value;
+    }
+    if (tok.type === '(') {
+      consume();
+      const val = parseExpr(depth + 1);
+      if (peek()?.type !== ')') throw new Error('Unmatched parenthesis in mathematical expression.');
+      consume();
+      return val;
+    }
+    if (tok.type === 'ident') {
+      consume();
+      const name = tok.value;
+      if (peek()?.type === '(') {
+        const fnKey = name.startsWith('Math.') ? name.slice(5) : name;
+        const fn = Object.prototype.hasOwnProperty.call(MATH_FUNCTIONS, fnKey) ? MATH_FUNCTIONS[fnKey] : null;
+        if (!fn) {
+          throw new Error('Disallowed or unknown math function: ' + name);
+        }
+        consume(); // '('
+        const args = [];
+        if (peek()?.type !== ')') {
+          args.push(parseExpr(depth + 1));
+          while (peek()?.type === ',') {
+            consume();
+            args.push(parseExpr(depth + 1));
+          }
+        }
+        if (peek()?.type !== ')') throw new Error('Expected closing parenthesis for function call.');
+        consume();
+        return fn(...args);
+      }
+      if (Object.prototype.hasOwnProperty.call(MATH_CONSTANTS, name)) {
+        return MATH_CONSTANTS[name];
+      }
+      throw new Error('Unknown identifier in mathematical expression: ' + name);
+    }
+    throw new Error('Unexpected token in mathematical expression.');
+  }
+
+  if (tokens.length === 0) {
+    throw new Error('Empty mathematical expression.');
+  }
+  const result = parseExpr(0);
+  if (pos !== tokens.length) {
+    throw new Error('Unexpected trailing tokens in mathematical expression.');
+  }
+  if (!Number.isFinite(result)) {
+    throw new Error('Mathematical expression evaluated to a non-finite number.');
+  }
+  return result;
+}
+
+function isPathInsideRoot(childPath, rootPath) {
+  const normChild = process.platform === 'win32' ? path.resolve(childPath).toLowerCase() : path.resolve(childPath);
+  const normRoot = process.platform === 'win32' ? path.resolve(rootPath).toLowerCase() : path.resolve(rootPath);
+  if (normChild === normRoot) return true;
+  const rel = path.relative(normRoot, normChild);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+function isSensitiveDbTarget(relPosix, baseName) {
+  const p = String(relPosix || '').replace(/\\\\/g, '/').toLowerCase();
+  const base = String(baseName || path.posix.basename(p)).toLowerCase();
+  if (
+    base === 'kin_storage.sqlite' ||
+    base === 'kin_storage.sqlite-wal' ||
+    base === 'kin_storage.sqlite-shm' ||
+    base.startsWith('kin_storage.sqlite') ||
+    base === 'vault.key' ||
+    base === 'vault.key.next' ||
+    base === 'ipc_auth.token' ||
+    base === '.env' ||
+    base.startsWith('.env.') ||
+    base.endsWith('.env') ||
+    base === '.npmrc' ||
+    base === '.pypirc' ||
+    base === 'id_rsa' ||
+    base === 'id_ed25519' ||
+    base === 'id_ecdsa' ||
+    base === 'id_dsa'
+  ) {
+    return true;
+  }
+  const segments = p.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === '.kin' || seg === '.git' || seg === '.ssh' || seg === '.aws') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveSafeDbPath(cwdRoot, rawDbPath) {
+  const canonicalCwd = fs.existsSync(cwdRoot) ? fs.realpathSync(cwdRoot) : path.resolve(cwdRoot);
+  const resolvedDb = path.resolve(canonicalCwd, resolvePath(rawDbPath));
+  const lexicalRel = path.relative(canonicalCwd, resolvedDb).replace(/\\\\/g, '/');
+  if (!isPathInsideRoot(resolvedDb, canonicalCwd) || isSensitiveDbTarget(lexicalRel, path.basename(resolvedDb))) {
+    throw new Error('Access denied: query_sqlite dbPath must stay inside workspace and cannot target KIN internal databases or sensitive files.');
+  }
+
+  let existsOrSymlink = false;
+  try {
+    fs.lstatSync(resolvedDb);
+    existsOrSymlink = true;
+  } catch {
+    existsOrSymlink = false;
+  }
+
+  if (existsOrSymlink) {
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(resolvedDb);
+    } catch {
+      throw new Error('Access denied: query_sqlite dbPath cannot target a dangling symlink.');
+    }
+    const realRel = path.relative(canonicalCwd, realTarget).replace(/\\\\/g, '/');
+    if (!isPathInsideRoot(realTarget, canonicalCwd) || isSensitiveDbTarget(realRel, path.basename(realTarget))) {
+      throw new Error('Access denied: query_sqlite symlink target escapes workspace or points to a sensitive file.');
+    }
+    return realTarget;
+  }
+
+  let ancestor = path.dirname(resolvedDb);
+  while (ancestor && !fs.existsSync(ancestor) && ancestor !== path.dirname(ancestor)) {
+    ancestor = path.dirname(ancestor);
+  }
+  if (fs.existsSync(ancestor)) {
+    const realAncestor = fs.realpathSync(ancestor);
+    const ancRel = path.relative(canonicalCwd, realAncestor).replace(/\\\\/g, '/');
+    if (!isPathInsideRoot(realAncestor, canonicalCwd) || isSensitiveDbTarget(ancRel, path.basename(realAncestor))) {
+      throw new Error('Access denied: query_sqlite parent directory escapes workspace or points to a sensitive directory.');
+    }
+    const remainder = path.relative(ancestor, resolvedDb);
+    return path.resolve(realAncestor, remainder);
+  }
+  return resolvedDb;
 }
 
 function handleToolCall(name, args = {}) {
@@ -1588,29 +2180,40 @@ function handleToolCall(name, args = {}) {
       }
       let dbPath = ':memory:';
       if (rawDbPath !== ':memory:') {
-        const cwdRoot = path.resolve(process.cwd());
-        const resolvedDb = path.resolve(cwdRoot, resolvePath(rawDbPath));
-        const relDb = path.relative(cwdRoot, resolvedDb).replace(/\\\\/g, '/').toLowerCase();
-        if (
-          relDb === '..' ||
-          relDb.startsWith('../') ||
-          path.isAbsolute(relDb) ||
-          relDb === '.kin' ||
-          relDb.startsWith('.kin/') ||
-          relDb.includes('/.kin/') ||
-          relDb.includes('kin_storage.sqlite')
-        ) {
-          return { isError: true, content: [{ type: 'text', text: 'Access denied: query_sqlite dbPath must stay inside workspace and cannot target KIN internal databases.' }] };
+        try {
+          dbPath = resolveSafeDbPath(process.cwd(), rawDbPath);
+        } catch (jailErr) {
+          return { isError: true, content: [{ type: 'text', text: jailErr && jailErr.message ? jailErr.message : 'Access denied: query_sqlite dbPath must stay inside workspace and cannot target KIN internal databases.' }] };
         }
-        dbPath = resolvedDb;
       }
+      let db;
       try {
-        const db = new DatabaseSync(dbPath);
+        db = new DatabaseSync(dbPath, { allowExtension: false });
+        if (typeof db.setAuthorizer !== 'function') {
+          return { isError: true, content: [{ type: 'text', text: 'SQLite authorizer is unavailable; refusing unrestricted query execution.' }] };
+        }
+        db.setAuthorizer((action, arg1, arg2) => {
+          if (action === SQLITE_ATTACH || action === SQLITE_DETACH) {
+            return SQLITE_DENY;
+          }
+          if (action === SQLITE_PRAGMA) {
+            const pragmaName = String(arg1 || '').toLowerCase();
+            if (BLOCKED_SQLITE_PRAGMAS.has(pragmaName)) {
+              return SQLITE_DENY;
+            }
+          }
+          if (action === SQLITE_FUNCTION) {
+            const fnName = String(arg2 || '').toLowerCase();
+            if (fnName === 'load_extension' || fnName === 'fts3_tokenizer') {
+              return SQLITE_DENY;
+            }
+          }
+          return SQLITE_OK;
+        });
         const trimmed = sql.trim();
         if (/^(select|pragma|explain)/i.test(trimmed)) {
           const stmt = db.prepare(trimmed);
           const rows = params.length > 0 ? stmt.all(...params) : stmt.all();
-          db.close();
           return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
         } else {
           if (params.length > 0) {
@@ -1619,11 +2222,14 @@ function handleToolCall(name, args = {}) {
           } else {
             db.exec(trimmed);
           }
-          db.close();
           return { content: [{ type: 'text', text: 'Statement executed successfully.' }] };
         }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: 'SQLite error: ' + err.message }] };
+      } finally {
+        if (db) {
+          try { db.close(); } catch {}
+        }
       }
     }
     default:
@@ -1857,31 +2463,20 @@ process.on('SIGINT', () => process.exit(0));
         if (/[;&|`$<>\r\n]/.test(cmd)) {
           throw new Error(`Invalid MCP connector command '${cmd}': Shell metacharacters and command chaining are prohibited.`);
         }
-        const baseCmd = path.basename(cmd).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
-        const allowedRunners = new Set([
-          'node', 'npx', 'python', 'python3', 'uv', 'uvx', 'docker', 'bun', 'deno'
-        ]);
+        const baseCmd = McpClientManager.normalizeCommandBasename(cmd);
         const isCustomExecutable = cmd.includes('/') || cmd.includes('\\');
-        const prohibitedBinaries = new Set([
-          'sh', 'bash', 'zsh', 'ksh', 'csh', 'tcsh',
-          'cmd', 'powershell', 'pwsh',
-          'rm', 'del', 'erase', 'format',
-          'curl', 'wget', 'nc', 'netcat', 'socat',
-          'touch', 'dd', 'kill', 'taskkill',
-          'ruby', 'perl', 'php', 'lua', 'mshta', 'cscript', 'wscript', 'certutil'
-        ]);
-        if (prohibitedBinaries.has(baseCmd) || (!allowedRunners.has(baseCmd) && !isCustomExecutable)) {
-          throw new Error(`Prohibited MCP command binary '${cmd}'. MCP servers must use standard runtime runners (node, npx, python, python3, uv, uvx, docker, bun, deno) or a dedicated executable.`);
+        if (McpClientManager.isProhibitedRunnerBinary(baseCmd) || (!McpClientManager.isAllowedStandardRunner(baseCmd) && !isCustomExecutable)) {
+          throw new Error(`Prohibited MCP command binary '${cmd}'. MCP servers must use standard runtime runners (node, npx, python, python3, py, uv, uvx, docker) or a dedicated executable.`);
         }
         cleanConfig.command = cmd;
       }
       if (config.args && Array.isArray(config.args)) {
         const stringArgs = config.args.filter((a) => typeof a === 'string');
         if (cleanConfig.command) {
-          const baseCmd = path.basename(cleanConfig.command).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
-          const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
-          if (!isTest && (baseCmd === 'node' || baseCmd === 'python' || baseCmd === 'python3') && stringArgs.some((a) => a === '-e' || a === '-c' || a === '--eval')) {
-            throw new Error(`Arbitrary inline script execution via '${baseCmd}' is prohibited in MCP server configurations.`);
+          const baseCmd = McpClientManager.normalizeCommandBasename(cleanConfig.command);
+          const argErr = McpClientManager.hasProhibitedRunnerArgs(baseCmd, stringArgs);
+          if (argErr) {
+            throw new Error(argErr);
           }
         }
         cleanConfig.args = stringArgs;

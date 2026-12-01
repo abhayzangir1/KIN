@@ -190,6 +190,7 @@ export const CenterView: React.FC = () => {
   const channelQueuedMessages = queuedMessages.filter((q) => q.channelId === activeChannelId);
 
   const [inputText, setInputText] = useState(() => {
+    if (typeof localStorage === 'undefined') return '';
     try {
       return activeChannelId ? (localStorage.getItem(`kin_draft_${activeChannelId}`) || '') : '';
     } catch (err) {
@@ -222,6 +223,7 @@ export const CenterView: React.FC = () => {
   const [isDragOverChat, setIsDragOverChat] = useState(false);
   const [chatUploadStatus, setChatUploadStatus] = useState<string | null>(null);
   const [dismissHealthBanner, setDismissHealthBanner] = useState(() => {
+    if (typeof sessionStorage === 'undefined') return false;
     try {
       return sessionStorage.getItem('kin_dismiss_health_banner') === 'true';
     } catch (err) {
@@ -305,6 +307,7 @@ export const CenterView: React.FC = () => {
   const handleChatFileUpload = async (files: FileList | File[]) => {
     if (!files || files.length === 0) return;
     setChatUploadStatus(`Attaching ${files.length} file(s)...`);
+    let hadError = false;
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -318,7 +321,7 @@ export const CenterView: React.FC = () => {
             filename: up.originalName || up.filename || file.name,
             size: up.size || file.size,
             mimeType: up.mimeType || file.type,
-            url: `/api/projects/${activeProjectId}/uploads/${up.id}/download`,
+            url: `/api/projects/${encodeURIComponent(activeProjectId || '')}/uploads/${encodeURIComponent(up.id)}/download`,
             path: up.relativePath,
           },
         ]);
@@ -332,12 +335,15 @@ export const CenterView: React.FC = () => {
           },
         ]);
       } else {
+        hadError = true;
         setChatUploadStatus(`Upload notice: ${res.error || 'Failed'}`);
         setTimeout(() => setChatUploadStatus(null), 3000);
       }
     }
 
-    setChatUploadStatus(null);
+    if (!hadError) {
+      setChatUploadStatus(null);
+    }
     inputRef.current?.focus();
   };
 
@@ -345,6 +351,20 @@ export const CenterView: React.FC = () => {
     setSlashSelectedIndex(0);
     setMentionSelectedIndex(0);
   }, [inputText]);
+
+  useEffect(() => {
+    setGrillMeAnswers({});
+  }, [grillMeSession?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {}
+      }
+    };
+  }, []);
 
   useEffect(() => {
     fetchRecoveryState();
@@ -387,11 +407,13 @@ export const CenterView: React.FC = () => {
         setIsListening(true);
       };
 
+      const initialPrefix = inputText.trim();
       recognition.onresult = (event: any) => {
         const transcript = Array.from(event.results)
           .map((result: any) => (result[0] as any).transcript)
-          .join('');
-        setInputText(transcript);
+          .join('')
+          .trim();
+        setInputText(initialPrefix ? `${initialPrefix} ${transcript}` : transcript);
       };
 
       recognition.onerror = () => {
@@ -569,9 +591,12 @@ export const CenterView: React.FC = () => {
 
   const handleInsertMention = (agentName: string) => {
     const words = inputText.split(/\s/);
-    words.pop();
+    if (words.length > 0 && words[words.length - 1].startsWith('@')) {
+      words.pop();
+    }
     const cleanHandle = agentName.startsWith('@') ? agentName : `@${agentName}`;
-    const newText = (words.length > 0 ? words.join(' ') + ' ' : '') + cleanHandle + ' ';
+    const trimmedPrefix = words.filter((w, i) => !(i === words.length - 1 && w === '')).join(' ');
+    const newText = (trimmedPrefix ? trimmedPrefix + ' ' : '') + cleanHandle + ' ';
     setInputText(newText);
     setShowMentionMenu(false);
     inputRef.current?.focus();
@@ -592,8 +617,11 @@ export const CenterView: React.FC = () => {
     }
     // Antigravity style: replace active slash token with selected command and trailing space
     const words = inputText.split(/\s/);
-    words.pop();
-    const newText = (words.length > 0 ? words.join(' ') + ' ' : '') + `${cmd} `;
+    if (words.length > 0 && words[words.length - 1].startsWith('/')) {
+      words.pop();
+    }
+    const trimmedPrefix = words.filter((w, i) => !(i === words.length - 1 && w === '')).join(' ');
+    const newText = (trimmedPrefix ? trimmedPrefix + ' ' : '') + `${cmd} `;
     setInputText(newText);
     inputRef.current?.focus();
   };
@@ -636,6 +664,9 @@ export const CenterView: React.FC = () => {
       setInputText('');
       setPendingAttachments([]);
       setReplyingToMessage(null);
+      if (inputRef.current) {
+        inputRef.current.style.height = 'auto';
+      }
       if (activeChannelId) {
         try {
           localStorage.removeItem(`kin_draft_${activeChannelId}`);
@@ -1106,8 +1137,8 @@ export const CenterView: React.FC = () => {
                 </div>
 
                 {appr.toolName === 'create_tool' || appr.toolName === 'createTool' ? (
-                  <div className="space-y-2 p-2.5 rounded bg-black/60 border border-blue-500/30 text-xs">
-                    <div className="flex items-center justify-between text-blue-300 font-semibold font-mono">
+                  <div className="space-y-2 p-2.5 rounded bg-kin-surface border border-blue-500/30 text-xs">
+                    <div className="flex items-center justify-between text-blue-600 dark:text-blue-300 font-semibold font-mono">
                       <span>✨ Dynamic Tool Proposal: {appr.parameters?.name || 'custom_tool'}</span>
                       <span className="text-[10px] text-kin-muted">Worker Sandbox Isolated</span>
                     </div>
@@ -1115,21 +1146,21 @@ export const CenterView: React.FC = () => {
                       <p className="text-[11px] text-kin-muted">{appr.parameters.description}</p>
                     )}
                     {appr.parameters?.rationale && (
-                      <div className="text-[11px] text-amber-300/90 font-mono">
+                      <div className="text-[11px] text-amber-600 dark:text-amber-300 font-mono">
                         <span className="font-bold">Rationale:</span> {appr.parameters.rationale}
                       </div>
                     )}
                     {appr.parameters?.handlerCode && (
                       <div className="mt-1">
                         <span className="text-[10px] text-kin-muted font-mono">Sandboxed Code Preview:</span>
-                        <pre className="p-2 rounded bg-black/80 font-mono text-[10px] text-emerald-300 overflow-x-auto max-h-36 border border-kin-border">
+                        <pre className="p-2 rounded bg-kin-bg font-mono text-[10px] text-emerald-600 dark:text-emerald-300 overflow-x-auto max-h-36 border border-kin-border">
                           {appr.parameters.handlerCode}
                         </pre>
                       </div>
                     )}
                   </div>
                 ) : (
-                  <div className="p-2 rounded bg-black/60 font-mono text-[11px] text-kin-text break-all border border-kin-border">
+                  <div className="p-2 rounded bg-kin-surface font-mono text-[11px] text-kin-text break-all border border-kin-border">
                     {appr.actionSummary}
                   </div>
                 )}
@@ -1266,7 +1297,7 @@ export const CenterView: React.FC = () => {
                     onClick={() => handleInsertMention(ag.displayName)}
                     className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
                       idx === mentionSelectedIndex
-                        ? 'bg-blue-600/25 ring-1 ring-blue-500/50 text-white'
+                        ? 'bg-blue-600/25 ring-1 ring-blue-500/50 text-kin-text'
                         : 'hover:bg-kin-card/70 text-kin-text'
                     }`}
                   >
@@ -1701,22 +1732,43 @@ export const CenterView: React.FC = () => {
             </button>
 
             {/* When channel is executing, provide explicit Steer Now button */}
-            {isChannelExecuting && inputText.trim() && (
+            {isChannelExecuting && (inputText.trim() || pendingAttachments.length > 0) && (
               <button
                 type="button"
                 disabled={isSending || isSteeringRef.current}
                 onClick={async () => {
-                  if (isSteeringRef.current || isSending || !inputText.trim()) return;
+                  if (isSteeringRef.current || isSending || (!inputText.trim() && pendingAttachments.length === 0)) return;
                   isSteeringRef.current = true;
-                  const textToSend = inputText.trim();
+                  const textToSend = inputText.trim() || pendingAttachments.map((a) => a.filename).join(', ');
+                  const metadata: Record<string, any> = {};
+                  if (replyingToMessage) {
+                    metadata.replyTo = {
+                      messageId: replyingToMessage.id,
+                      senderName: replyingToMessage.senderName,
+                      excerpt: replyingToMessage.content.slice(0, 100),
+                    };
+                  }
+                  if (pendingAttachments.length > 0) {
+                    metadata.attachments = pendingAttachments;
+                  }
                   setSendError(null);
                   setIsSending(true);
                   try {
-                    const res = await sendMessage(textToSend, undefined, true);
+                    const res = await sendMessage(
+                      textToSend,
+                      undefined,
+                      true,
+                      Object.keys(metadata).length > 0 ? metadata : undefined
+                    );
                     if (res && !res.success) {
                       setSendError(res.error || 'Failed to deliver steer directive');
                     } else {
                       setInputText('');
+                      setPendingAttachments([]);
+                      setReplyingToMessage(null);
+                      if (inputRef.current) {
+                        inputRef.current.style.height = 'auto';
+                      }
                       if (activeChannelId) {
                         try {
                           localStorage.removeItem(`kin_draft_${activeChannelId}`);
@@ -1733,17 +1785,17 @@ export const CenterView: React.FC = () => {
                     }, 600);
                   }
                 }}
-                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/50 text-xs font-semibold transition shrink-0 cursor-pointer disabled:opacity-50"
+                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-800 dark:text-amber-200 border border-amber-500/50 text-xs font-semibold transition shrink-0 cursor-pointer disabled:opacity-50"
                 title="Inject as immediate priority steer directive right into active loop"
               >
-                <Zap className="w-3.5 h-3.5 text-amber-400" />
+                <Zap className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
                 <span>Steer</span>
               </button>
             )}
 
             <button
               type="submit"
-              disabled={!inputText.trim()}
+              disabled={(!inputText.trim() && pendingAttachments.length === 0) || isSending}
               className={`rounded-lg text-white transition ml-1 flex items-center space-x-1 ${
                 isChannelExecuting
                   ? 'bg-blue-600 hover:bg-blue-500 shadow-md shadow-blue-900/40 px-2.5 py-1'

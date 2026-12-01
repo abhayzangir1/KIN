@@ -1,6 +1,4 @@
 import * as http from 'node:http';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import * as childProcess from 'node:child_process';
 import { AgentIdentity } from '../../domain/types.js';
 import { DEFAULT_FALLBACK_MODEL_ID } from '../../domain/agent_repository.js';
@@ -8,33 +6,108 @@ import { BenchmarkEvaluator } from '../../evaluation/benchmark_evaluator.js';
 import { EventLedger } from '../../security/event_ledger.js';
 import { BaseController } from './base_controller.js';
 
+const LEGACY_CAP_ALIASES: Record<string, string> = {
+  read: 'fs:read',
+  write: 'fs:write',
+  execute: 'shell:exec',
+  shell: 'shell:exec',
+  delegate: 'agent:delegate',
+};
+
+const VALID_CAPS = new Set([
+  'fs:read',
+  'fs:write',
+  'shell:exec',
+  'agent:hire',
+  'agent:delegate',
+  'mcp:call',
+  'browser:read',
+  'browser:interact',
+  'desktop:read',
+  'desktop:interact',
+  'memory:read',
+  'memory:write',
+  'memory:manage',
+  'net:fetch',
+  'web:browse',
+  'gui:desktop',
+  'schedule:cron',
+  'skills:manage',
+  'tools:manage',
+  'chat:write',
+  'agent:coordinate',
+  'worktree',
+]);
+
 export class AgentController extends BaseController {
+  private normalizeAndValidateCapabilities(
+    req: http.IncomingMessage,
+    capabilities: string[]
+  ): { capabilities?: string[]; error?: { status: number; message: string } } {
+    if (!Array.isArray(capabilities)) {
+      return { error: { status: 400, message: 'capabilities must be an array of capability strings' } };
+    }
+
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    const invalid: string[] = [];
+
+    for (const raw of capabilities) {
+      if (typeof raw !== 'string' || !raw.trim()) {
+        invalid.push(String(raw));
+        continue;
+      }
+      const trimmed = raw.trim();
+      const canonical = LEGACY_CAP_ALIASES[trimmed] ?? trimmed;
+      if (canonical !== '*' && canonical !== 'tools:*' && !VALID_CAPS.has(canonical)) {
+        invalid.push(trimmed);
+        continue;
+      }
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        normalized.push(canonical);
+      }
+    }
+
+    if (invalid.length > 0) {
+      return { error: { status: 400, message: `Invalid or unrecognized capabilities: ${invalid.join(', ')}` } };
+    }
+
+    const callerAgentId = (req.headers['x-caller-agent-id'] || req.headers['x-agent-id']) as string | undefined;
+    if (callerAgentId && callerAgentId !== 'system' && callerAgentId !== 'operator') {
+      const callerIdentity = this.agentRepo.getIdentity(callerAgentId);
+      const callerDef = callerIdentity ? this.agentRepo.getDefinition(callerIdentity.definitionId) : undefined;
+      const callerCaps = new Set(
+        (callerDef?.capabilities || []).map((c) => LEGACY_CAP_ALIASES[c] ?? c)
+      );
+      const hasWildcard = callerCaps.has('*') || callerCaps.has('tools:*');
+      if (!hasWildcard) {
+        const unauthorized = normalized.filter((c) => !callerCaps.has(c));
+        if (unauthorized.length > 0) {
+          return {
+            error: {
+              status: 403,
+              message: `Forbidden: Caller agent cannot grant unheld capabilities: ${unauthorized.join(', ')}`,
+            },
+          };
+        }
+      }
+    }
+
+    return { capabilities: normalized };
+  }
+
   private validateAndApplyCapabilities(
     req: http.IncomingMessage,
     agentId: string,
     definitionId: string,
     capabilities: string[]
-  ): string | null {
-    const callerAgentId = (req.headers['x-caller-agent-id'] || req.headers['x-agent-id']) as string | undefined;
-    if (callerAgentId) {
-      const callerIdentity = this.agentRepo.getIdentity(callerAgentId);
-      const callerDef = callerIdentity ? this.agentRepo.getDefinition(callerIdentity.definitionId) : undefined;
-      const callerCaps = new Set(callerDef?.capabilities || []);
-      const hasWildcard = callerCaps.has('*') || callerCaps.has('tools:*');
-      if (!hasWildcard) {
-        const unauthorized = capabilities.filter((c) => !callerCaps.has(c));
-        if (unauthorized.length > 0) {
-          return `Forbidden: Caller agent cannot grant unheld capabilities: ${unauthorized.join(', ')}`;
-        }
-      }
+  ): { status: number; message: string } | null {
+    const check = this.normalizeAndValidateCapabilities(req, capabilities);
+    if (check.error) {
+      return check.error;
     }
-    const validCaps = new Set([
-      'fs:read', 'fs:write', 'shell:exec', 'agent:hire', 'agent:delegate',
-      'mcp:call', 'browser:read', 'browser:interact', 'desktop:read',
-      'desktop:interact', 'memory:read', 'memory:write', 'net:fetch',
-      'web:browse', 'gui:desktop', 'schedule:cron',
-    ]);
-    const sanitizedCaps = capabilities.filter((c) => validCaps.has(c));
+    const sanitizedCaps = check.capabilities || [];
     this.db.execute(
       `UPDATE agent_definitions SET capabilities_json = ? WHERE id = ?`,
       JSON.stringify(sanitizedCaps),
@@ -55,7 +128,7 @@ export class AgentController extends BaseController {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     pathname: string,
-    parsedUrl: URL
+    _parsedUrl: URL
   ): Promise<boolean> {
       // 7f. POST /api/agents — Hire new agent in project
       if (req.method === 'POST' && pathname === '/api/agents') {
@@ -98,18 +171,12 @@ export class AgentController extends BaseController {
         const activeModelId = body.activeModelId || body.model || body.suggestedModel || inheritedBossModel || DEFAULT_FALLBACK_MODEL_ID;
         const role = body.roleTitle || 'Specialist';
 
-        this.agentRepo.createDefinition({
-          id: defId,
-          name: normalizedName.replace(/^@/, ''),
-          role,
-          systemPrompt:
-            body.systemPrompt ||
-            `You are ${normalizedName}, a ${role} specialist in project ${projectId}. Follow the capabilities and project scope provided for this run, and ask when access or authority is unclear.`,
-          defaultModelId: activeModelId,
-          domainAuthority: body.domainAuthority || [role],
-          capabilities: body.capabilities || ['read', 'write', 'execute', 'agent:hire', 'agent:delegate'],
-          createdAt: now,
-        });
+        const requestedCaps = body.capabilities ?? ['read', 'write', 'execute', 'agent:hire', 'agent:delegate'];
+        const capCheck = this.normalizeAndValidateCapabilities(req, requestedCaps);
+        if (capCheck.error) {
+          return this.sendJson(res, capCheck.error.status, { error: capCheck.error.message });
+        }
+        const validatedCaps = capCheck.capabilities || [];
 
         const proj = this.workspaceRepo.getProject(projectId);
         let wsId = proj?.workspaceId || 'ws-default';
@@ -132,11 +199,35 @@ export class AgentController extends BaseController {
           updatedAt: now,
         };
 
-        this.agentRepo.createIdentity(identity);
+        this.db.transactionSync(() => {
+          this.agentRepo.createDefinition({
+            id: defId,
+            name: normalizedName.replace(/^@/, ''),
+            role,
+            systemPrompt:
+              body.systemPrompt ||
+              `You are ${normalizedName}, a ${role} specialist in project ${projectId}. Follow the capabilities and project scope provided for this run, and ask when access or authority is unclear.`,
+            defaultModelId: activeModelId,
+            domainAuthority: body.domainAuthority || [role],
+            capabilities: validatedCaps,
+            createdAt: now,
+          });
+          this.agentRepo.createIdentity(identity);
+          if (body.channelId) {
+            this.workspaceRepo.addChannelMember(body.channelId, identity.id);
+          }
+        });
 
-        // If hired within a specific channel, immediately enroll as member
+        try {
+          EventLedger.getInstance().record({
+            eventType: 'agent.capabilities_updated',
+            entityType: 'agent',
+            entityId: identity.id,
+            payload: { capabilities: validatedCaps },
+          });
+        } catch (err) { console.debug("[agent_controller] Suppressed exception in catch block:", err); }
+
         if (body.channelId) {
-          this.workspaceRepo.addChannelMember(body.channelId, identity.id);
           this.broadcastEvent('channel:member_added', { channelId: body.channelId, agentId: identity.id });
         }
 
@@ -173,39 +264,41 @@ export class AgentController extends BaseController {
         // Reassign any assigned tasks back to orchestrator @Boss or reset to ready
         const boss = this.agentRepo.getBossIdentityForProject(agent.projectId);
         const now = Date.now();
-        if (boss) {
-          this.db.execute(
-            `UPDATE tasks
-             SET assigned_agent_id = ?,
-                 status = CASE WHEN status = 'running' THEN 'ready' ELSE status END,
-                 claimed_by_run_id = NULL,
-                 lease_expires_at = NULL,
-                 updated_at = ?
-             WHERE assigned_agent_id = ?`,
-            boss.id,
-            now,
-            agentId
-          );
-        } else {
-          this.db.execute(
-            `UPDATE tasks
-             SET assigned_agent_id = NULL,
-                 status = 'ready',
-                 claimed_by_run_id = NULL,
-                 lease_expires_at = NULL,
-                 updated_at = ?
-             WHERE assigned_agent_id = ?`,
-            now,
-            agentId
-          );
-        }
+        this.db.transactionSync(() => {
+          if (boss) {
+            this.db.execute(
+              `UPDATE tasks
+               SET assigned_agent_id = ?,
+                   status = CASE WHEN status = 'running' THEN 'ready' ELSE status END,
+                   claimed_by_run_id = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = ?
+               WHERE assigned_agent_id = ?`,
+              boss.id,
+              now,
+              agentId
+            );
+          } else {
+            this.db.execute(
+              `UPDATE tasks
+               SET assigned_agent_id = NULL,
+                   status = 'ready',
+                   claimed_by_run_id = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = ?
+               WHERE assigned_agent_id = ?`,
+              now,
+              agentId
+            );
+          }
 
-        // Remove from all channel memberships
-        this.db.execute("DELETE FROM channel_members WHERE agent_id = ?", agentId);
+          // Remove from all channel memberships
+          this.db.execute("DELETE FROM channel_members WHERE agent_id = ?", agentId);
 
-        // Delete identity and definition
-        this.db.execute("DELETE FROM agent_identities WHERE id = ?", agentId);
-        this.db.execute("DELETE FROM agent_definitions WHERE id = ?", agent.definitionId);
+          // Delete identity and definition
+          this.db.execute("DELETE FROM agent_identities WHERE id = ?", agentId);
+          this.db.execute("DELETE FROM agent_definitions WHERE id = ?", agent.definitionId);
+        });
 
         this.broadcastEvent('agent:deleted', { agentId });
         return this.sendJson(res, 200, { success: true, agentId });
@@ -227,10 +320,6 @@ export class AgentController extends BaseController {
         );
         const assignedTasks = this.db.query<any>(
           `SELECT * FROM tasks WHERE assigned_agent_id = ? ORDER BY updated_at DESC`,
-          agentId
-        );
-        const messages = this.db.query<any>(
-          `SELECT * FROM messages WHERE sender_id = ? ORDER BY created_at DESC LIMIT 10`,
           agentId
         );
         const project = this.workspaceRepo.getProject(identity.projectId || this.activeProjectId);
@@ -408,12 +497,6 @@ export class AgentController extends BaseController {
         });
 
         const live = this.agentLiveActivity.get(agentId);
-
-        const latestThought = live?.latestThinking
-          ? live.latestThinking
-          : latestRun
-          ? `Coordinating execution for run '${latestRun.id.slice(0, 8)}' using assigned model '${identity.activeModelId}'.`
-          : `Active specialist listening for directives on channel with model '${identity.activeModelId}'.`;
 
         const toolsDurationMs = realActions.reduce((acc: number, a: any) => acc + (Number(a.durationMs) || 0), 0);
         const coordinationDurationMs = peerCoordination.length > 0 ? peerCoordination.length * 500 : 0;
@@ -647,7 +730,7 @@ export class AgentController extends BaseController {
         if (body.capabilities && Array.isArray(body.capabilities)) {
           const capErr = this.validateAndApplyCapabilities(req, identity.id, identity.definitionId, body.capabilities);
           if (capErr) {
-            return this.sendJson(res, 403, { error: capErr });
+            return this.sendJson(res, capErr.status, { error: capErr.message });
           }
         }
 
@@ -693,7 +776,7 @@ export class AgentController extends BaseController {
         if ((body as any).capabilities && Array.isArray((body as any).capabilities)) {
           const capErr = this.validateAndApplyCapabilities(req, identity.id, identity.definitionId, (body as any).capabilities);
           if (capErr) {
-            return this.sendJson(res, 403, { error: capErr });
+            return this.sendJson(res, capErr.status, { error: capErr.message });
           }
         }
 
@@ -821,7 +904,7 @@ export class AgentController extends BaseController {
       // 52. GET /api/runs/active — Active runs and takeover telemetry
       if (req.method === 'GET' && pathname === '/api/runs/active') {
         const activeRuns: any[] = [];
-        for (const [runId, st] of this.takeoverStates.entries()) {
+        for (const [, st] of this.takeoverStates.entries()) {
           activeRuns.push(st);
         }
         return this.sendJson(res, 200, { runs: activeRuns });

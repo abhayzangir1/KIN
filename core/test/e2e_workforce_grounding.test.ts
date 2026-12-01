@@ -439,7 +439,7 @@ describe('KIN E2E Workforce Grounding & Architectural Verification Suite', () =>
       );
 
       const broker = SecretBroker.getInstance(db);
-      const resolved = broker.resolvePlaceholders('Bearer {{vault:my_secret_token}}');
+      const resolved = broker.resolvePlaceholders('Bearer {{vault:my_secret_token}}', 'system');
       expect(resolved).toBe('Bearer super-secret-api-token-999');
     });
 
@@ -1146,7 +1146,7 @@ describe('KIN E2E Workforce Grounding & Architectural Verification Suite', () =>
       const apiKey = 'sk-ant-e2e-audit-secret-token-1234';
       const encrypted = vault.encrypt(apiKey);
 
-      const resolved = broker.resolvePlaceholders(`Header: Bearer {{vault:${encrypted}}}`);
+      const resolved = broker.resolvePlaceholders(`Header: Bearer {{vault:${encrypted}}}`, 'system');
       expect(resolved).toContain(apiKey);
 
       // Log event into EventLedger containing the resolved payload

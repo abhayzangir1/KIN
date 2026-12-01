@@ -66,8 +66,8 @@ jobs:
       - name: Gate 3 — Package Standalone Sidecar Binary
         run: node core/scripts/package_binary.js
 
-      - name: Gate 4 — Core Vitest Test Suite
-        run: npm run test --workspace=core
+      - name: Gate 4 — Core & UI Vitest Test Suites
+        run: npm test
 
       - name: Gate 5 — Tauri Cargo Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -75,33 +75,65 @@ jobs:
       - name: Gate 6 — Standalone Binary Boot & API Health Check
         shell: bash
         run: |
+          set -euo pipefail
           echo "Resolving packaged binary path..."
           if [ -f "./src-tauri/binaries/kin-core.exe" ]; then
-            BINARY_PATH="./src-tauri/binaries/kin-core.exe"
+            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core.exe"
           elif [ -f "./src-tauri/binaries/kin-core" ]; then
-            BINARY_PATH="./src-tauri/binaries/kin-core"
+            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core"
           elif [ -f "./core/binaries/kin-core.exe" ]; then
-            BINARY_PATH="./core/binaries/kin-core.exe"
+            BINARY_PATH="$(pwd)/core/binaries/kin-core.exe"
           elif [ -f "./core/binaries/kin-core" ]; then
-            BINARY_PATH="./core/binaries/kin-core"
+            BINARY_PATH="$(pwd)/core/binaries/kin-core"
           else
             echo "ERROR: Standalone sidecar binary not found!"
             exit 1
           fi
           chmod +x "$BINARY_PATH" || true
-          echo "Launching packaged daemon in isolated temp dir: $BINARY_PATH"
+
           TEST_DATA_DIR="$(mktemp -d)"
-          KIN_DB_PATH=":memory:" KIN_DATA_DIR="$TEST_DATA_DIR" KIN_PORT=54399 "$BINARY_PATH" &
+          NATIVE_DATA_DIR="$TEST_DATA_DIR"
+          case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*)
+              NATIVE_DATA_DIR="$(cygpath -m "$TEST_DATA_DIR")"
+              ;;
+          esac
+
+          DAEMON_PID=""
+          cleanup() {
+            if [ -n "$DAEMON_PID" ]; then
+              kill -9 "$DAEMON_PID" 2>/dev/null || true
+            fi
+            pkill -9 -f kin-core 2>/dev/null || true
+            taskkill //F //IM kin-core.exe 2>/dev/null || true
+            rm -rf "$TEST_DATA_DIR" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "Launching packaged daemon in isolated temp dir ($NATIVE_DATA_DIR): $BINARY_PATH"
+          (
+            cd "$TEST_DATA_DIR"
+            KIN_DB_PATH=":memory:" KIN_DATA_DIR="$NATIVE_DATA_DIR" KIN_PORT=54399 "$BINARY_PATH"
+          ) &
           DAEMON_PID=$!
 
           echo "Querying daemon health endpoint..."
           curl -sS --fail --retry 30 --retry-delay 1 --retry-connrefused --retry-max-time 60 http://127.0.0.1:54399/api/health
 
-          echo "Stopping test daemon..."
-          kill -9 $DAEMON_PID 2>/dev/null || true
-          rm -rf "$TEST_DATA_DIR" 2>/dev/null || true
-          pkill -9 -f kin-core 2>/dev/null || true
-          taskkill //F //IM kin-core.exe 2>/dev/null || true
+          echo "Verifying embedded SEA UI root endpoint and security headers..."
+          ROOT_HEADERS="$TEST_DATA_DIR/root_headers.txt"
+          ROOT_BODY="$TEST_DATA_DIR/root_body.html"
+          ROOT_STATUS="$(curl -sS -o "$ROOT_BODY" -D "$ROOT_HEADERS" -w "%{http_code}" http://127.0.0.1:54399/)"
+          if [ "$ROOT_STATUS" != "200" ]; then
+            echo "ERROR: Expected HTTP 200 from /, got $ROOT_STATUS"
+            exit 1
+          fi
+          if ! grep -qi "^X-Content-Type-Options:[[:space:]]*nosniff" "$ROOT_HEADERS"; then
+            echo "ERROR: Missing X-Content-Type-Options: nosniff header on /"
+            cat "$ROOT_HEADERS"
+            exit 1
+          fi
+          echo "Daemon verified operational (HEALTH=200, ROOT=200, nosniff present)."
 
       - name: Build Tauri Desktop Package & Publish Release Assets
         uses: tauri-apps/tauri-action@v0

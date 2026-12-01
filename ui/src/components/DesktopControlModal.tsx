@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useKinStore } from '../store/kinStore.js';
 import {
   X,
@@ -51,6 +51,32 @@ export const DesktopControlModal: React.FC = () => {
   const [screenshotPreview, setScreenshotPreview] = useState<string | null>(null);
   const [screenshotMeta, setScreenshotMeta] = useState<{ isHeadless?: boolean; notice?: string; sessionId?: number } | null>(null);
   const [launchFeedback, setLaunchFeedback] = useState<{ name: string; success: boolean; msg?: string } | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleFeedbackClear = (ms: number) => {
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setLaunchFeedback(null);
+    }, ms);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktopControlModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDesktopControlModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDesktopControlModalOpen, setDesktopControlModalOpen]);
 
   // New Routine Form State
   const [routinePrompt, setRoutinePrompt] = useState('');
@@ -76,42 +102,42 @@ export const DesktopControlModal: React.FC = () => {
       success: res.success,
       msg: res.success ? 'Launched successfully' : res.error || 'Failed to launch',
     });
-    setTimeout(() => setLaunchFeedback(null), 3000);
+    scheduleFeedbackClear(3000);
     await fetchActiveWindows();
   };
 
   const handleFocusWindow = async (win: any) => {
-    const res: any = await focusWindow(win.pid || win.handle || win.title);
+    const res: any = await focusWindow(win?.pid || win?.handle || win?.title);
     if (res && res.success) {
       if (res.focusLocked) {
         setLaunchFeedback({
-          name: win.title || win.processName,
+          name: win?.title || win?.processName,
           success: true,
           msg: `Taskbar alert flashed. Windows background focus lock prevented direct foreground theft without user interaction.`,
         });
       } else {
         setLaunchFeedback({
-          name: win.title || win.processName,
+          name: win?.title || win?.processName,
           success: true,
           msg: `Window activated and brought to foreground.`,
         });
       }
     } else {
       setLaunchFeedback({
-        name: win.title || win.processName,
+        name: win?.title || win?.processName,
         success: false,
         msg: res?.error || 'Failed to focus window',
       });
     }
-    setTimeout(() => setLaunchFeedback(null), 5000);
+    scheduleFeedbackClear(5000);
   };
 
   const handleCloseWindow = async (win: any) => {
-    const res = await closeWindow(win.pid || win.handle || win.title);
+    const res = await closeWindow(win?.pid || win?.handle || win?.title);
     if (!res?.success) {
       addToast(res?.error || 'Failed to close window', 'error');
     } else {
-      addToast(`Closed window "${win.title || win.processName || win.pid}"`, 'info');
+      addToast(`Closed window "${win?.title || win?.processName || win?.pid}"`, 'info');
       await fetchActiveWindows();
     }
   };
@@ -140,7 +166,7 @@ export const DesktopControlModal: React.FC = () => {
         success: true,
         msg: `Navigated to ${targetUrl.trim()}`,
       });
-      setTimeout(() => setLaunchFeedback(null), 3000);
+      scheduleFeedbackClear(3000);
     }
   };
 
@@ -157,16 +183,16 @@ export const DesktopControlModal: React.FC = () => {
     }
   };
 
-  const filteredApps = discoveredApps.filter(
+  const filteredApps = (discoveredApps ?? []).filter(
     (a) =>
-      a.name.toLowerCase().includes(appSearch.toLowerCase()) ||
-      a.executablePath.toLowerCase().includes(appSearch.toLowerCase())
+      (a?.name ?? '').toLowerCase().includes(appSearch.toLowerCase()) ||
+      (a?.executablePath ?? '').toLowerCase().includes(appSearch.toLowerCase())
   );
 
-  const filteredWindows = activeWindows.filter(
+  const filteredWindows = (activeWindows ?? []).filter(
     (w) =>
-      w.title.toLowerCase().includes(windowSearch.toLowerCase()) ||
-      w.processName.toLowerCase().includes(windowSearch.toLowerCase())
+      (w?.title ?? '').toLowerCase().includes(windowSearch.toLowerCase()) ||
+      (w?.processName ?? '').toLowerCase().includes(windowSearch.toLowerCase())
   );
 
   return (
@@ -207,32 +233,32 @@ export const DesktopControlModal: React.FC = () => {
             onClick={() => setActiveTab('apps')}
             className={`py-3 px-3 border-b-2 font-medium flex items-center space-x-2 transition ${
               activeTab === 'apps'
-                ? 'border-blue-500 text-blue-400 font-bold'
-                : 'border-transparent text-gray-400 hover:text-gray-200'
+                ? 'border-blue-500 text-blue-500 dark:text-blue-400 font-bold'
+                : 'border-transparent text-kin-muted hover:text-kin-text'
             }`}
           >
             <Monitor className="w-3.5 h-3.5" />
-            <span>Installed Apps ({discoveredApps.length})</span>
+            <span>Installed Apps ({(discoveredApps ?? []).length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('windows')}
             className={`py-3 px-3 border-b-2 font-medium flex items-center space-x-2 transition ${
               activeTab === 'windows'
-                ? 'border-blue-500 text-blue-400 font-bold'
-                : 'border-transparent text-gray-400 hover:text-gray-200'
+                ? 'border-blue-500 text-blue-500 dark:text-blue-400 font-bold'
+                : 'border-transparent text-kin-muted hover:text-kin-text'
             }`}
           >
             <Layers className="w-3.5 h-3.5" />
-            <span>Active Windows ({activeWindows.length})</span>
+            <span>Active Windows ({(activeWindows ?? []).length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('browser')}
             className={`py-3 px-3 border-b-2 font-medium flex items-center space-x-2 transition ${
               activeTab === 'browser'
-                ? 'border-blue-500 text-blue-400 font-bold'
-                : 'border-transparent text-gray-400 hover:text-gray-200'
+                ? 'border-blue-500 text-blue-500 dark:text-blue-400 font-bold'
+                : 'border-transparent text-kin-muted hover:text-kin-text'
             }`}
           >
             <Globe className="w-3.5 h-3.5" />
@@ -243,12 +269,12 @@ export const DesktopControlModal: React.FC = () => {
             onClick={() => setActiveTab('routines')}
             className={`py-3 px-3 border-b-2 font-medium flex items-center space-x-2 transition ${
               activeTab === 'routines'
-                ? 'border-blue-500 text-blue-400 font-bold'
-                : 'border-transparent text-gray-400 hover:text-gray-200'
+                ? 'border-blue-500 text-blue-500 dark:text-blue-400 font-bold'
+                : 'border-transparent text-kin-muted hover:text-kin-text'
             }`}
           >
             <Clock className="w-3.5 h-3.5" />
-            <span>Proactive Routines ({routines.length})</span>
+            <span>Proactive Routines ({(routines ?? []).length})</span>
           </button>
         </div>
 
@@ -350,21 +376,21 @@ export const DesktopControlModal: React.FC = () => {
               ) : (
                 filteredApps.map((app, idx) => (
                   <div
-                    key={`${app.name}-${idx}`}
+                    key={`${app?.name ?? 'app'}-${idx}`}
                     className="p-3 rounded-xl bg-kin-card border border-kin-border flex items-center justify-between hover:border-kin-accent/40 transition"
                   >
                     <div className="truncate mr-3">
-                      <div className="font-bold text-kin-text text-[13px]">{app.name}</div>
+                      <div className="font-bold text-kin-text text-[13px]">{app?.name || 'Unnamed App'}</div>
                       <div className="text-[10px] font-mono text-kin-muted truncate mt-0.5">
-                        {app.executablePath}
+                        {app?.executablePath || ''}
                       </div>
                       <span className="text-[9px] px-1.5 py-0.2 rounded bg-kin-surface text-kin-muted border border-kin-border font-mono">
-                        {app.category || app.source || 'application'}
+                        {app?.category || app?.source || 'application'}
                       </span>
                     </div>
 
                     <button
-                      onClick={() => handleLaunch(app.executablePath || app.name, app.name)}
+                      onClick={() => handleLaunch(app?.executablePath || app?.name || '', app?.name || 'App')}
                       className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold transition shrink-0"
                     >
                       <Play className="w-3 h-3 fill-current" />
@@ -405,15 +431,15 @@ export const DesktopControlModal: React.FC = () => {
               {filteredWindows.length === 0 ? (
                 <div className="text-center py-12 text-kin-muted italic">No top-level windows detected.</div>
               ) : (
-                filteredWindows.map((win) => (
+                filteredWindows.map((win, idx) => (
                   <div
-                    key={win.handle}
+                    key={win?.handle ?? idx}
                     className="p-3 rounded-xl bg-kin-card border border-kin-border flex items-center justify-between hover:border-kin-accent/40 transition"
                   >
                     <div className="truncate mr-3">
-                      <div className="font-bold text-kin-text text-[13px] truncate">{win.title}</div>
+                      <div className="font-bold text-kin-text text-[13px] truncate">{win?.title || 'Untitled Window'}</div>
                       <div className="text-[10px] font-mono text-kin-muted mt-0.5">
-                        Process: {win.processName} | PID: {win.pid} | HWND: {win.handle}
+                        Process: {win?.processName || 'unknown'} | PID: {win?.pid ?? '—'} | HWND: {win?.handle ?? '—'}
                       </div>
                     </div>
 
@@ -499,9 +525,11 @@ export const DesktopControlModal: React.FC = () => {
                   <span>KIN Repository</span>
                 </button>
 
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                  Remote Port 9222 Active
-                </span>
+                {browserStatus?.active && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-500 dark:text-blue-400 border border-blue-500/20">
+                    Remote Port 9222 Active
+                  </span>
+                )}
               </div>
 
               {/* Direct URL Navigation Bar */}

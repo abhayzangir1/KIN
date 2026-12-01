@@ -103,7 +103,7 @@ export const ArtifactSidePane: React.FC<ArtifactSidePaneProps> = ({ isOpen, onCl
       decision === 'proceed'
         ? `[Artifact Approved] Proceed with ${label}${rangeTag}${note ? `: ${note}` : ''}`
         : `[Revision Requested] ${label}${rangeTag}: ${note || 'Please revise and re-verify.'}`;
-    await sendMessage(activeChannelId, message);
+    await sendMessage(message, activeChannelId);
     setLineRange('');
     setCommentText('');
     addToast(decision === 'proceed' ? 'Artifact approved' : 'Revision requested', 'success');

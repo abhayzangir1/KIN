@@ -4,6 +4,7 @@ export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
     exclude: ['**/node_modules/**', '**/.kin/**', '**/dist/**'],
+    globalSetup: ['./test/vitest.global-setup.ts'],
     fileParallelism: false,
     pool: 'threads',
     testTimeout: 30000,

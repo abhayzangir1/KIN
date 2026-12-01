@@ -168,7 +168,7 @@ describe('Skeptical Audit Remediation Verification Suite', () => {
         Date.now()
       );
 
-      const resolved = broker.resolvePlaceholders('Authorization: Bearer {{vault:CAPPED_KEY}}');
+      const resolved = broker.resolvePlaceholders('Authorization: Bearer {{vault:CAPPED_KEY}}', 'agent-tester');
       expect(resolved).toContain('[DENIED_SPEND_CAP_EXCEEDED:CAPPED_KEY]');
       expect(resolved).not.toContain(secretValue);
     });
@@ -195,7 +195,7 @@ describe('Skeptical Audit Remediation Verification Suite', () => {
         Date.now()
       );
 
-      const resolved = broker.resolvePlaceholders('Authorization: Bearer {{vault:VALID_KEY}}');
+      const resolved = broker.resolvePlaceholders('Authorization: Bearer {{vault:VALID_KEY}}', 'agent-tester');
       expect(resolved).toBe(`Authorization: Bearer ${secretValue}`);
     });
   });

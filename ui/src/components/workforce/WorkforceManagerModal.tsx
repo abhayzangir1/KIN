@@ -236,7 +236,7 @@ export const WorkforceManagerModal: React.FC = () => {
               <span>Specialists: {specialists.length}</span>
             </span>
             <span className="px-2.5 py-1 rounded-lg bg-kin-surface border border-kin-border flex items-center space-x-1">
-              <span className={`w-1.5 h-1.5 rounded-full ${activeCount > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full ${activeCount > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-kin-subtle'}`} />
               <span>Active Runs: {activeCount}</span>
             </span>
           </div>

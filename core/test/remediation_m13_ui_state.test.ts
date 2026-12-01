@@ -117,7 +117,7 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
         name: 'm13-genuine-connector',
         config: {
           command: 'node',
-          args: ['-e', 'console.log("mcp ready")'],
+          args: ['--version'],
           env: { KIN_ENV: 'production' },
           disabled: false,
         },

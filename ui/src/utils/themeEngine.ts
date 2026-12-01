@@ -159,7 +159,7 @@ const THEME_STORAGE_KEY = 'kin_theme_settings';
  * Load persisted theme settings or initialize with Deep Ocean Haze / Light Sky Blue default
  */
 export function loadInitialThemeSettings(): ThemeSettings {
-  if (typeof window === 'undefined') {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
     return THEME_PRESETS['ocean-haze'];
   }
 
@@ -167,7 +167,7 @@ export function loadInitialThemeSettings(): ThemeSettings {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.mode) {
+      if (parsed && typeof parsed === 'object' && (parsed.mode === 'dark' || parsed.mode === 'light')) {
         return {
           ...THEME_PRESETS[parsed.mode === 'light' ? 'sky-blue' : 'ocean-haze'],
           ...parsed,
@@ -190,7 +190,7 @@ export function loadInitialThemeSettings(): ThemeSettings {
  * Persist theme settings to localStorage
  */
 export function saveThemeSettings(settings: ThemeSettings): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, JSON.stringify(settings));
     localStorage.setItem('kin_theme', settings.mode);
@@ -199,11 +199,30 @@ export function saveThemeSettings(settings: ThemeSettings): void {
   }
 }
 
+function isExternalFontEgressAllowed(): boolean {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+  try {
+    const masterFlag = localStorage.getItem('kin_master_egress_enabled');
+    if (masterFlag !== null) {
+      return masterFlag === 'true';
+    }
+    const globalConsent = localStorage.getItem('kin_egress_consent_global');
+    if (globalConsent) {
+      const parsed = JSON.parse(globalConsent);
+      return parsed?.masterEgressEnabled === true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
- * Dynamically inject Google Fonts stylesheet for selected font
+ * Dynamically inject Google Fonts stylesheet for selected font (gated by egress consent)
  */
 function ensureFontLoaded(fontFamilyId: string): void {
   if (typeof document === 'undefined') return;
+  if (!isExternalFontEgressAllowed()) return;
   const font = AVAILABLE_FONTS.find((f) => f.id === fontFamilyId || f.family === fontFamilyId);
   if (!font?.googleFont) return;
 
@@ -220,14 +239,18 @@ function ensureFontLoaded(fontFamilyId: string): void {
 /**
  * Convert hex/rgb to subtle hover and secondary alpha variations
  */
-function hexToRgba(hex: string, alpha: number): string {
-  if (hex.startsWith('rgba')) return hex;
-  let clean = hex.replace('#', '');
+export function hexToRgba(hex: string, alpha: number): string {
+  if (typeof hex !== 'string') return 'rgba(0, 0, 0, 0)';
+  const trimmed = hex.trim();
+  if (trimmed.startsWith('rgba(') || trimmed.startsWith('rgb(')) return trimmed;
+  let clean = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+  if (!/^([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(clean)) {
+    return 'transparent';
+  }
   if (clean.length === 3) {
     clean = clean.split('').map((c) => c + c).join('');
   }
   const num = parseInt(clean, 16);
-  if (isNaN(num)) return hex;
   const r = (num >> 16) & 255;
   const g = (num >> 8) & 255;
   const b = num & 255;
@@ -260,6 +283,10 @@ export function applyThemeToDom(settings: ThemeSettings): void {
   root.style.setProperty('--kin-accent', settings.accentColor);
   root.style.setProperty('--kin-text', settings.textColor);
   root.style.setProperty('--kin-muted', settings.mutedColor);
+  root.style.setProperty(
+    '--kin-subtle',
+    settings.mode === 'dark' ? 'rgba(148, 163, 184, 0.72)' : 'rgba(71, 85, 105, 0.78)'
+  );
 
   // Border & Contrast Handling
   let finalBorder = settings.borderColor;

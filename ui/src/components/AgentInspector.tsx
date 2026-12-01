@@ -287,16 +287,29 @@ export const AgentInspector: React.FC = () => {
   };
 
   const handleCopyArtifactContent = () => {
-    if (!selectedArtifact?.content) return;
-    navigator.clipboard.writeText(selectedArtifact.content);
-    setCopiedFile(true);
-    setTimeout(() => setCopiedFile(false), 2000);
+    if (!selectedArtifact?.content || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(selectedArtifact.content)
+      .then(() => {
+        setCopiedFile(true);
+        setTimeout(() => setCopiedFile(false), 2000);
+      })
+      .catch(() => {
+        addToast('Failed to copy artifact content', 'warning');
+      });
   };
 
   const handleCopyPath = (pathText: string) => {
-    navigator.clipboard.writeText(pathText);
-    setCopiedPath(true);
-    setTimeout(() => setCopiedPath(false), 2000);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(pathText)
+      .then(() => {
+        setCopiedPath(true);
+        setTimeout(() => setCopiedPath(false), 2000);
+      })
+      .catch(() => {
+        addToast('Failed to copy path', 'warning');
+      });
   };
 
   // Upload handlers
@@ -657,7 +670,7 @@ export const AgentInspector: React.FC = () => {
                   isBinary={activeGitDiff.isBinary}
                   isLoading={isLoadingDiff}
                   onStage={() => stageGitFile(activeGitDiff.path, true)}
-                  onRevert={() => revertGitFile(activeGitDiff.path)}
+                  onRevert={() => handleRevert(activeGitDiff.path)}
                 />
               </div>
             </div>
@@ -1105,7 +1118,7 @@ export const AgentInspector: React.FC = () => {
                   isBinary={activeGitDiff?.isBinary}
                   isLoading={isLoadingDiff}
                   onStage={() => activeGitDiff?.path && stageGitFile(activeGitDiff.path, true)}
-                  onRevert={() => activeGitDiff?.path && revertGitFile(activeGitDiff.path)}
+                  onRevert={() => activeGitDiff?.path && handleRevert(activeGitDiff.path)}
                 />
               </div>
             </div>
@@ -1872,20 +1885,20 @@ export const AgentInspector: React.FC = () => {
                     Topology & Model Readiness ({agents.length})
                   </div>
                   {agents.map((ag) => {
-                    const cleanModel = ag.activeModelId?.replace(/^ollama\//, '') || '';
-                    const isInstalled =
-                      ollamaStatus.online &&
-                      ollamaStatus.models.some((m) => m === cleanModel || m.startsWith(cleanModel));
-                    const badgeClass = !ollamaStatus.online
-                      ? 'bg-red-500/10 text-red-400 border-red-500/30'
-                      : isInstalled
+                    const isReady = isAgentAvailable(ag, ollamaStatus, credentials, availableModels);
+                    const isLocalOllama =
+                      !ag.activeModelId?.includes('/') || ag.activeModelId?.startsWith('ollama/');
+                    const needsPull = !isReady && isLocalOllama && ollamaStatus.online;
+                    const badgeClass = isReady
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                      : 'bg-amber-500/10 text-amber-400 border-amber-500/30';
-                    const badgeText = !ollamaStatus.online
-                      ? '🔴 Offline'
-                      : isInstalled
+                      : needsPull
+                      ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                      : 'bg-red-500/10 text-red-400 border-red-500/30';
+                    const badgeText = isReady
                       ? '🟢 Ready'
-                      : '🟡 Needs Pull';
+                      : needsPull
+                      ? '🟡 Needs Pull'
+                      : '🔴 Offline';
 
                     return (
                       <div
@@ -1973,8 +1986,8 @@ export const AgentInspector: React.FC = () => {
                   </p>
 
                   <button
-                    onClick={() => runAgentEvaluation(currentAgent.id)}
-                    disabled={evaluationsLoading}
+                    onClick={() => currentAgent && runAgentEvaluation(currentAgent.id)}
+                    disabled={evaluationsLoading || !currentAgent}
                     className="w-full flex items-center justify-center space-x-1.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-semibold font-mono transition shadow cursor-pointer disabled:opacity-40"
                   >
                     {evaluationsLoading ? (
@@ -2041,7 +2054,7 @@ export const AgentInspector: React.FC = () => {
                               {Object.entries(ev.rubricMetrics).map(([metric, val]) => (
                                 <div key={metric} className="flex justify-between items-center text-kin-muted font-mono">
                                   <span className="capitalize">{metric.replace(/([A-Z])/g, ' $1')}</span>
-                                  <span className="text-white font-bold">{Math.round((val as number) > 1 ? (val as number) : (val as number) * 100)}%</span>
+                                  <span className="text-kin-text font-bold">{Math.round((val as number) > 1 ? (val as number) : (val as number) * 100)}%</span>
                                 </div>
                               ))}
                             </div>

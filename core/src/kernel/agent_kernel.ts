@@ -7,7 +7,6 @@
 import { KinDatabase } from '../storage/db.js';
 import { AgentRun, RunState } from '../domain/types.js';
 import { EventLedger } from '../security/event_ledger.js';
-import { SecretBroker } from '../security/secret_broker.js';
 import { v4 as uuidv4 } from 'uuid';
 import { RunStateMachine, StateTransitionError, RUN_STATE_TRANSITIONS, type AuthoritativeRunState } from './state_machine.js';
 

@@ -20,56 +20,88 @@ pub fn validate_jail_path(jail_root: String, target_path: String) -> JailValidat
 pub struct FilesystemJail;
 
 impl FilesystemJail {
+    fn normalize_sensitive_component(raw: &str) -> String {
+        if raw == ".." {
+            return "..".to_string();
+        }
+        let lower = raw.to_lowercase();
+        // Strip Windows NTFS Alternate Data Stream suffix (e.g. ".env::$DATA", "vault.key:stream")
+        // while preserving a leading Windows drive prefix (e.g. "c:").
+        let no_ads = if lower.len() >= 2
+            && lower.as_bytes()[0].is_ascii_alphabetic()
+            && lower.as_bytes()[1] == b':'
+        {
+            match lower[2..].split(':').next() {
+                Some(rest) => format!("{}{}", &lower[..2], rest),
+                None => lower,
+            }
+        } else {
+            lower.split(':').next().unwrap_or(&lower).to_string()
+        };
+        // Strip Windows trailing dots and spaces (e.g. ".env.", ".env ")
+        no_ads.trim_end_matches(&['.', ' '][..]).to_string()
+    }
+
+    fn is_sensitive_filename(name: &str) -> bool {
+        name == ".env"
+            || name.starts_with(".env.")
+            || name.ends_with(".env")
+            || name == "vault.key"
+            || name == "ipc_auth.token"
+            || name.starts_with("kin_storage.sqlite")
+            || name.ends_with(".sqlite")
+            || name.ends_with(".sqlite3")
+            || name.ends_with(".sqlite-wal")
+            || name.ends_with(".sqlite-shm")
+            || name == ".npmrc"
+            || name == ".pypirc"
+            || name == "id_rsa"
+            || name == "id_ed25519"
+            || name == "id_ecdsa"
+            || name == "id_dsa"
+    }
+
     /// Checks whether a given path matches sensitive file patterns (credentials, keys, sqlite databases, etc.)
     pub fn is_sensitive_pattern<P: AsRef<Path>>(path: P) -> bool {
         let p = path.as_ref();
-        let path_str = p.to_string_lossy().replace('\\', "/").to_lowercase();
-        let file_name = p
-            .file_name()
-            .map(|f| f.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let path_str = p.to_string_lossy().replace('\\', "/");
 
-        // 1. Exact or suffix/prefix matches on file/dir name
-        if file_name == ".env"
-            || file_name.starts_with(".env.")
-            || file_name.ends_with(".env")
-            || file_name == "vault.key"
-            || file_name == "ipc_auth.token"
-            || file_name.starts_with("kin_storage.sqlite")
-            || file_name.ends_with(".sqlite")
-            || file_name.ends_with(".sqlite3")
-            || file_name.ends_with(".sqlite-wal")
-            || file_name.ends_with(".sqlite-shm")
-            || file_name == ".npmrc"
-            || file_name == ".pypirc"
-            || file_name == "id_rsa"
-            || file_name == "id_ed25519"
-            || file_name == "id_ecdsa"
-            || file_name == "id_dsa"
-        {
-            return true;
+        let segs: Vec<String> = path_str
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(Self::normalize_sensitive_component)
+            .collect();
+
+        // 1. Exact or suffix/prefix matches on normalized final component (catches ADS & trailing dots/spaces)
+        if let Some(last) = segs.last() {
+            if Self::is_sensitive_filename(last) {
+                return true;
+            }
         }
 
-        // 2. Specific directory and full path patterns
-        if path_str.ends_with("/.git/config")
-            || path_str == ".git/config"
-            || path_str.ends_with("/.git/credentials")
-            || path_str == ".git/credentials"
-            || path_str.starts_with(".git/")
-            || path_str == ".git"
-            || path_str.contains("/.git/")
-            || path_str.contains("/.ssh/")
-            || path_str.starts_with(".ssh/")
-            || path_str == ".ssh"
-            || path_str.ends_with("/.ssh")
-            || path_str.contains("/.aws/")
-            || path_str.starts_with(".aws/")
-            || path_str == ".aws"
-            || path_str.ends_with("/.aws")
-            || ((path_str.contains("/.kin/") || path_str.starts_with(".kin/"))
-                && !path_str.contains("/.kin/worktrees/"))
-        {
-            return true;
+        // Also check Path::file_name() in case of platform-specific parsing
+        if let Some(fname) = p.file_name() {
+            let norm_fname = Self::normalize_sensitive_component(&fname.to_string_lossy());
+            if Self::is_sensitive_filename(&norm_fname) {
+                return true;
+            }
+        }
+
+        // 2. Segment-based directory protections (including directory endpoints, sensitive directory names, and .kin/worktrees rules)
+        for (i, seg) in segs.iter().enumerate() {
+            if Self::is_sensitive_filename(seg) {
+                return true;
+            }
+            if seg == ".git" || seg == ".ssh" || seg == ".aws" {
+                return true;
+            }
+            if seg == ".kin" {
+                let next_is_worktrees = segs.get(i + 1).map(|s| s.as_str()) == Some("worktrees");
+                let has_traversal_after = segs[i + 1..].iter().any(|s| s == "..");
+                if !next_is_worktrees || has_traversal_after {
+                    return true;
+                }
+            }
         }
 
         false
@@ -129,7 +161,19 @@ impl FilesystemJail {
             };
         }
 
-        // 2. Canonicalize the root directory (must exist)
+        // Reject rooted-without-drive paths (e.g. `\Windows\System32` or `/foo` on Windows)
+        if target.has_root() && !target.is_absolute() {
+            return JailValidationResult {
+                is_valid: false,
+                canonical_path: None,
+                error: Some(format!(
+                    "SECURITY JAIL VIOLATION: Rooted path without drive prefix prohibited: '{:?}'",
+                    target_raw
+                )),
+            };
+        }
+
+        // 2. Canonicalize the root directory (must exist and be a directory)
         let canonical_root = match root.canonicalize() {
             Ok(p) => p,
             Err(e) => {
@@ -141,15 +185,26 @@ impl FilesystemJail {
             }
         };
 
-        // 2. Resolve absolute target path relative to jail_root if relative
+        if !canonical_root.is_dir() {
+            return JailValidationResult {
+                is_valid: false,
+                canonical_path: None,
+                error: Some(format!(
+                    "Invalid jail root '{:?}': path is not a directory",
+                    root
+                )),
+            };
+        }
+
+        // 3. Resolve absolute target path relative to jail_root if relative
         let resolved_target = if target.is_absolute() {
             target.to_path_buf()
         } else {
             root.join(target)
         };
 
-        // 3. For existing files/directories, use canonicalize directly
-        // For files that do not exist yet (e.g. before write), canonicalize the parent directory
+        // 4. For existing files/directories, use canonicalize directly.
+        // For non-existing targets, walk up to the closest existing ancestor while rejecting dangling symlinks.
         let canonical_target = if resolved_target.exists() {
             match resolved_target.canonicalize() {
                 Ok(p) => p,
@@ -162,11 +217,22 @@ impl FilesystemJail {
                 }
             }
         } else {
-            // Find the closest existing ancestor
             let mut current = resolved_target.clone();
             let mut suffix = PathBuf::new();
 
             while !current.exists() {
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        return JailValidationResult {
+                            is_valid: false,
+                            canonical_path: None,
+                            error: Some(format!(
+                                "SECURITY JAIL VIOLATION: Dangling symlink prohibited: '{:?}'",
+                                current
+                            )),
+                        };
+                    }
+                }
                 if let Some(file_name) = current.file_name() {
                     suffix = Path::new(file_name).join(&suffix);
                     if let Some(parent) = current.parent() {

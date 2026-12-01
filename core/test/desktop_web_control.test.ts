@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execSync } from 'node:child_process';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { DesktopController } from '../src/computer/desktop_controller.js';
@@ -407,14 +408,25 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
   describe('9 & 10. CoreServer IPC Endpoints: Apps, Browser, Takeover, & Proactive Routines', () => {
     let server: CoreServer;
     let serverPort: number;
+    let testRepoDir: string;
 
     beforeEach(async () => {
-      server = new CoreServer({ port: 0, dbPath: testDbPath });
+      testRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-v12-repo-'));
+      execSync('git init --initial-branch=main', { cwd: testRepoDir, stdio: 'ignore' });
+      execSync('git config user.email "test@kin.local"', { cwd: testRepoDir, stdio: 'ignore' });
+      execSync('git config user.name "KIN Test"', { cwd: testRepoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(testRepoDir, 'README.md'), '# Desktop Web Control Test\n', 'utf-8');
+      execSync('git add README.md && git commit -m "init"', { cwd: testRepoDir, stdio: 'ignore' });
+
+      server = new CoreServer({ port: 0, dbPath: testDbPath, defaultRepoPath: testRepoDir });
       serverPort = await server.start();
     });
 
     afterEach(async () => {
       await server.stop();
+      try {
+        fs.rmSync(testRepoDir, { recursive: true, force: true });
+      } catch {}
     });
 
     it('GET /api/system/apps returns discovered installed desktop apps', async () => {
@@ -611,6 +623,13 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
       const tempImportDir = path.join(os.tmpdir(), `temp_endpoint_import_${Date.now()}`);
       const skillSubdir = path.join(tempImportDir, 'bundle-test-skill');
       fs.mkdirSync(skillSubdir, { recursive: true });
+      server.workspaceRepo.createProject({
+        id: `proj-skill-import-${Date.now()}`,
+        workspaceId: 'ws-default',
+        name: 'Skill Import Test Project',
+        repoPath: tempImportDir,
+        createdAt: Date.now(),
+      });
 
       const skillMd = `---
 name: bundle-test-skill
@@ -780,7 +799,7 @@ Imported skill instructions.`;
 
     it('POST /api/approvals creates approval and transitions run state to waiting_for_approval, and resolve updates run', async () => {
       // 1. Insert seed agent & run in test db
-      db.execute(`INSERT INTO workspaces (id, name, root_path, default_autonomy_mode, created_at, updated_at) VALUES ('ws-appr', 'Appr WS', '.', 'AUTO', 1, 1)`);
+      db.execute(`INSERT INTO workspaces (id, name, root_path, default_autonomy_mode, created_at, updated_at) VALUES ('ws-appr', 'Appr WS', ?, 'AUTO', 1, 1)`, testRepoDir);
       db.execute(`INSERT INTO agent_definitions (id, name, role, system_prompt, default_model_id, created_at) VALUES ('def-appr', 'A', 'A', 'A', 'ollama/test', 1)`);
       db.execute(`INSERT INTO agent_identities (id, workspace_id, definition_id, display_name, active_model_id, is_orchestrator, is_ephemeral, created_at, updated_at) VALUES ('agent-appr', 'ws-appr', 'def-appr', 'A', 'ollama/test', 0, 0, 1, 1)`);
       db.execute(`INSERT INTO agent_runs (id, agent_id, state, heartbeat_at, created_at) VALUES ('run-appr-1', 'agent-appr', 'running', 1, 1)`);

@@ -3,6 +3,7 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execSync } from 'node:child_process';
 import { CoreServer } from '../src/server/core_server.js';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
@@ -17,6 +18,13 @@ describe('Messaging Metadata & File Artifacts Deep Verification', () => {
   beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-metadata-test-'));
     dbPath = path.join(tempDir, 'kin_test.sqlite');
+    const repoDir = path.join(tempDir, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execSync('git init --initial-branch=main', { cwd: repoDir, stdio: 'ignore' });
+    execSync('git config user.email "test@kin.local"', { cwd: repoDir, stdio: 'ignore' });
+    execSync('git config user.name "KIN Test"', { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Metadata Test Repo\n', 'utf-8');
+    execSync('git add README.md && git commit -m "init"', { cwd: repoDir, stdio: 'ignore' });
 
     // Create mock project files
     fs.writeFileSync(path.join(tempDir, 'test_sample.txt'), 'Sample text file content for preview');
@@ -26,7 +34,7 @@ describe('Messaging Metadata & File Artifacts Deep Verification', () => {
     server = new CoreServer({
       port: 0,
       dbPath,
-      enableTauriEventBridge: false,
+      defaultRepoPath: repoDir,
     });
     testPort = await server.start();
 

@@ -243,14 +243,12 @@ export class ActivationEngine {
         };
       }
 
-      // 4c. Domain authority & role keyword match (if definition is provided)
+      // 4c. Domain authority & role keyword match (if definition is provided; suppress on agent messages to prevent bot storms)
       const def = definition || event.definition;
-      if (def) {
-        const contentLower = event.message.content.toLowerCase();
-
+      if (def && event.message.senderType !== 'agent') {
         // Check domain authority first
         const domainMatches = (def.domainAuthority || []).filter(
-          (d) => d.length > 2 && contentLower.includes(d.toLowerCase())
+          (d) => d.length > 2 && this.matchesWholeKeyword(event.message!.content, d)
         );
         if (domainMatches.length > 0) {
           return {
@@ -268,7 +266,7 @@ export class ActivationEngine {
           .toLowerCase()
           .split(/\s+/)
           .filter((w) => w.length > 2);
-        const roleMatches = roleWords.filter((w) => contentLower.includes(w));
+        const roleMatches = roleWords.filter((w) => this.matchesWholeKeyword(event.message!.content, w));
         if (roleMatches.length > 0) {
           return {
             shouldActivate: true,
@@ -398,6 +396,15 @@ export class ActivationEngine {
       }
     }
 
+    // Suppress unmentioned agent messages before greeting/name-in-text/keyword/fallback routing to prevent bot storms
+    if (message.senderType === 'agent') {
+      return {
+        action: 'none',
+        targetAgents: [],
+        reason: 'agent_no_mention_suppressed',
+      };
+    }
+
     // Greeting check per PRD § 6:
     // "If the complete meaning is only a greeting, with no task, special recipient, or broader participation request, one brief reply comes from Boss and no specialists are woken."
     if (this.isPureGreeting(message.content)) {
@@ -454,7 +461,6 @@ export class ActivationEngine {
 
     // 3. Condition 3: Domain relevance for channel members
     const specialists = channelMembers.filter((a) => !a.isOrchestrator && a.id !== message.senderId);
-    const contentLower = message.content.toLowerCase();
     const matchedSpecialists: SpecialistMatchInfo[] = [];
     const relevantSpecialists: AgentIdentity[] = [];
 
@@ -463,7 +469,7 @@ export class ActivationEngine {
       if (!def) continue;
 
       const domainMatches = (def.domainAuthority || []).filter(
-        (d) => d.length > 2 && contentLower.includes(d.toLowerCase())
+        (d) => d.length > 2 && this.matchesWholeKeyword(message.content, d)
       );
       if (domainMatches.length > 0) {
         relevantSpecialists.push(agent);
@@ -480,7 +486,7 @@ export class ActivationEngine {
         .toLowerCase()
         .split(/\s+/)
         .filter((w) => w.length > 2);
-      const roleMatches = roleWords.filter((w) => contentLower.includes(w));
+      const roleMatches = roleWords.filter((w) => this.matchesWholeKeyword(message.content, w));
       if (roleMatches.length > 0) {
         relevantSpecialists.push(agent);
         matchedSpecialists.push({
@@ -518,5 +524,21 @@ export class ActivationEngine {
       fallbackOrchestrator: boss,
       fallbackReason: 'No channel specialists matched request keywords; routing to lead orchestrator',
     };
+  }
+
+  public static matchesWholeKeyword(content: string, keyword: string): boolean {
+    const trimmed = keyword.trim();
+    if (!trimmed) return false;
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    try {
+      const rx = new RegExp(`(?<![a-zA-Z0-9_])${escaped}(?![a-zA-Z0-9_])`, 'i');
+      return rx.test(content);
+    } catch {
+      return false;
+    }
+  }
+
+  private matchesWholeKeyword(content: string, keyword: string): boolean {
+    return ActivationEngine.matchesWholeKeyword(content, keyword);
   }
 }

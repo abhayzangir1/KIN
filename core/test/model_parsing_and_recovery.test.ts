@@ -3,6 +3,13 @@ import { ModelGateway, ModelInvocationParams } from '../src/execution/model_gate
 
 describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () => {
   const originalEnv = { ...process.env };
+  const allowEgress = () => ({
+    masterEgressEnabled: true,
+    allowPrompts: true,
+    allowSharedMemory: false,
+    allowPrivateNotes: false,
+    allowDirectMessages: false,
+  });
 
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -92,7 +99,7 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
       });
       vi.stubGlobal('fetch', mockFetch);
 
-      const gateway = new ModelGateway({ groqApiKey: 'gsk_valid_key' });
+      const gateway = new ModelGateway({ groqApiKey: 'gsk_valid_key', egressConsentResolver: allowEgress });
       const result = await gateway.invokeModel({
         modelId: 'groq/llama-3.3-70b-versatile',
         messages: [{ role: 'user', content: 'Say hello' }],
@@ -124,7 +131,7 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
       });
       vi.stubGlobal('fetch', mockFetch);
 
-      const gateway = new ModelGateway({ openaiApiKey: 'sk-test' });
+      const gateway = new ModelGateway({ openaiApiKey: 'sk-test', egressConsentResolver: allowEgress });
 
       const invocationPromise = gateway.invokeModel({
         modelId: 'openai/gpt-4o',
@@ -177,7 +184,7 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
       });
       vi.stubGlobal('fetch', mockFetch);
 
-      const gateway = new ModelGateway({ openaiApiKey: 'sk-test' });
+      const gateway = new ModelGateway({ openaiApiKey: 'sk-test', egressConsentResolver: allowEgress });
       const result = await gateway.invokeModel({
         modelId: 'openai/gpt-4o',
         fallbackModelId: 'ollama/llama3',

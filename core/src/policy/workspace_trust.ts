@@ -29,13 +29,17 @@ const STATIC_TRUST_CANDIDATES = [
   'mcp.json',
   '.kin-plugin/plugin.json',
   '.claude-plugin/plugin.json',
+  'KIN.md',
+  'AGENTS.md',
+  'CLAUDE.md',
 ];
 
 const EXECUTABLE_SKILL_EXTENSIONS = new Set(['.ts', '.js', '.mjs', '.cjs', '.md', '.json']);
+const RULE_EXTENSIONS = new Set(['.md']);
 
 /**
  * Manages SHA-256 Workspace Trust verification for repository-local executable configs
- * (.kin/hooks.json, .kin/mcp.json, .kin/skills/*, .kin-plugin/plugin.json).
+ * (.kin/hooks.json, .kin/mcp.json, .kin/skills/*, .kin/rules/*.md, KIN.md, AGENTS.md, CLAUDE.md, .kin-plugin/plugin.json).
  * Quarantines repo-local configs until explicitly trusted by the operator, and
  * automatically re-quarantines if any tracked config file changes.
  */
@@ -68,42 +72,112 @@ export class WorkspaceTrustManager {
     this.enforceInTests = enforce;
   }
 
+  private normalizeRepoRoot(repoRoot: string): string {
+    const resolved = path.resolve(repoRoot);
+    let canonical = resolved;
+    try {
+      if (fs.existsSync(resolved)) {
+        canonical = fs.realpathSync(resolved);
+      }
+    } catch {
+      canonical = resolved;
+    }
+    if (process.platform === 'win32' && /^[A-Z]:/.test(canonical)) {
+      canonical = canonical[0].toLowerCase() + canonical.slice(1);
+    }
+    return canonical;
+  }
+
+  private findRecord(
+    records: Record<string, WorkspaceTrustRecord>,
+    root: string
+  ): WorkspaceTrustRecord | undefined {
+    if (records[root]) return records[root];
+    if (process.platform === 'win32') {
+      const lower = root.toLowerCase();
+      for (const [key, val] of Object.entries(records)) {
+        if (key.toLowerCase() === lower) {
+          return val;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private walkDirectoryFiles(root: string, subDir: string, extensions: Set<string>, found: string[]): void {
+    const targetDir = path.join(root, subDir);
+    if (!fs.existsSync(targetDir)) return;
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.statSync(targetDir);
+    } catch {
+      return;
+    }
+    if (!dirStat.isDirectory()) return;
+
+    const visitedDirs = new Set<string>();
+    const walk = (dir: string) => {
+      let realDir = dir;
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch {
+        return;
+      }
+      const visitKey = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+      if (visitedDirs.has(visitKey)) return;
+      visitedDirs.add(visitKey);
+
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) {
+          walk(full);
+        } else if (st.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (extensions.has(ext)) {
+            found.push(path.relative(root, full).replace(/\\/g, '/'));
+          }
+        }
+      }
+    };
+    walk(targetDir);
+  }
+
   private collectRepoConfigFiles(repoRoot: string): string[] {
-    const root = path.resolve(repoRoot);
+    const root = this.normalizeRepoRoot(repoRoot);
     const found: string[] = [];
 
     for (const rel of STATIC_TRUST_CANDIDATES) {
       const full = path.join(root, rel);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        found.push(rel.replace(/\\/g, '/'));
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          found.push(rel.replace(/\\/g, '/'));
+        }
+      } catch {
+        // Ignore broken symlink or inaccessible file
       }
     }
 
-    const skillsDir = path.join(root, '.kin', 'skills');
-    if (fs.existsSync(skillsDir) && fs.statSync(skillsDir).isDirectory()) {
-      const walk = (dir: string) => {
-        const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-        for (const entry of entries) {
-          if (entry.name.startsWith('.')) continue;
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            walk(full);
-          } else if (entry.isFile()) {
-            const ext = path.extname(entry.name).toLowerCase();
-            if (EXECUTABLE_SKILL_EXTENSIONS.has(ext)) {
-              found.push(path.relative(root, full).replace(/\\/g, '/'));
-            }
-          }
-        }
-      };
-      walk(skillsDir);
-    }
+    this.walkDirectoryFiles(root, path.join('.kin', 'skills'), EXECUTABLE_SKILL_EXTENSIONS, found);
+    this.walkDirectoryFiles(root, path.join('.kin', 'rules'), RULE_EXTENSIONS, found);
 
     return Array.from(new Set(found)).sort();
   }
 
   public computeConfigHash(repoRoot: string): { configHash: string; files: string[] } {
-    const root = path.resolve(repoRoot);
+    const root = this.normalizeRepoRoot(repoRoot);
     const files = this.collectRepoConfigFiles(root);
     const hash = crypto.createHash('sha256');
     for (const rel of files) {
@@ -139,13 +213,22 @@ export class WorkspaceTrustManager {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmp = `${this.storePath}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(records, null, 2), 'utf-8');
-    fs.renameSync(tmp, this.storePath);
+    const tmp = `${this.storePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tmp, this.storePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
   }
 
   public getTrustStatus(repoRoot: string): WorkspaceTrustStatus {
-    const root = path.resolve(repoRoot);
+    const root = this.normalizeRepoRoot(repoRoot);
     const { configHash, files } = this.computeConfigHash(root);
     if (files.length === 0) {
       return {
@@ -158,7 +241,7 @@ export class WorkspaceTrustManager {
     }
 
     const records = this.readStore();
-    const record = records[root];
+    const record = this.findRecord(records, root);
     if (!record) {
       return {
         repoRoot: root,
@@ -200,9 +283,17 @@ export class WorkspaceTrustManager {
   }
 
   public trustWorkspace(repoRoot: string, trustedBy: string = 'operator'): WorkspaceTrustStatus {
-    const root = path.resolve(repoRoot);
+    const root = this.normalizeRepoRoot(repoRoot);
     const { configHash, files } = this.computeConfigHash(root);
     const records = this.readStore();
+    if (process.platform === 'win32') {
+      const lower = root.toLowerCase();
+      for (const key of Object.keys(records)) {
+        if (key.toLowerCase() === lower && key !== root) {
+          delete records[key];
+        }
+      }
+    }
     records[root] = {
       repoRoot: root,
       configHash,
@@ -215,9 +306,17 @@ export class WorkspaceTrustManager {
   }
 
   public revokeTrust(repoRoot: string): WorkspaceTrustStatus {
-    const root = path.resolve(repoRoot);
+    const root = this.normalizeRepoRoot(repoRoot);
     const records = this.readStore();
     delete records[root];
+    if (process.platform === 'win32') {
+      const lower = root.toLowerCase();
+      for (const key of Object.keys(records)) {
+        if (key.toLowerCase() === lower) {
+          delete records[key];
+        }
+      }
+    }
     this.writeStore(records);
     return this.getTrustStatus(root);
   }

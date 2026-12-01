@@ -171,7 +171,7 @@ describe('Dynamic Skills & Disposable Tools Full Lifecycle Verification', () => 
       allowedCapabilities: ['skills:manage', 'skills', '*'],
     };
 
-    // 1. Create a disposable tool
+    // 1. Create a disposable tool (handlerCode skills start in candidate status awaiting approval)
     const createRes = await toolGateway.executeTool(
       'create_skill',
       {
@@ -184,8 +184,24 @@ describe('Dynamic Skills & Disposable Tools Full Lifecycle Verification', () => 
       ctx
     );
     expect(createRes.success).toBe(true);
+    expect(createRes.requiresApproval).toBe(true);
     const createdId = (createRes.output as any).skillId;
+    const approvalId = (createRes.output as any).approvalId;
     expect(createdId).toBeDefined();
+    expect(approvalId).toBeDefined();
+    expect((createRes.output as any).status).toBe('candidate');
+
+    // Unapproved skill execution must fail closed
+    const blockedRes = await toolGateway.executeTool(
+      'skill__disposable_validator',
+      { data: 'valid payload' },
+      ctx
+    );
+    expect(blockedRes.success).toBe(false);
+    expect(blockedRes.requiresApproval).toBe(true);
+
+    // Operator approves the candidate skill/tool
+    expect(toolGateway.getToolEngine()!.resolveToolApproval(approvalId, 'approved')).toBe(true);
 
     // 2. Execute via projected tool name skill__disposable_validator
     const invokeRes = await toolGateway.executeTool(

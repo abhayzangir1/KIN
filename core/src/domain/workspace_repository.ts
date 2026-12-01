@@ -322,7 +322,12 @@ export class WorkspaceRepository {
       } else {
         // Channel does not exist yet: dynamically auto-create channel to prevent foreign key errors
         let projId = 'proj-kin';
-        const anyProj = this.db.queryOne<{ id: string }>('SELECT id FROM projects ORDER BY created_at ASC LIMIT 1');
+        const requestedProj = projectId
+          ? this.db.queryOne<{ id: string }>('SELECT id FROM projects WHERE id = ?', projectId)
+          : undefined;
+        const anyProj = requestedProj
+          ? requestedProj
+          : this.db.queryOne<{ id: string }>('SELECT id FROM projects ORDER BY created_at ASC LIMIT 1');
         if (anyProj) {
           projId = anyProj.id;
         } else {

@@ -10,6 +10,13 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import puppeteer, { Browser, Page } from 'puppeteer-core';
 import { getDataDirectory } from '../storage/data_directory.js';
+import {
+  assertEgressAllowed,
+  isLoopbackOrLocalOllamaUrl,
+  isLoopbackUrl,
+  type EgressConsentSettings,
+} from '../security/egress_policy.js';
+import { isBlockedSsrfHostOrIp } from '../security/ssrf_guard.js';
 
 export interface BrowserSessionInfo {
   active: boolean;
@@ -105,9 +112,11 @@ export class BrowserController {
   private launchPromise: Promise<{ browser: Browser; page: Page }> | null = null;
   private lastKnownTitle: string = '';
 
-  private agentId?: string;
   private pageProvider?: () => Promise<{ page: Page; browser?: Browser }>;
   private onClose?: () => Promise<void> | void;
+  private egressConsentResolver?: () => EgressConsentSettings | undefined;
+  private currentNavigationIsLoopback: boolean = false;
+  private currentNavigationAllowLocalFile: boolean = false;
 
   constructor(
     customProfileDirOrOptions?:
@@ -119,10 +128,10 @@ export class BrowserController {
           browser?: Browser;
           pageProvider?: () => Promise<{ page: Page; browser?: Browser }>;
           onClose?: () => Promise<void> | void;
+          egressConsentResolver?: () => EgressConsentSettings | undefined;
         }
   ) {
     if (typeof customProfileDirOrOptions === 'object' && customProfileDirOrOptions !== null) {
-      this.agentId = customProfileDirOrOptions.agentId;
       if (customProfileDirOrOptions.page) {
         this.activePage = customProfileDirOrOptions.page;
       }
@@ -134,6 +143,9 @@ export class BrowserController {
       }
       if (customProfileDirOrOptions.onClose) {
         this.onClose = customProfileDirOrOptions.onClose;
+      }
+      if (customProfileDirOrOptions.egressConsentResolver) {
+        this.egressConsentResolver = customProfileDirOrOptions.egressConsentResolver;
       }
 
       const dataDir = getDataDirectory();
@@ -214,6 +226,57 @@ export class BrowserController {
     return undefined;
   }
 
+  public setEgressConsentResolver(resolver?: () => EgressConsentSettings | undefined): void {
+    this.egressConsentResolver = resolver;
+  }
+
+  private static isBlockedHostOrIp(rawHost: string, allowLoopback: boolean): boolean {
+    return isBlockedSsrfHostOrIp(rawHost, { allowLoopback, rejectObfuscatedIps: true });
+  }
+
+  private validateInterceptedRequestSync(reqUrl: string, allowLoopback: boolean = this.currentNavigationIsLoopback): {
+    allowed: boolean;
+    needsDnsCheck: boolean;
+    host?: string;
+  } {
+    let parsed: URL;
+    try {
+      parsed = new URL(reqUrl);
+    } catch {
+      return { allowed: false, needsDnsCheck: false };
+    }
+
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'about:' || proto === 'data:' || proto === 'blob:') {
+      return { allowed: true, needsDnsCheck: false };
+    }
+    if (proto === 'file:') {
+      return { allowed: this.currentNavigationAllowLocalFile, needsDnsCheck: false };
+    }
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
+      return { allowed: false, needsDnsCheck: false };
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (BrowserController.isBlockedHostOrIp(host, allowLoopback)) {
+      return { allowed: false, needsDnsCheck: false };
+    }
+
+    try {
+      assertEgressAllowed(parsed.toString(), 'browser', this.egressConsentResolver);
+    } catch {
+      return { allowed: false, needsDnsCheck: false };
+    }
+
+    const isIpLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+    const isLoopback = isLoopbackOrLocalOllamaUrl(parsed.toString());
+    if (isIpLiteral || isLoopback) {
+      return { allowed: true, needsDnsCheck: false };
+    }
+
+    return { allowed: true, needsDnsCheck: true, host };
+  }
+
   public findBrowserExecutable(): string | undefined {
     return BrowserController.findBrowserExecutable();
   }
@@ -265,6 +328,7 @@ export class BrowserController {
         const remoteUrl = options.remoteDebuggingUrl || process.env.KIN_REMOTE_DEBUG_URL;
         if (remoteUrl) {
           try {
+            assertEgressAllowed(remoteUrl, 'browser', this.egressConsentResolver);
             const resp = await fetch(`${remoteUrl.replace(/\/$/, '')}/json/version`, {
               signal: AbortSignal.timeout(500),
             });
@@ -377,28 +441,124 @@ export class BrowserController {
       });
       if (typeof (page as any).setRequestInterception === 'function') {
         page.on('request', (req: any) => {
+          const reqUrl = String(req?.url?.() || '');
+          let frameObj: any = null;
           try {
-            const reqUrl = String(req?.url?.() || '');
-            const parsed = new URL(reqUrl);
-            const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+            frameObj = typeof req?.frame === 'function' ? req.frame() : null;
+          } catch {
+            frameObj = null;
+          }
+          const isMainFrameNav =
+            typeof req?.isNavigationRequest === 'function' &&
+            req.isNavigationRequest() &&
+            (!frameObj || typeof frameObj?.parentFrame !== 'function' || frameObj.parentFrame() === null);
+
+          let allowLoopbackForReq = this.currentNavigationIsLoopback;
+          const isNonLoopbackOrigin = (originUrl: string): boolean => {
+            const lowerOrigin = originUrl.trim().toLowerCase();
+            if (!lowerOrigin || lowerOrigin.startsWith('about:')) return false;
+            return !isLoopbackUrl(originUrl);
+          };
+
+          if (isMainFrameNav) {
+            const lowerReq = reqUrl.toLowerCase();
             if (
-              host === '169.254.169.254' ||
-              host === '100.100.100.200' ||
-              host === 'fd00:ec2::254' ||
-              host === 'metadata.google.internal' ||
-              host === 'instance-data' ||
-              host.endsWith('.metadata.google.internal') ||
-              host.startsWith('169.254.')
+              (lowerReq.startsWith('http://') ||
+                lowerReq.startsWith('https://') ||
+                lowerReq.startsWith('ws://') ||
+                lowerReq.startsWith('wss://')) &&
+              !isLoopbackOrLocalOllamaUrl(reqUrl)
             ) {
-              void req.abort('accessdenied');
-              return;
+              this.currentNavigationIsLoopback = false;
+              allowLoopbackForReq = false;
+            }
+          } else {
+            try {
+              let f: any = frameObj;
+              const visitedFrames = new Set<any>();
+              while (f && !visitedFrames.has(f)) {
+                visitedFrames.add(f);
+                const fUrl = String(typeof f?.url === 'function' ? f.url() : '');
+                if (isNonLoopbackOrigin(fUrl)) {
+                  allowLoopbackForReq = false;
+                  break;
+                }
+                f = typeof f?.parentFrame === 'function' ? f.parentFrame() : null;
+              }
+            } catch {
+              allowLoopbackForReq = false;
+            }
+          }
+
+          try {
+            const chain = typeof req?.redirectChain === 'function' ? req.redirectChain() : [];
+            if (Array.isArray(chain)) {
+              for (const hop of chain) {
+                const hopUrl = String(hop?.url?.() || '');
+                const lowerHop = hopUrl.trim().toLowerCase();
+                if (
+                  (lowerHop.startsWith('http://') ||
+                    lowerHop.startsWith('https://') ||
+                    lowerHop.startsWith('ws://') ||
+                    lowerHop.startsWith('wss://')) &&
+                  !isLoopbackUrl(hopUrl)
+                ) {
+                  allowLoopbackForReq = false;
+                  if (isMainFrameNav) {
+                    this.currentNavigationIsLoopback = false;
+                  }
+                  break;
+                }
+              }
             }
           } catch {
-            // Non-URL schemes (data:, about:, blob:)
+            allowLoopbackForReq = false;
           }
-          void req.continue();
+
+          const safeAbort = () => {
+            try {
+              Promise.resolve(req.abort('accessdenied')).catch(() => {});
+            } catch {
+              // Ignore sync stub errors if page/request already closed
+            }
+          };
+          const safeContinue = () => {
+            try {
+              Promise.resolve(req.continue()).catch(() => {});
+            } catch {
+              // Ignore sync stub errors if page/request already closed
+            }
+          };
+
+          const syncCheck = this.validateInterceptedRequestSync(reqUrl, allowLoopbackForReq);
+          if (!syncCheck.allowed) {
+            safeAbort();
+            return;
+          }
+          if (!syncCheck.needsDnsCheck || !syncCheck.host) {
+            safeContinue();
+            return;
+          }
+          void (async () => {
+            try {
+              const addrs = await dns.promises.lookup(syncCheck.host!, { all: true });
+              if (!addrs || addrs.length === 0) {
+                safeAbort();
+                return;
+              }
+              for (const addr of addrs) {
+                if (BrowserController.isBlockedHostOrIp(addr.address, allowLoopbackForReq)) {
+                  safeAbort();
+                  return;
+                }
+              }
+              safeContinue();
+            } catch {
+              safeAbort();
+            }
+          })();
         });
-        void (page as any).setRequestInterception(true).catch(() => {});
+        Promise.resolve((page as any).setRequestInterception(true)).catch(() => {});
       }
     } catch {
       // Ignore if mock page in unit test
@@ -426,69 +586,53 @@ export class BrowserController {
       lower.startsWith('data:')
     ) ? trimmedUrl : isLocalHost ? `http://${trimmedUrl}` : `https://${trimmedUrl}`;
 
-    try {
-      const parsed = new URL(formattedUrl);
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-      const isIntegerIp = /^[0-9]+$/.test(host);
-      const isHexOrOctalIp = /^0x[0-9a-f]+$/i.test(host) || (/^0[0-7.]+$/.test(host) && host !== '0');
-      let decodedHost = host;
-      if (isIntegerIp) {
-        const num = parseInt(host, 10);
-        if (num >= 0 && num <= 0xffffffff) {
-          decodedHost = `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
-        }
-      } else if (host.startsWith('::ffff:')) {
-        decodedHost = host.slice('::ffff:'.length);
+    if (lower.startsWith('about:')) {
+      this.currentNavigationIsLoopback = false;
+      this.currentNavigationAllowLocalFile = false;
+    } else if ((lower.startsWith('file:') || lower.startsWith('data:')) && options.allowLocalFileNavigation) {
+      this.currentNavigationIsLoopback = false;
+      this.currentNavigationAllowLocalFile = true;
+    } else {
+      let parsed: URL;
+      try {
+        parsed = new URL(formattedUrl);
+      } catch {
+        throw new Error(`ACCESS_DENIED: Invalid navigation URL '${formattedUrl}'.`);
       }
-      const isBlockedIpv4 = (ip: string): boolean => {
-        const parts = ip.split('.').map((p) => Number(p));
-        if (parts.length !== 4 || !parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
-        if (parts[0] === 0 || parts[0] === 10 || parts[0] >= 224) return true;
-        if (parts[0] === 169 && parts[1] === 254) return true;
-        if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-        if (parts[0] === 192 && parts[1] === 168) return true;
-        if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-        if (!isLocalHost && parts[0] === 127) return true;
-        return false;
-      };
-      const isBlockedResolvedIp = (ip: string): boolean => {
-        const clean = ip.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
-        if (clean === '::' || clean === '0:0:0:0:0:0:0:0') return true;
-        if (!isLocalHost && (clean === '::1' || clean === '0:0:0:0:0:0:0:1')) return true;
-        if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80:') || clean.startsWith('ff')) return true;
-        const ipv4Part = clean.startsWith('::ffff:') ? clean.slice('::ffff:'.length) : clean;
-        return isBlockedIpv4(ipv4Part) || ipv4Part === '100.100.100.200';
-      };
-      if (
-        isHexOrOctalIp ||
-        host === '0.0.0.0' ||
-        host === '169.254.169.254' ||
-        decodedHost === '169.254.169.254' ||
-        host === '100.100.100.200' ||
-        decodedHost === '100.100.100.200' ||
-        host === 'fd00:ec2::254' ||
-        host === 'metadata.google.internal' ||
-        host === 'instance-data' ||
-        host.endsWith('.metadata.google.internal') ||
-        isBlockedResolvedIp(host) ||
-        isBlockedResolvedIp(decodedHost)
-      ) {
+
+      const proto = parsed.protocol.toLowerCase();
+      if (proto !== 'http:' && proto !== 'https:') {
+        throw new Error(`ACCESS_DENIED: Unsupported browser navigation protocol '${proto}'.`);
+      }
+
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+      const targetIsLoopback = isLoopbackOrLocalOllamaUrl(parsed.toString());
+
+      if (BrowserController.isBlockedHostOrIp(host, targetIsLoopback)) {
         throw new Error(`ACCESS_DENIED: Navigation to cloud metadata service or restricted IP '${host}' is blocked for security.`);
       }
-      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && host && !isLocalHost) {
+
+      assertEgressAllowed(parsed.toString(), 'browser', this.egressConsentResolver);
+
+      if (!targetIsLoopback && host) {
+        let addrs: dns.LookupAddress[];
         try {
-          const addrs = await dns.promises.lookup(host, { all: true });
-          for (const a of addrs) {
-            if (isBlockedResolvedIp(a.address)) {
-              throw new Error(`ACCESS_DENIED: Hostname '${host}' resolves to blocked internal/metadata IP '${a.address}'.`);
-            }
-          }
+          addrs = await dns.promises.lookup(host, { all: true });
         } catch (dnsErr: any) {
-          if (dnsErr?.message?.startsWith('ACCESS_DENIED')) throw dnsErr;
+          throw new Error(`ACCESS_DENIED: DNS resolution failed for '${host}': ${dnsErr?.message || String(dnsErr)}`);
+        }
+        if (!addrs || addrs.length === 0) {
+          throw new Error(`ACCESS_DENIED: DNS resolution returned no addresses for '${host}'.`);
+        }
+        for (const a of addrs) {
+          if (BrowserController.isBlockedHostOrIp(a.address, false)) {
+            throw new Error(`ACCESS_DENIED: Hostname '${host}' resolves to blocked internal/metadata IP '${a.address}'.`);
+          }
         }
       }
-    } catch (err: any) {
-      if (err.message?.startsWith('ACCESS_DENIED')) throw err;
+
+      this.currentNavigationIsLoopback = targetIsLoopback;
+      this.currentNavigationAllowLocalFile = false;
     }
 
     const { page } = await this.ensureBrowser();
@@ -504,6 +648,9 @@ export class BrowserController {
       const title = await page.title().catch(() => '');
       this.lastKnownTitle = title;
       const currentUrl = page.url();
+      if (currentUrl && !currentUrl.toLowerCase().startsWith('about:') && !isLoopbackOrLocalOllamaUrl(currentUrl)) {
+        this.currentNavigationIsLoopback = false;
+      }
       const status = response ? response.status() : 200;
 
       page.cookies().then((c) => { this.cookiesCount = c.length; }).catch(() => {});
@@ -681,7 +828,22 @@ export class BrowserController {
     const title = await page.title();
 
     const inspection = await page.evaluate((targetSelector) => {
-      const root = targetSelector ? document.querySelector(targetSelector) || document.body : document.body;
+      const escapeCssIdent = (val: string): string => {
+        if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+          return CSS.escape(val);
+        }
+        return val.replace(/([^\w-])/g, '\\$1');
+      };
+      const escapeCssAttr = (val: string): string => val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+      let root: Element | null = document.body;
+      if (targetSelector) {
+        try {
+          root = document.querySelector(targetSelector) || document.body;
+        } catch {
+          root = document.body;
+        }
+      }
       const elements: any[] = [];
       const selectorQuery =
         'button, a, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="tab"], [role="menuitem"], [contenteditable="true"], [onclick]';
@@ -711,11 +873,11 @@ export class BrowserController {
             const ariaLabel = htmlEl.getAttribute('aria-label') || undefined;
 
             let generatedSelector = tag;
-            if (id) generatedSelector += `#${id}`;
-            else if (name) generatedSelector += `[name="${name}"]`;
+            if (id) generatedSelector += `#${escapeCssIdent(id)}`;
+            else if (name) generatedSelector += `[name="${escapeCssAttr(name)}"]`;
             else if (htmlEl.className && typeof htmlEl.className === 'string') {
               const firstClass = htmlEl.className.trim().split(/\s+/)[0];
-              if (firstClass) generatedSelector += `.${firstClass}`;
+              if (firstClass) generatedSelector += `.${escapeCssIdent(firstClass)}`;
             }
 
             elements.push({
@@ -762,7 +924,8 @@ export class BrowserController {
 
       if (root) collectFromRoot(root);
       const formsCount = document.querySelectorAll('form').length;
-      const bodySnippet = document.body.innerText.slice(0, 1000).replace(/\s+/g, ' ');
+      const bodyText = (document.body && document.body.innerText) || (document.documentElement && document.documentElement.textContent) || '';
+      const bodySnippet = bodyText.slice(0, 1000).replace(/\s+/g, ' ');
 
       return {
         elements,

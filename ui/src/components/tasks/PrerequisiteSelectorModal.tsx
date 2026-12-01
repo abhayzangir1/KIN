@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, GitCommit, Check, AlertTriangle } from 'lucide-react';
 import { TaskItem } from '../../store/kinStore.js';
 
@@ -67,6 +67,23 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
   const [selectedIds, setSelectedIds] = useState<string[]>(task.dependsOnTaskIds || []);
   const [isSaving, setIsSaving] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedIds(task.dependsOnTaskIds || []);
+    }
+  }, [task.id, task.dependsOnTaskIds, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const candidateTasks = allTasks.filter((t) => t.id !== task.id);
@@ -98,19 +115,19 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
       aria-labelledby="prereq-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn"
     >
-      <div className="bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden font-sans text-xs">
+      <div className="bg-kin-surface border border-kin-border rounded-xl w-full max-w-lg shadow-2xl overflow-hidden font-sans text-xs">
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-4 py-3 bg-slate-100 dark:bg-[#070b14] border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center justify-between px-4 py-3 bg-kin-card border-b border-kin-border">
           <div className="flex items-center space-x-2">
             <GitCommit className="w-4 h-4 text-blue-500" />
-            <h2 id="prereq-modal-title" className="font-bold text-sm text-slate-800 dark:text-slate-100 truncate">
+            <h2 id="prereq-modal-title" className="font-bold text-sm text-kin-text truncate">
               Manage Prerequisites: {task.title}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-700 dark:hover:text-white transition cursor-pointer"
+            className="text-kin-muted hover:text-kin-text transition cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -118,13 +135,13 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
 
         {/* Modal Content */}
         <div className="p-4 space-y-3">
-          <p className="text-slate-600 dark:text-slate-400 text-xs">
+          <p className="text-kin-muted text-xs">
             Select prerequisite tasks that must complete before this task can become <strong>Ready</strong>. Cycles are automatically detected and blocked.
           </p>
 
           <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
             {candidateTasks.length === 0 ? (
-              <div className="p-4 text-center text-slate-400 italic font-mono text-xs">
+              <div className="p-4 text-center text-kin-muted italic font-mono text-xs">
                 No other tasks in this project.
               </div>
             ) : (
@@ -138,10 +155,10 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
                     onClick={() => !causesCycle && toggleDep(candidate.id)}
                     className={`flex items-center justify-between p-2.5 rounded-lg border transition-all ${
                       causesCycle
-                        ? 'opacity-40 bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 cursor-not-allowed'
+                        ? 'opacity-40 bg-kin-card border-kin-border cursor-not-allowed'
                         : isSelected
-                        ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-400 dark:border-blue-700 cursor-pointer'
-                        : 'bg-white dark:bg-[#090e1a] border-slate-200 dark:border-slate-800/80 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
+                        ? 'bg-blue-500/10 border-blue-500/50 cursor-pointer'
+                        : 'bg-kin-card border-kin-border hover:border-kin-accent/50 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center space-x-2.5 min-w-0 pr-2">
@@ -149,16 +166,16 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
                         className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                           isSelected
                             ? 'bg-blue-600 border-blue-600 text-white'
-                            : 'border-slate-300 dark:border-slate-600'
+                            : 'border-kin-border'
                         }`}
                       >
                         {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
                       </div>
                       <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                        <div className="font-semibold text-kin-text truncate">
                           {candidate.title}
                         </div>
-                        <div className="text-[10px] text-slate-500 font-mono">
+                        <div className="text-[10px] text-kin-muted font-mono">
                           Status: <span className="uppercase">{candidate.status}</span>
                         </div>
                       </div>
@@ -174,7 +191,7 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
                         Prerequisite
                       </span>
                     ) : (
-                      <span className="text-[10px] text-slate-400 shrink-0">Click to add</span>
+                      <span className="text-[10px] text-kin-muted shrink-0">Click to add</span>
                     )}
                   </div>
                 );
@@ -184,15 +201,15 @@ export const PrerequisiteSelectorModal: React.FC<PrerequisiteSelectorModalProps>
         </div>
 
         {/* Modal Footer */}
-        <div className="flex items-center justify-between px-4 py-3 bg-slate-50 dark:bg-[#070b14] border-t border-slate-200 dark:border-slate-800">
-          <div className="text-[11px] text-slate-500 font-mono">
+        <div className="flex items-center justify-between px-4 py-3 bg-kin-card border-t border-kin-border">
+          <div className="text-[11px] text-kin-muted font-mono">
             Selected prerequisites: <strong>{selectedIds.length}</strong>
           </div>
           <div className="flex items-center space-x-2">
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 rounded bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition cursor-pointer"
+              className="px-3 py-1.5 rounded bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-text transition cursor-pointer"
             >
               Cancel
             </button>

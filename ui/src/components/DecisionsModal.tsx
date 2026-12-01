@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useKinStore } from '../store/kinStore.js';
 import { requestConfirmation } from './ConfirmDialog.js';
 import {
@@ -39,6 +39,17 @@ export const DecisionsModal: React.FC = () => {
   const [newInitialStatus, setNewInitialStatus] = useState<'proposed' | 'authoritative'>('proposed');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!isDecisionsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDecisionsModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDecisionsModalOpen, setDecisionsModalOpen]);
 
   if (!isDecisionsModalOpen) return null;
 
@@ -152,7 +163,7 @@ export const DecisionsModal: React.FC = () => {
         );
       case 'superseded':
         return (
-          <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-slate-500/15 text-slate-400 border border-slate-500/30 text-[10px] font-semibold uppercase tracking-wider">
+          <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-kin-card text-kin-muted border border-kin-border text-[10px] font-semibold uppercase tracking-wider">
             <RotateCcw className="w-3 h-3" />
             <span>Superseded</span>
           </span>
@@ -367,7 +378,7 @@ export const DecisionsModal: React.FC = () => {
                     ? 'bg-kin-card border-amber-500/30'
                     : dec.status === 'rejected'
                     ? 'bg-kin-card border-red-500/20 opacity-80'
-                    : 'bg-kin-card border-slate-700/30 opacity-70'
+                    : 'bg-kin-card border-kin-border opacity-70'
                 }`}
               >
                 {/* Top Row: Title, Status Badge, and Date */}
@@ -454,7 +465,7 @@ export const DecisionsModal: React.FC = () => {
                     {dec.status !== 'superseded' && (
                       <button
                         onClick={() => handleStatusChange(dec.id, 'superseded')}
-                        className="px-2.5 py-1 rounded bg-slate-700/30 hover:bg-slate-700/50 text-slate-300 border border-slate-600/40 text-[11px] font-semibold transition flex items-center space-x-1"
+                        className="px-2.5 py-1 rounded bg-kin-surface hover:bg-kin-cardHover text-kin-text border border-kin-border text-[11px] font-semibold transition flex items-center space-x-1"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Supersede</span>

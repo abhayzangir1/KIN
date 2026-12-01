@@ -263,10 +263,10 @@ export class SchedulerService {
     if (this.isEvaluating || this.db.closed) return [];
     this.isEvaluating = true;
     try {
-      const now = Date.now();
+      const queryNow = Date.now();
       const rows = this.db.query<any>(
         `SELECT * FROM schedules WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at ASC`,
-        now
+        queryNow
       );
 
       const fired: Schedule[] = [];
@@ -278,7 +278,7 @@ export class SchedulerService {
         if (schedule.type === 'one_shot' && this.shouldCancelTimerCondition(schedule)) {
           this.db.execute(
             `UPDATE schedules SET status = 'cancelled', updated_at = ? WHERE id = ?`,
-            now,
+            queryNow,
             schedule.id
           );
           continue;
@@ -297,29 +297,31 @@ export class SchedulerService {
           }
         }
 
+        const completedAt = Date.now();
+
         if (dispatchError) {
           // Record failed attempt in durable audit history
-          this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, now);
+          this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, completedAt);
 
           if (schedule.type === 'one_shot') {
             // Leave one-shot in 'failed' status for explicit failure tracking and retry
             this.db.execute(
               `UPDATE schedules SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
               dispatchError.message,
-              now,
+              completedAt,
               schedule.id
             );
             schedule.status = 'failed';
             schedule.lastError = dispatchError.message;
           } else {
             // For recurring cron, record failure and error, do not increment iterations, advance next run
-            const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', now);
+            const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
             const nextRun = nextRunDate.getTime();
             this.db.execute(
               `UPDATE schedules SET next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
               nextRun,
               dispatchError.message,
-              now,
+              completedAt,
               schedule.id
             );
             schedule.nextRunAt = nextRun;
@@ -329,27 +331,27 @@ export class SchedulerService {
         }
 
         // Dispatch succeeded! Record attempt and advance state
-        this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, now);
+        this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, completedAt);
         const newIterations = attemptNumber;
 
         if (schedule.type === 'one_shot') {
           this.db.execute(
             `UPDATE schedules SET status = 'completed', current_iterations = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
             newIterations,
-            now,
-            now,
+            completedAt,
+            completedAt,
             schedule.id
           );
           schedule.status = 'completed';
           schedule.currentIterations = newIterations;
-          schedule.lastRunAt = now;
+          schedule.lastRunAt = completedAt;
           schedule.lastError = undefined;
         } else {
           // Recurring cron
           const hasReachedLimit = schedule.maxIterations !== undefined && newIterations >= schedule.maxIterations;
           const newStatus: ScheduleStatus = hasReachedLimit ? 'completed' : 'active';
-          const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', now);
-          let nextRun = hasReachedLimit ? now : nextRunDate.getTime();
+          const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
+          let nextRun = hasReachedLimit ? completedAt : nextRunDate.getTime();
           if (!hasReachedLimit && !schedule.exactTiming) {
             const maxJitter = typeof schedule.jitterSeconds === 'number' && schedule.jitterSeconds >= 0 ? schedule.jitterSeconds : 3;
             const jitterMs = maxJitter > 0 ? Math.floor(Math.random() * (maxJitter + 1)) * 1000 : 0;
@@ -361,15 +363,15 @@ export class SchedulerService {
               `UPDATE schedules SET status = ?, current_iterations = ?, last_run_at = ?, next_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'active'`,
               newStatus,
               newIterations,
-              now,
+              completedAt,
               nextRun,
-              now,
+              completedAt,
               schedule.id
             );
           }
           schedule.status = newStatus;
           schedule.currentIterations = newIterations;
-          schedule.lastRunAt = now;
+          schedule.lastRunAt = completedAt;
           schedule.nextRunAt = nextRun;
           schedule.lastError = undefined;
         }
@@ -460,7 +462,6 @@ export class SchedulerService {
       throw new Error(`Cannot trigger schedule '${id}': maxIterations limit of ${schedule.maxIterations} reached.`);
     }
 
-    const now = Date.now();
     const attemptNumber = (schedule.currentIterations ?? 0) + 1;
 
     let dispatchError: Error | null = null;
@@ -473,13 +474,15 @@ export class SchedulerService {
       }
     }
 
+    const completedAt = Date.now();
+
     if (dispatchError) {
-      this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, now);
+      this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, completedAt);
       if (schedule.type === 'one_shot') {
         this.db.execute(
           `UPDATE schedules SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
           dispatchError.message,
-          now,
+          completedAt,
           schedule.id
         );
         schedule.status = 'failed';
@@ -488,7 +491,7 @@ export class SchedulerService {
         this.db.execute(
           `UPDATE schedules SET last_error = ?, updated_at = ? WHERE id = ?`,
           dispatchError.message,
-          now,
+          completedAt,
           schedule.id
         );
         schedule.lastError = dispatchError.message;
@@ -497,39 +500,39 @@ export class SchedulerService {
     }
 
     // Dispatch succeeded!
-    this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, now);
+    this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, completedAt);
     const newIterations = attemptNumber;
 
     if (schedule.type === 'one_shot') {
       this.db.execute(
         `UPDATE schedules SET status = 'completed', current_iterations = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
         newIterations,
-        now,
-        now,
+        completedAt,
+        completedAt,
         schedule.id
       );
       schedule.status = 'completed';
       schedule.currentIterations = newIterations;
-      schedule.lastRunAt = now;
+      schedule.lastRunAt = completedAt;
       schedule.lastError = undefined;
     } else {
       const hasReachedLimit = schedule.maxIterations !== undefined && newIterations >= schedule.maxIterations;
       const newStatus: ScheduleStatus = hasReachedLimit ? 'completed' : 'active';
-      const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', now);
-      const nextRun = hasReachedLimit ? now : nextRunDate.getTime();
+      const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
+      const nextRun = hasReachedLimit ? completedAt : nextRunDate.getTime();
 
       this.db.execute(
         `UPDATE schedules SET status = ?, current_iterations = ?, last_run_at = ?, next_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
         newStatus,
         newIterations,
-        now,
+        completedAt,
         nextRun,
-        now,
+        completedAt,
         schedule.id
       );
       schedule.status = newStatus;
       schedule.currentIterations = newIterations;
-      schedule.lastRunAt = now;
+      schedule.lastRunAt = completedAt;
       schedule.nextRunAt = nextRun;
       schedule.lastError = undefined;
     }
@@ -571,8 +574,8 @@ export class SchedulerService {
       const broker = SecretBroker.getInstance(this.db);
       const sanitizedError = errorMessage ? broker.redactSecrets(errorMessage) : undefined;
       const sanitizedPayload = broker.sanitizePayload({ attemptNumber, status, errorMessage: sanitizedError, executedAt });
-      EventLedger.initialize(this.db);
-      EventLedger.getInstance().record({
+      const ledger = EventLedger.ensureInitialized(this.db);
+      ledger.record({
         eventType: 'schedule_attempt',
         entityType: 'schedule',
         entityId: scheduleId,

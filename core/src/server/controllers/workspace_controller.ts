@@ -9,9 +9,84 @@ import { DEFAULT_FALLBACK_MODEL_ID } from '../../domain/agent_repository.js';
 import { BaseController } from './base_controller.js';
 import { WorkspaceTrustManager } from '../../policy/workspace_trust.js';
 import { PluginManager } from '../../skills/plugin_manager.js';
-import { isSensitivePattern } from '../../security/path_jail.js';
+import { isPathWithinRoot, isSensitivePattern } from '../../security/path_jail.js';
+import { EgressBlockedError } from '../../security/egress_policy.js';
 
 export class WorkspaceController extends BaseController {
+  private static isProtectedGitPath(relNorm: string): boolean {
+    return (
+      relNorm === '.git' || relNorm.startsWith('.git/') ||
+      relNorm === '.kin' || relNorm.startsWith('.kin/') ||
+      relNorm === '.env' || relNorm.startsWith('.env.') || relNorm.endsWith('/.env') || relNorm.includes('/.env.')
+    );
+  }
+
+  private validateConfinedGitPath(
+    repoPath: string,
+    targetRelPath: string
+  ): { valid: boolean; error?: string; fullPath: string; canonicalPath: string; canonicalRel: string } {
+    const fullPath = path.resolve(repoPath, targetRelPath);
+    if (!this.isWithinJail(repoPath, targetRelPath)) {
+      return { valid: false, error: 'Forbidden: Path traversal outside project jail', fullPath, canonicalPath: fullPath, canonicalRel: '' };
+    }
+
+    const lowerPath = targetRelPath.toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
+    if (isSensitivePattern(targetRelPath) || isSensitivePattern(lowerPath) || WorkspaceController.isProtectedGitPath(lowerPath)) {
+      return { valid: false, error: 'Forbidden: Access to protected repository metadata or sensitive credentials is blocked.', fullPath, canonicalPath: fullPath, canonicalRel: lowerPath };
+    }
+
+    let canonicalRoot = path.resolve(repoPath);
+    try {
+      if (fs.existsSync(repoPath)) {
+        canonicalRoot = fs.realpathSync(repoPath);
+      }
+    } catch {
+      canonicalRoot = path.resolve(repoPath);
+    }
+
+    let canonicalPath = fullPath;
+    let canonicalRel = lowerPath;
+    try {
+      let isSymlink = false;
+      try {
+        const lst = fs.lstatSync(fullPath);
+        isSymlink = lst.isSymbolicLink();
+      } catch {
+        // File does not exist yet on disk (e.g., deleted file in git diff)
+      }
+      if (isSymlink && !fs.existsSync(fullPath)) {
+        return { valid: false, error: 'Forbidden: Dangling symlink outside project repository boundary.', fullPath, canonicalPath: fullPath, canonicalRel: lowerPath };
+      }
+      if (fs.existsSync(fullPath)) {
+        canonicalPath = fs.realpathSync(fullPath);
+        if (!isPathWithinRoot(canonicalPath, canonicalRoot)) {
+          return { valid: false, error: 'Forbidden: Symlink resolves outside project repository boundary.', fullPath, canonicalPath, canonicalRel: '' };
+        }
+        canonicalRel = path.relative(canonicalRoot, canonicalPath).toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
+      } else {
+        // Walk up to nearest existing ancestor to ensure no parent directory symlink escapes repoPath
+        let probe = path.dirname(fullPath);
+        while (probe && probe !== path.dirname(probe)) {
+          if (fs.existsSync(probe)) {
+            const canonicalAncestor = fs.realpathSync(probe);
+            if (!isPathWithinRoot(canonicalAncestor, canonicalRoot)) {
+              return { valid: false, error: 'Forbidden: Parent symlink resolves outside project repository boundary.', fullPath, canonicalPath: canonicalAncestor, canonicalRel: '' };
+            }
+            break;
+          }
+          probe = path.dirname(probe);
+        }
+      }
+    } catch {
+      return { valid: false, error: 'Forbidden: Failed to verify canonical path confinement.', fullPath, canonicalPath, canonicalRel };
+    }
+
+    if (isSensitivePattern(canonicalPath) || isSensitivePattern(canonicalRel) || WorkspaceController.isProtectedGitPath(canonicalRel)) {
+      return { valid: false, error: 'Forbidden: Target resolves to protected repository metadata or sensitive credentials.', fullPath, canonicalPath, canonicalRel };
+    }
+
+    return { valid: true, fullPath, canonicalPath, canonicalRel };
+  }
   public async handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -948,11 +1023,12 @@ export class WorkspaceController extends BaseController {
           return this.sendJson(res, 400, { error: 'Project and path are required' });
         }
 
-        if (!this.isWithinJail(project.repoPath, relPath)) {
-          return this.sendJson(res, 403, { error: 'Forbidden: Path traversal outside project jail' });
+        const confinement = this.validateConfinedGitPath(project.repoPath, relPath);
+        if (!confinement.valid) {
+          return this.sendJson(res, 403, { error: confinement.error });
         }
 
-        const fullPath = path.resolve(project.repoPath, relPath);
+        const fullPath = confinement.canonicalPath;
         const { stdout: statusOut } = await this.execFileCommand('git', ['status', '--porcelain=v1', '--', relPath], project.repoPath);
         const isUntracked = statusOut.trim().startsWith('??');
 
@@ -1057,29 +1133,9 @@ export class WorkspaceController extends BaseController {
           return this.sendJson(res, 400, { error: 'Invalid path: Cannot revert the entire project root.' });
         }
 
-        if (!this.isWithinJail(project.repoPath, body.path)) {
-          return this.sendJson(res, 403, { error: 'Forbidden: Path traversal outside project jail' });
-        }
-
-        const lowerPath = body.path.toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
-        let canonicalRel = lowerPath;
-        try {
-          if (fs.existsSync(fullPath)) {
-            const canonicalFull = fs.realpathSync(fullPath);
-            canonicalRel = path.relative(project.repoPath, canonicalFull).toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
-          }
-        } catch (err) { console.debug("[workspace_controller] Suppressed exception in catch block:", err); }
-
-        const isProtectedGitPath = (p: string) => {
-          return (
-            p === '.git' || p.startsWith('.git/') ||
-            p === '.kin' || p.startsWith('.kin/') ||
-            p === '.env' || p.startsWith('.env.') || p.endsWith('/.env') || p.includes('/.env.')
-          );
-        };
-
-        if (isProtectedGitPath(lowerPath) || isProtectedGitPath(canonicalRel)) {
-          return this.sendJson(res, 403, { error: 'Forbidden: Cannot revert protected repository metadata or credentials.' });
+        const confinement = this.validateConfinedGitPath(project.repoPath, body.path);
+        if (!confinement.valid) {
+          return this.sendJson(res, 403, { error: confinement.error });
         }
 
         const { stdout: statusOut } = await this.execFileCommand('git', ['status', '--porcelain=v1', '--', body.path], project.repoPath);
@@ -1114,30 +1170,9 @@ export class WorkspaceController extends BaseController {
           return this.sendJson(res, 400, { error: 'Project and path are required' });
         }
 
-        if (!this.isWithinJail(project.repoPath, body.path)) {
-          return this.sendJson(res, 403, { error: 'Forbidden: Path traversal outside project jail' });
-        }
-
-        const fullPath = path.resolve(project.repoPath, body.path);
-        const lowerPath = body.path.toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
-        let canonicalRel = lowerPath;
-        try {
-          if (fs.existsSync(fullPath)) {
-            const canonicalFull = fs.realpathSync(fullPath);
-            canonicalRel = path.relative(project.repoPath, canonicalFull).toLowerCase().replace(/\\/g, '/').replace(/^\.?\//, '');
-          }
-        } catch (err) { console.debug("[workspace_controller] Suppressed exception in catch block:", err); }
-
-        const isProtectedGitPath = (p: string) => {
-          return (
-            p === '.git' || p.startsWith('.git/') ||
-            p === '.kin' || p.startsWith('.kin/') ||
-            p === '.env' || p.startsWith('.env.') || p.endsWith('/.env') || p.includes('/.env.')
-          );
-        };
-
-        if (isProtectedGitPath(lowerPath) || isProtectedGitPath(canonicalRel)) {
-          return this.sendJson(res, 403, { error: 'Forbidden: Cannot stage protected repository metadata or credentials.' });
+        const confinement = this.validateConfinedGitPath(project.repoPath, body.path);
+        if (!confinement.valid) {
+          return this.sendJson(res, 403, { error: confinement.error });
         }
 
         let stageRes;
@@ -1176,8 +1211,9 @@ export class WorkspaceController extends BaseController {
         let targetLabel = '';
 
         if (body.path) {
-          if (!this.isWithinJail(project.repoPath, body.path)) {
-            return this.sendJson(res, 403, { error: 'Forbidden: Path traversal outside project jail' });
+          const confinement = this.validateConfinedGitPath(project.repoPath, body.path);
+          if (!confinement.valid) {
+            return this.sendJson(res, 403, { error: confinement.error });
           }
           const diffRes = await this.execFileCommand('git', ['diff', 'HEAD', '--', body.path], project.repoPath);
           targetDiff = diffRes.stdout || '';
@@ -1185,8 +1221,8 @@ export class WorkspaceController extends BaseController {
             const diffUnstaged = await this.execFileCommand('git', ['diff', '--', body.path], project.repoPath);
             targetDiff = diffUnstaged.stdout || '';
           }
-          if (!targetDiff && fs.existsSync(path.resolve(project.repoPath, body.path))) {
-            const content = fs.readFileSync(path.resolve(project.repoPath, body.path), 'utf-8');
+          if (!targetDiff && fs.existsSync(confinement.canonicalPath)) {
+            const content = fs.readFileSync(confinement.canonicalPath, 'utf-8');
             targetDiff = content.slice(0, 8000);
           }
           targetLabel = `file \`${body.path}\``;
@@ -1213,10 +1249,23 @@ export class WorkspaceController extends BaseController {
           `5. Recommendation (APPROVED / NEEDS CHANGES)\n\n` +
           `\`\`\`diff\n${truncatedDiff}\n\`\`\``;
 
-        const modelRes = await this.modelGateway.invoke({
-          modelId: boss?.activeModelId || this.agentRepo.getIdentity('agent-boss')?.activeModelId || DEFAULT_FALLBACK_MODEL_ID,
-          messages: [{ role: 'user', content: reviewPrompt }],
-        });
+        let modelRes;
+        try {
+          modelRes = await this.modelGateway.invoke({
+            modelId: boss?.activeModelId || this.agentRepo.getIdentity('agent-boss')?.activeModelId || DEFAULT_FALLBACK_MODEL_ID,
+            messages: [{ role: 'user', content: reviewPrompt }],
+            callerAgentId: 'operator',
+          });
+        } catch (err: any) {
+          if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
+            return this.sendJson(res, 403, {
+              success: false,
+              error: err?.message || 'Cloud egress blocked by policy.',
+              code: 'EGRESS_BLOCKED',
+            });
+          }
+          throw err;
+        }
 
         if (modelRes.isError) {
           return this.sendJson(res, 502, {

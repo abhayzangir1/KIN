@@ -7,27 +7,15 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as vm from 'node:vm';
-import { Worker } from 'node:worker_threads';
-import { createRequire } from 'node:module';
 import { KinDatabase, safeJsonParseArray } from '../storage/db.js';
 import { MigrationRunner } from '../storage/migration_runner.js';
 import { WorkspaceTrustManager } from '../policy/workspace_trust.js';
+import {
+  transpileSkillCode as sharedTranspileSkillCode,
+  stripTypeScriptFallback as sharedStripTypeScriptFallback,
+  lowerEsmExportsToCjs as sharedLowerEsmExportsToCjs,
+} from '../execution/quickjs_transpile.js';
 import { v4 as uuidv4 } from 'uuid';
-
-function getRuntimeRequire(): NodeRequire {
-  if (typeof require === 'function') {
-    return require;
-  }
-  try {
-    const getMetaUrl = new Function('return typeof import.meta !== "undefined" && import.meta ? import.meta.url : undefined');
-    const metaUrl = getMetaUrl();
-    if (metaUrl) {
-      return createRequire(metaUrl);
-    }
-  } catch (err) { console.debug("[skill_engine] Suppressed exception in catch block:", err); }
-  return createRequire(path.resolve(process.cwd(), 'index.js'));
-}
 
 export interface Skill {
   id: string;
@@ -132,7 +120,7 @@ export class SkillEngine {
   public static sanitizeForWorker(val: any): any {
     if (val === null || val === undefined) return val;
     try {
-      return JSON.parse(JSON.stringify(val, (k, v) => {
+      return JSON.parse(JSON.stringify(val, (_k, v) => {
         if (typeof v === 'bigint') return v.toString();
         if (typeof v === 'function' || typeof v === 'symbol') return undefined;
         return v;
@@ -254,31 +242,33 @@ export class SkillEngine {
     ];
 
     try {
-      const now = Date.now();
-      for (const d of defaults) {
-        const id = `skill-${d.name}`;
-        const existing = this.db.queryOne<{ id: string }>('SELECT id FROM skills WHERE id = ?', id);
-        if (!existing) {
-          this.db.execute(
-            `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, 'prompt_instruction', 1, ?, ?)`,
-            id,
-            d.name,
-            d.version,
-            d.description,
-            d.instructions,
-            JSON.stringify(d.requiredTools),
-            JSON.stringify(d.triggerPatterns),
-            d.isBuiltIn ? 1 : 0,
-            d.status,
-            d.evidenceCount ?? 0,
-            d.successCount ?? 0,
-            d.failureCount ?? 0,
-            now,
-            now
-          );
+      this.db.transactionSync(() => {
+        const now = Date.now();
+        for (const d of defaults) {
+          const id = `skill-${d.name}`;
+          const existing = this.db.queryOne<{ id: string }>('SELECT id FROM skills WHERE id = ?', id);
+          if (!existing) {
+            this.db.execute(
+              `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, 'prompt_instruction', 1, ?, ?)`,
+              id,
+              d.name,
+              d.version,
+              d.description,
+              d.instructions,
+              JSON.stringify(d.requiredTools),
+              JSON.stringify(d.triggerPatterns),
+              d.isBuiltIn ? 1 : 0,
+              d.status,
+              d.evidenceCount ?? 0,
+              d.successCount ?? 0,
+              d.failureCount ?? 0,
+              now,
+              now
+            );
+          }
         }
-      }
+      });
     } catch (err) { console.debug("[skill_engine] Suppressed exception in catch block:", err); }
   }
 
@@ -337,154 +327,24 @@ export class SkillEngine {
     return altRow ? this.mapRowToSkill(altRow) : undefined;
   }
 
-  public createSandboxContext(
-    params: Record<string, any>,
-    executionContext: Record<string, any>,
-    abortSignal?: AbortSignal
-  ): vm.Context {
-    const sanitizeFunction = (fn: Function) => {
-      const wrapped = (...args: any[]) => {
-        try {
-          return fn(...args);
-        } catch (err: any) {
-          const sanitizedErr = new Error(err?.message || String(err));
-          Object.setPrototypeOf(sanitizedErr, null);
-          Object.defineProperty(sanitizedErr, 'constructor', { value: undefined, writable: false, configurable: false });
-          throw sanitizedErr;
-        }
-      };
-      Object.setPrototypeOf(wrapped, null);
-      Object.defineProperty(wrapped, 'constructor', { value: undefined, writable: false, configurable: false });
-      return Object.freeze(wrapped);
-    };
+  /**
+   * Transpiles TypeScript and ESM `export` syntax into QuickJS-compatible CommonJS JavaScript
+   * without requiring the `typescript` devDependency at runtime.
+   */
+  public static transpileSkillCode(code: string): string {
+    return sharedTranspileSkillCode(code);
+  }
 
-    const sanitizeObjectForSandbox = (val: any, seen = new WeakSet()): any => {
-      if (val === null || val === undefined) return val;
-      if (typeof val === 'function') return sanitizeFunction(val);
-      if (typeof val !== 'object') return val;
-      if (seen.has(val)) return val;
-      seen.add(val);
+  public static stripTypeScriptFallback(code: string): string {
+    return sharedStripTypeScriptFallback(code);
+  }
 
-      if (Array.isArray(val)) {
-        const arr = val.map((item) => sanitizeObjectForSandbox(item, seen));
-        Object.setPrototypeOf(arr, null);
-        Object.defineProperty(arr, 'constructor', { value: undefined, writable: false, configurable: false });
-        return arr;
-      }
-
-      const clean = Object.create(null);
-      for (const [k, v] of Object.entries(val)) {
-        clean[k] = sanitizeObjectForSandbox(v, seen);
-      }
-      Object.defineProperty(clean, 'constructor', { value: undefined, writable: false, configurable: false });
-      return clean;
-    };
-
-    const safeAbortSignal = Object.create(null);
-    if (abortSignal) {
-      Object.defineProperty(safeAbortSignal, 'aborted', { get: () => abortSignal.aborted });
-    }
-    Object.defineProperty(safeAbortSignal, 'constructor', { value: undefined, writable: false, configurable: false });
-    Object.freeze(safeAbortSignal);
-
-    const cleanParams = sanitizeObjectForSandbox(params);
-    const cleanContext = sanitizeObjectForSandbox(executionContext);
-
-    const sandbox = Object.create(null);
-
-    let nextTimerId = 1;
-    const activeTimers = new Map<number, NodeJS.Timeout>();
-
-    const safeSetTimeout = function (fn: any, ms: any, ...args: any[]) {
-      const id = nextTimerId++;
-      const t = setTimeout(() => {
-        activeTimers.delete(id);
-        if (typeof fn === 'function') fn(...args);
-      }, ms);
-      activeTimers.set(id, t);
-      return id;
-    };
-    Object.setPrototypeOf(safeSetTimeout, null);
-    Object.defineProperty(safeSetTimeout, 'constructor', { value: undefined, writable: false, configurable: false });
-
-    const safeClearTimeout = function (id: any) {
-      const t = activeTimers.get(id);
-      if (t) {
-        clearTimeout(t);
-        activeTimers.delete(id);
-      }
-    };
-    Object.setPrototypeOf(safeClearTimeout, null);
-    Object.defineProperty(safeClearTimeout, 'constructor', { value: undefined, writable: false, configurable: false });
-
-    sandbox.setTimeout = safeSetTimeout;
-    sandbox.clearTimeout = safeClearTimeout;
-    sandbox.params = cleanParams;
-    sandbox.input = cleanParams;
-    sandbox.context = cleanContext;
-    sandbox.executionContext = cleanContext;
-    sandbox.abortSignal = safeAbortSignal;
-    sandbox.module = Object.create(null);
-    sandbox.module.exports = Object.create(null);
-    sandbox.exports = Object.create(null);
-    sandbox.result = undefined;
-    Object.defineProperty(sandbox, 'constructor', { value: undefined, writable: false, configurable: false });
-
-    const context = vm.createContext(sandbox, {
-      codeGeneration: { strings: false, wasm: false },
-    });
-
-    // Sanitize and freeze prototypes and install isolated primitives in VM context
-    try {
-      vm.runInContext(
-        `
-        Object.freeze(Object.prototype);
-        Object.freeze(Function.prototype);
-        const AsyncFunction = (async function () {}).constructor;
-        if (AsyncFunction) Object.freeze(AsyncFunction.prototype);
-        const GeneratorFunction = (function* () {}).constructor;
-        if (GeneratorFunction) Object.freeze(GeneratorFunction.prototype);
-        Object.freeze(Array.prototype);
-        Object.freeze(Promise.prototype);
-        Object.freeze(Error.prototype);
-        Object.freeze(String.prototype);
-        Object.freeze(Number.prototype);
-        Object.freeze(Boolean.prototype);
-
-        const InContextBuffer = {
-          from: (data) => {
-            if (typeof data === 'string') return new TextEncoder().encode(data);
-            return new Uint8Array(data);
-          },
-          alloc: (size) => new Uint8Array(size),
-          isBuffer: (obj) => obj instanceof Uint8Array,
-          byteLength: (str) => typeof str === 'string' ? new TextEncoder().encode(str).length : (str?.length || 0),
-          concat: (list) => {
-            let total = list.reduce((acc, curr) => acc + curr.length, 0);
-            let res = new Uint8Array(total);
-            let off = 0;
-            for (const item of list) {
-              res.set(item, off);
-              off += item.length;
-            }
-            return res;
-          }
-        };
-        Object.freeze(InContextBuffer);
-        globalThis.Buffer = InContextBuffer;
-        globalThis.console = Object.freeze({ log: () => {}, warn: () => {}, error: () => {} });
-        `,
-        context
-      );
-    } catch (initErr: any) {
-      throw new Error(`CRITICAL_SANDBOX_FAILURE: Unable to initialize secure VM realm: ${initErr?.message || String(initErr)}`);
-    }
-
-    return context;
+  public static lowerEsmExportsToCjs(jsCode: string): string {
+    return sharedLowerEsmExportsToCjs(jsCode);
   }
 
   /**
-   * Dynamically executes a skill handlerCode in a sandboxed VM context.
+   * Dynamically executes a skill handlerCode in a sandboxed QuickJS context.
    */
   public async executeSkill(
     idOrNameOrSkill: string | Partial<Skill>,
@@ -523,23 +383,15 @@ export class SkillEngine {
 
     const sanitizeForWorker = (val: any): any => SkillEngine.sanitizeForWorker(val);
 
-    const transpileSkillCode = (code: string): string => {
-      try {
-        const req = getRuntimeRequire();
-        const ts = req('typescript');
-        return ts.transpileModule(code, {
-          compilerOptions: {
-            module: ts.ModuleKind.CommonJS,
-            target: ts.ScriptTarget.ES2022,
-            removeComments: false,
-          },
-        }).outputText;
-      } catch {
-        return code;
-      }
-    };
-
-    const compiledHandler = transpileSkillCode(skill.handlerCode || '');
+    let compiledHandler: string;
+    try {
+      compiledHandler = SkillEngine.transpileSkillCode(skill.handlerCode || '');
+    } catch (transpileErr: any) {
+      return {
+        success: false,
+        error: `Skill '${skill.name}' transpilation failed: ${transpileErr?.message || String(transpileErr)}`,
+      };
+    }
 
     try {
       const safeParams = sanitizeForWorker(params);
@@ -611,40 +463,48 @@ export class SkillEngine {
       ? params.parameters
       : '{}';
 
-    this.db.execute(
-      `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         name = excluded.name,
-         version = excluded.version,
-         description = excluded.description,
-         instructions = excluded.instructions,
-         required_tools_json = excluded.required_tools_json,
-         trigger_patterns_json = excluded.trigger_patterns_json,
-         status = excluded.status,
-         parameters_json = excluded.parameters_json,
-         handler_code = excluded.handler_code,
-         skill_type = excluded.skill_type,
-         enabled = excluded.enabled,
-         updated_at = excluded.updated_at`,
-      id,
-      rawName,
-      params.version || (status === 'candidate' ? '0.1.0' : '1.0.0'),
-      params.description || '',
-      instructions,
-      JSON.stringify(params.requiredTools || []),
-      JSON.stringify(patterns),
-      status,
-      params.evidenceCount || 1,
-      paramsJson,
-      params.handlerCode || null,
-      skillType,
-      enabled ? 1 : 0,
-      now,
-      now
-    );
+    const created = this.db.transactionSync(() => {
+      const existing = this.getSkill(id) || this.getSkill(rawName);
+      if (existing?.isBuiltIn) {
+        throw new Error(`Cannot overwrite built-in system skill '${existing.id}'`);
+      }
 
-    const created = this.getSkill(id)!;
+      this.db.execute(
+        `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           version = excluded.version,
+           description = excluded.description,
+           instructions = excluded.instructions,
+           required_tools_json = excluded.required_tools_json,
+           trigger_patterns_json = excluded.trigger_patterns_json,
+           status = excluded.status,
+           parameters_json = excluded.parameters_json,
+           handler_code = excluded.handler_code,
+           skill_type = excluded.skill_type,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+        id,
+        rawName,
+        params.version || (status === 'candidate' ? '0.1.0' : '1.0.0'),
+        params.description || '',
+        instructions,
+        JSON.stringify(params.requiredTools || []),
+        JSON.stringify(patterns),
+        status,
+        params.evidenceCount || 1,
+        paramsJson,
+        params.handlerCode || null,
+        skillType,
+        enabled ? 1 : 0,
+        now,
+        now
+      );
+
+      return this.getSkill(id)!;
+    });
+
     this.saveSkillToDisk(created);
     return created;
   }
@@ -671,52 +531,55 @@ export class SkillEngine {
     promotedBy: string = 'human-operator',
     changeSummary?: string
   ): Skill {
-    const existing = this.getSkill(id);
-    if (!existing) {
-      throw new Error(`Skill '${id}' not found`);
-    }
-    if (existing.isBuiltIn) {
-      throw new Error('Cannot edit built-in system skill');
-    }
+    const updated = this.db.transactionSync(() => {
+      const existing = this.getSkill(id);
+      if (!existing) {
+        throw new Error(`Skill '${id}' not found`);
+      }
+      if (existing.isBuiltIn) {
+        throw new Error('Cannot edit built-in system skill');
+      }
 
-    const now = Date.now();
+      const now = Date.now();
 
-    // Archive current snapshot into skill_versions before modifying
-    this.archiveSkillVersion(existing, promotedBy, changeSummary || 'Manual update');
+      // Archive current snapshot into skill_versions before modifying
+      this.archiveSkillVersion(existing, promotedBy, changeSummary || 'Manual update');
 
-    const name = params.name ?? existing.name;
-    const version = params.version ?? this.bumpPatchVersion(existing.version);
-    const description = params.description ?? existing.description ?? '';
-    const instructions = params.instructions ?? existing.instructions ?? '';
-    const requiredTools = params.requiredTools ?? existing.requiredTools;
-    const patterns = params.triggerPatterns ?? params.tags ?? existing.triggerPatterns;
-    const enabled = params.enabled !== undefined ? Boolean(params.enabled) : (params.status !== undefined ? params.status !== 'disabled' : existing.enabled !== false);
-    const status = !enabled ? 'disabled' : (params.status ?? existing.status);
-    const handlerCode = params.handlerCode !== undefined ? params.handlerCode : existing.handlerCode;
-    const skillType = params.skillType ?? existing.skillType ?? 'prompt_instruction';
-    const paramsJson = params.parameters !== undefined
-      ? (typeof params.parameters === 'object' ? JSON.stringify(params.parameters) : String(params.parameters))
-      : (typeof existing.parameters === 'object' ? JSON.stringify(existing.parameters) : (existing.parameters || '{}'));
+      const name = params.name ?? existing.name;
+      const version = params.version ?? this.bumpPatchVersion(existing.version);
+      const description = params.description ?? existing.description ?? '';
+      const instructions = params.instructions ?? existing.instructions ?? '';
+      const requiredTools = params.requiredTools ?? existing.requiredTools;
+      const patterns = params.triggerPatterns ?? params.tags ?? existing.triggerPatterns;
+      const enabled = params.enabled !== undefined ? Boolean(params.enabled) : (params.status !== undefined ? params.status !== 'disabled' : existing.enabled !== false);
+      const status = !enabled ? 'disabled' : (params.status ?? existing.status);
+      const handlerCode = params.handlerCode !== undefined ? params.handlerCode : existing.handlerCode;
+      const skillType = params.skillType ?? existing.skillType ?? 'prompt_instruction';
+      const paramsJson = params.parameters !== undefined
+        ? (typeof params.parameters === 'object' ? JSON.stringify(params.parameters) : String(params.parameters))
+        : (typeof existing.parameters === 'object' ? JSON.stringify(existing.parameters) : (existing.parameters || '{}'));
 
-    this.db.execute(
-      `UPDATE skills SET name = ?, version = ?, description = ?, instructions = ?, required_tools_json = ?, trigger_patterns_json = ?, status = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, updated_at = ?
-       WHERE id = ?`,
-      name,
-      version,
-      description,
-      instructions,
-      JSON.stringify(requiredTools),
-      JSON.stringify(patterns),
-      status,
-      paramsJson,
-      handlerCode || null,
-      skillType,
-      enabled ? 1 : 0,
-      now,
-      id
-    );
+      this.db.execute(
+        `UPDATE skills SET name = ?, version = ?, description = ?, instructions = ?, required_tools_json = ?, trigger_patterns_json = ?, status = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`,
+        name,
+        version,
+        description,
+        instructions,
+        JSON.stringify(requiredTools),
+        JSON.stringify(patterns),
+        status,
+        paramsJson,
+        handlerCode || null,
+        skillType,
+        enabled ? 1 : 0,
+        now,
+        existing.id
+      );
 
-    const updated = this.getSkill(id)!;
+      return this.getSkill(existing.id)!;
+    });
+
     this.saveSkillToDisk(updated);
     return updated;
   }
@@ -729,30 +592,36 @@ export class SkillEngine {
     if (!identifier || !this.db || (this.db as any).closed) return false;
     const stripped = identifier.replace(/^skill[-_]{1,2}/, '').trim();
 
-    const existing = this.getSkill(identifier) || this.getSkill(stripped);
+    const existing = this.db.transactionSync(() => {
+      const target = this.getSkill(identifier) || this.getSkill(stripped);
+      if (!target) return undefined;
+
+      if (target.isBuiltIn) {
+        throw new Error('Cannot delete built-in system skill');
+      }
+
+      this.db.execute('DELETE FROM skill_versions WHERE skill_id = ?', target.id);
+      this.db.execute('DELETE FROM skills WHERE id = ?', target.id);
+      return target;
+    });
+
     if (!existing) return false;
-
-    if (existing.isBuiltIn) {
-      throw new Error('Cannot delete built-in system skill');
-    }
-
-    try {
-      this.db.execute('DELETE FROM skill_versions WHERE skill_id = ?', existing.id);
-    } catch (_) { console.debug("[skill_engine] Suppressed exception in catch block:", _); }
-    this.db.execute('DELETE FROM skills WHERE id = ?', existing.id);
 
     // Remove from disk if exists safely without path traversal or directory root wiping
     try {
       const folderName = existing.name.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().replace(/^-+|-+$/g, '');
       if (folderName && folderName !== '.' && folderName !== '..') {
-        const skillPath = path.resolve(this.skillsDir, folderName);
         const resolvedSkillsDir = path.resolve(this.skillsDir);
-        // Ensure skillPath is strictly a child of skillsDir and not skillsDir itself
-        if (skillPath !== resolvedSkillsDir && skillPath.startsWith(resolvedSkillsDir)) {
+        const dirPrefix = resolvedSkillsDir.endsWith(path.sep) ? resolvedSkillsDir : `${resolvedSkillsDir}${path.sep}`;
+        const skillPath = path.resolve(resolvedSkillsDir, folderName);
+        const directMd = path.resolve(resolvedSkillsDir, `${folderName}.md`);
+        // Ensure skillPath & directMd are strictly children of skillsDir and not skillsDir itself
+        if (skillPath !== resolvedSkillsDir && skillPath.startsWith(dirPrefix)) {
           if (fs.existsSync(skillPath)) {
             fs.rmSync(skillPath, { recursive: true, force: true });
           }
-          const directMd = path.resolve(this.skillsDir, `${folderName}.md`);
+        }
+        if (directMd !== resolvedSkillsDir && directMd.startsWith(dirPrefix)) {
           if (fs.existsSync(directMd)) {
             fs.unlinkSync(directMd);
           }
@@ -868,58 +737,60 @@ export class SkillEngine {
     const id = `exp-${uuidv4()}`;
     const now = Date.now();
 
-    // Strictly enforce execution provenance - never fabricate synthetic agent runs
-    const existingRun = this.db.queryOne<{ id: string }>('SELECT id FROM agent_runs WHERE id = ?', params.runId);
-    if (!existingRun) {
-      throw new Error(`Invalid runId '${params.runId}': Execution run does not exist. Fabricating synthetic agent runs is strictly prohibited.`);
-    }
-
-    this.db.execute(
-      `INSERT INTO skill_experiences (id, skill_id, run_id, tool_name, objective, outcome, failure_reason, repair_strategy, lessons_learned, metadata_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      params.skillId ?? null,
-      params.runId,
-      params.toolName ?? null,
-      params.objective,
-      params.outcome,
-      params.failureReason ?? null,
-      params.repairStrategy ?? null,
-      params.lessonsLearned ?? null,
-      JSON.stringify(params.metadata || {}),
-      now
-    );
-
-    // Update skill win/loss metrics if associated
-    if (params.skillId) {
-      if (params.outcome === 'success') {
-        this.db.execute(
-          'UPDATE skills SET success_count = success_count + 1, updated_at = ? WHERE id = ?',
-          now,
-          params.skillId
-        );
-      } else {
-        this.db.execute(
-          'UPDATE skills SET failure_count = failure_count + 1, updated_at = ? WHERE id = ?',
-          now,
-          params.skillId
-        );
+    return this.db.transactionSync(() => {
+      // Strictly enforce execution provenance - never fabricate synthetic agent runs
+      const existingRun = this.db.queryOne<{ id: string }>('SELECT id FROM agent_runs WHERE id = ?', params.runId);
+      if (!existingRun) {
+        throw new Error(`Invalid runId '${params.runId}': Execution run does not exist. Fabricating synthetic agent runs is strictly prohibited.`);
       }
-    }
 
-    return {
-      id,
-      skillId: params.skillId,
-      runId: params.runId,
-      toolName: params.toolName,
-      objective: params.objective,
-      outcome: params.outcome,
-      failureReason: params.failureReason,
-      repairStrategy: params.repairStrategy,
-      lessonsLearned: params.lessonsLearned,
-      metadata: params.metadata,
-      createdAt: now,
-    };
+      this.db.execute(
+        `INSERT INTO skill_experiences (id, skill_id, run_id, tool_name, objective, outcome, failure_reason, repair_strategy, lessons_learned, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        params.skillId ?? null,
+        params.runId,
+        params.toolName ?? null,
+        params.objective,
+        params.outcome,
+        params.failureReason ?? null,
+        params.repairStrategy ?? null,
+        params.lessonsLearned ?? null,
+        JSON.stringify(params.metadata || {}),
+        now
+      );
+
+      // Update skill win/loss metrics if associated
+      if (params.skillId) {
+        if (params.outcome === 'success') {
+          this.db.execute(
+            'UPDATE skills SET success_count = success_count + 1, updated_at = ? WHERE id = ?',
+            now,
+            params.skillId
+          );
+        } else {
+          this.db.execute(
+            'UPDATE skills SET failure_count = failure_count + 1, updated_at = ? WHERE id = ?',
+            now,
+            params.skillId
+          );
+        }
+      }
+
+      return {
+        id,
+        skillId: params.skillId,
+        runId: params.runId,
+        toolName: params.toolName,
+        objective: params.objective,
+        outcome: params.outcome,
+        failureReason: params.failureReason,
+        repairStrategy: params.repairStrategy,
+        lessonsLearned: params.lessonsLearned,
+        metadata: params.metadata,
+        createdAt: now,
+      };
+    });
   }
 
   /**
@@ -981,98 +852,100 @@ export class SkillEngine {
    * repair strategies, synthesizing structured candidate lessons awaiting human/validation review.
    */
   public harvestCandidateLessons(): { createdCount: number; candidates: Skill[] } {
-    const recentFailures = this.db.query<any>(
-      `SELECT * FROM skill_experiences WHERE outcome = 'failure' AND (failure_reason IS NOT NULL OR repair_strategy IS NOT NULL) ORDER BY created_at DESC LIMIT 100`
-    );
-
-    if (recentFailures.length === 0) {
-      return { createdCount: 0, candidates: this.listCandidates() };
-    }
-
-    // Cluster experiences by tool or failure category
-    const clusters: Record<string, any[]> = {};
-    for (const exp of recentFailures) {
-      let key = 'general';
-      const reason = (exp.failure_reason || '').toLowerCase();
-      if (exp.tool_name) {
-        key = `tool-${exp.tool_name}`;
-      } else if (reason.includes('selector') || reason.includes('element')) {
-        key = 'dom-selector-drift';
-      } else if (reason.includes('modal') || reason.includes('overlay')) {
-        key = 'modal-dismissal';
-      } else if (reason.includes('stagnation') || reason.includes('unchanged')) {
-        key = 'state-stagnation';
-      } else if (reason.includes('timeout') || reason.includes('hang')) {
-        key = 'execution-timeout';
-      } else if (reason.includes('syntax') || reason.includes('json')) {
-        key = 'syntax-formatting';
-      }
-
-      if (!clusters[key]) clusters[key] = [];
-      clusters[key].push(exp);
-    }
-
-    let createdCount = 0;
-    const now = Date.now();
-
-    for (const [clusterKey, exps] of Object.entries(clusters)) {
-      // Require at least 1 verified recovery strategy or 2 repeated errors
-      const count = exps.length;
-      const strategies = Array.from(new Set(exps.map((e) => e.repair_strategy).filter(Boolean)));
-      if (strategies.length < 1 && count < 2) continue;
-      const sampleReasons = Array.from(new Set(exps.map((e) => e.failure_reason).filter(Boolean))).slice(0, 3);
-
-      const candidateName = `candidate-recovery-${clusterKey}`;
-      const candidateId = `skill-${candidateName}`;
-
-      const existing = this.getSkill(candidateId);
-      if (existing) {
-        // Update evidence count
-        this.db.execute(
-          'UPDATE skills SET evidence_count = evidence_count + ?, updated_at = ? WHERE id = ?',
-          count,
-          now,
-          candidateId
-        );
-        continue;
-      }
-
-      const instructions = [
-        `### EMPIRICAL LESSON: Recovery Guide for ${clusterKey.toUpperCase()}`,
-        `Observed empirical failures (${count} instances recorded from real runs):`,
-        ...sampleReasons.map((r) => `- "${r}"`),
-        '',
-        `Recommended Procedural Safeguards:`,
-        strategies.length > 0
-          ? `1. Primary Self-Healing Strategy: Apply '${strategies.join("', '")}'.`
-          : `1. Check pre-conditions and observe state carefully before repeating identical calls.`,
-        `2. When executing actions in this category, verify post-action mutations.`,
-        `3. If state stagnation occurs, pivot to alternative selector, keyboard shortcut, or wait for network idle.`,
-        `4. Do not repeat identical failing invocations in a consecutive loop.`,
-      ].join('\n');
-
-      const triggerWords = clusterKey.split('-');
-      if (exps[0]?.tool_name) {
-        triggerWords.push(exps[0].tool_name);
-      }
-
-      this.db.execute(
-        `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, created_at, updated_at)
-         VALUES (?, ?, '0.1.0', ?, ?, '[]', ?, 0, 'candidate', ?, 0, 0, ?, ?)`,
-        candidateId,
-        candidateName,
-        `Empirical candidate lesson learned from ${count} run failure(s) in ${clusterKey}`,
-        instructions,
-        JSON.stringify(Array.from(new Set(triggerWords))),
-        count,
-        now,
-        now
+    return this.db.transactionSync(() => {
+      const recentFailures = this.db.query<any>(
+        `SELECT * FROM skill_experiences WHERE outcome = 'failure' AND (failure_reason IS NOT NULL OR repair_strategy IS NOT NULL) ORDER BY created_at DESC LIMIT 100`
       );
 
-      createdCount++;
-    }
+      if (recentFailures.length === 0) {
+        return { createdCount: 0, candidates: this.listCandidates() };
+      }
 
-    return { createdCount, candidates: this.listCandidates() };
+      // Cluster experiences by tool or failure category
+      const clusters: Record<string, any[]> = {};
+      for (const exp of recentFailures) {
+        let key = 'general';
+        const reason = (exp.failure_reason || '').toLowerCase();
+        if (exp.tool_name) {
+          key = `tool-${exp.tool_name}`;
+        } else if (reason.includes('selector') || reason.includes('element')) {
+          key = 'dom-selector-drift';
+        } else if (reason.includes('modal') || reason.includes('overlay')) {
+          key = 'modal-dismissal';
+        } else if (reason.includes('stagnation') || reason.includes('unchanged')) {
+          key = 'state-stagnation';
+        } else if (reason.includes('timeout') || reason.includes('hang')) {
+          key = 'execution-timeout';
+        } else if (reason.includes('syntax') || reason.includes('json')) {
+          key = 'syntax-formatting';
+        }
+
+        if (!clusters[key]) clusters[key] = [];
+        clusters[key].push(exp);
+      }
+
+      let createdCount = 0;
+      const now = Date.now();
+
+      for (const [clusterKey, exps] of Object.entries(clusters)) {
+        // Require at least 1 verified recovery strategy or 2 repeated errors
+        const count = exps.length;
+        const strategies = Array.from(new Set(exps.map((e) => e.repair_strategy).filter(Boolean)));
+        if (strategies.length < 1 && count < 2) continue;
+        const sampleReasons = Array.from(new Set(exps.map((e) => e.failure_reason).filter(Boolean))).slice(0, 3);
+
+        const candidateName = `candidate-recovery-${clusterKey}`;
+        const candidateId = `skill-${candidateName}`;
+
+        const existing = this.getSkill(candidateId);
+        if (existing) {
+          // Update evidence count
+          this.db.execute(
+            'UPDATE skills SET evidence_count = evidence_count + ?, updated_at = ? WHERE id = ?',
+            count,
+            now,
+            candidateId
+          );
+          continue;
+        }
+
+        const instructions = [
+          `### EMPIRICAL LESSON: Recovery Guide for ${clusterKey.toUpperCase()}`,
+          `Observed empirical failures (${count} instances recorded from real runs):`,
+          ...sampleReasons.map((r) => `- "${r}"`),
+          '',
+          `Recommended Procedural Safeguards:`,
+          strategies.length > 0
+            ? `1. Primary Self-Healing Strategy: Apply '${strategies.join("', '")}'.`
+            : `1. Check pre-conditions and observe state carefully before repeating identical calls.`,
+          `2. When executing actions in this category, verify post-action mutations.`,
+          `3. If state stagnation occurs, pivot to alternative selector, keyboard shortcut, or wait for network idle.`,
+          `4. Do not repeat identical failing invocations in a consecutive loop.`,
+        ].join('\n');
+
+        const triggerWords = clusterKey.split('-');
+        if (exps[0]?.tool_name) {
+          triggerWords.push(exps[0].tool_name);
+        }
+
+        this.db.execute(
+          `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, created_at, updated_at)
+           VALUES (?, ?, '0.1.0', ?, ?, '[]', ?, 0, 'candidate', ?, 0, 0, ?, ?)`,
+          candidateId,
+          candidateName,
+          `Empirical candidate lesson learned from ${count} run failure(s) in ${clusterKey}`,
+          instructions,
+          JSON.stringify(Array.from(new Set(triggerWords))),
+          count,
+          now,
+          now
+        );
+
+        createdCount++;
+      }
+
+      return { createdCount, candidates: this.listCandidates() };
+    });
   }
 
   /**
@@ -1089,58 +962,68 @@ export class SkillEngine {
       updatedInstructions?: string;
     }
   ): { success: boolean; skill?: Skill; message: string } {
-    const existing = this.getSkill(candidateId);
-    if (!existing) {
-      throw new Error(`Candidate skill '${candidateId}' not found.`);
-    }
-
-    const now = Date.now();
-
-    if (decision.action === 'promote') {
-      // Archive current version snapshot
-      this.archiveSkillVersion(
-        existing,
-        decision.reviewer,
-        decision.rationale || 'Promoted from candidate lesson through validation gate'
-      );
-
-      const newVersion = existing.version.startsWith('0.') ? '1.0.0' : this.bumpPatchVersion(existing.version);
-      const instructions = decision.updatedInstructions || existing.instructions;
-
-      this.db.execute(
-        `UPDATE skills SET version = ?, instructions = ?, status = 'active', last_validated_at = ?, validator_ref = ?, updated_at = ? WHERE id = ?`,
-        newVersion,
-        instructions,
-        now,
-        decision.reviewer,
-        now,
-        existing.id
-      );
-
-      const promoted = this.getSkill(candidateId);
-      if (promoted && !promoted.isBuiltIn) {
-        this.saveSkillToDisk(promoted);
+    const txRes = this.db.transactionSync(() => {
+      const existing = this.getSkill(candidateId);
+      if (!existing) {
+        throw new Error(`Candidate skill '${candidateId}' not found.`);
       }
 
-      return {
-        success: true,
-        skill: promoted,
-        message: `Candidate '${existing.name}' successfully validated and promoted to active v${newVersion}.`,
-      };
-    } else {
-      // Mark candidate as deprecated or rejected
-      this.db.execute(
-        `UPDATE skills SET status = 'deprecated', validator_ref = ?, updated_at = ? WHERE id = ?`,
-        decision.reviewer,
-        now,
-        existing.id
-      );
+      const now = Date.now();
 
-      return {
-        success: true,
-        message: `Candidate '${existing.name}' rejected by validator (${decision.reviewer}) and deprecated.`,
-      };
+      if (decision.action === 'promote') {
+        // Archive current version snapshot
+        this.archiveSkillVersion(
+          existing,
+          decision.reviewer,
+          decision.rationale || 'Promoted from candidate lesson through validation gate'
+        );
+
+        const newVersion = existing.version.startsWith('0.') ? '1.0.0' : this.bumpPatchVersion(existing.version);
+        const instructions = decision.updatedInstructions || existing.instructions;
+
+        this.db.execute(
+          `UPDATE skills SET version = ?, instructions = ?, status = 'active', last_validated_at = ?, validator_ref = ?, updated_at = ? WHERE id = ?`,
+          newVersion,
+          instructions,
+          now,
+          decision.reviewer,
+          now,
+          existing.id
+        );
+
+        const promoted = this.getSkill(existing.id);
+        return {
+          success: true,
+          skill: promoted,
+          shouldSaveToDisk: Boolean(promoted && !promoted.isBuiltIn),
+          message: `Candidate '${existing.name}' successfully validated and promoted to active v${newVersion}.`,
+        };
+      } else {
+        // Mark candidate as deprecated or rejected
+        this.db.execute(
+          `UPDATE skills SET status = 'deprecated', validator_ref = ?, updated_at = ? WHERE id = ?`,
+          decision.reviewer,
+          now,
+          existing.id
+        );
+
+        return {
+          success: true,
+          shouldSaveToDisk: false,
+          message: `Candidate '${existing.name}' rejected by validator (${decision.reviewer}) and deprecated.`,
+        };
+      }
+    });
+
+    if (txRes.shouldSaveToDisk && txRes.skill) {
+      this.saveSkillToDisk(txRes.skill);
     }
+
+    return {
+      success: txRes.success,
+      ...(txRes.skill ? { skill: txRes.skill } : {}),
+      message: txRes.message,
+    };
   }
 
   /**
@@ -1169,55 +1052,58 @@ export class SkillEngine {
    * Rolls back a skill to a previously archived version snapshot.
    */
   public rollbackSkill(skillId: string, versionId: string): Skill {
-    const targetVersion = this.db.queryOne<any>(
-      `SELECT * FROM skill_versions WHERE id = ? AND skill_id = ?`,
-      versionId,
-      skillId
-    );
-    if (!targetVersion) {
-      throw new Error(`Version snapshot '${versionId}' not found for skill '${skillId}'.`);
-    }
+    const updated = this.db.transactionSync(() => {
+      const targetVersion = this.db.queryOne<any>(
+        `SELECT * FROM skill_versions WHERE id = ? AND skill_id = ?`,
+        versionId,
+        skillId
+      );
+      if (!targetVersion) {
+        throw new Error(`Version snapshot '${versionId}' not found for skill '${skillId}'.`);
+      }
 
-    const current = this.getSkill(skillId);
-    if (!current) {
-      throw new Error(`Skill '${skillId}' not found.`);
-    }
+      const current = this.getSkill(skillId);
+      if (!current) {
+        throw new Error(`Skill '${skillId}' not found.`);
+      }
 
-    const now = Date.now();
+      const now = Date.now();
 
-    // Archive current state before rollback
-    this.archiveSkillVersion(current, 'system-rollback', `Rollback to version ${targetVersion.version}`);
+      // Archive current state before rollback
+      this.archiveSkillVersion(current, 'system-rollback', `Rollback to version ${targetVersion.version}`);
 
-    // Restore target snapshot with full manifest
-    let manifest: any = {};
-    if (targetVersion.change_summary) {
-      try {
-        manifest = JSON.parse(targetVersion.change_summary);
-      } catch (err) { console.debug("[skill_engine] Suppressed exception in catch block:", err); }
-    }
+      // Restore target snapshot with full manifest
+      let manifest: any = {};
+      if (targetVersion.change_summary) {
+        try {
+          manifest = JSON.parse(targetVersion.change_summary);
+        } catch (err) { console.debug("[skill_engine] Suppressed exception in catch block:", err); }
+      }
 
-    const handlerCode = manifest.handlerCode ?? null;
-    const skillType = manifest.skillType || (handlerCode ? 'tool_extension' : 'prompt_instruction');
-    const enabled = manifest.enabled !== undefined ? (manifest.enabled ? 1 : 0) : 1;
-    const requiredToolsJson = manifest.requiredTools ? JSON.stringify(manifest.requiredTools) : '[]';
-    const paramsJson = manifest.parameters ? (typeof manifest.parameters === 'object' ? JSON.stringify(manifest.parameters) : String(manifest.parameters)) : '{}';
+      const handlerCode = manifest.handlerCode ?? null;
+      const skillType = manifest.skillType || (handlerCode ? 'tool_extension' : 'prompt_instruction');
+      const enabled = manifest.enabled !== undefined ? (manifest.enabled ? 1 : 0) : 1;
+      const requiredToolsJson = manifest.requiredTools ? JSON.stringify(manifest.requiredTools) : '[]';
+      const paramsJson = manifest.parameters ? (typeof manifest.parameters === 'object' ? JSON.stringify(manifest.parameters) : String(manifest.parameters)) : '{}';
 
-    this.db.execute(
-      `UPDATE skills SET version = ?, description = ?, instructions = ?, trigger_patterns_json = ?, required_tools_json = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, status = 'active', updated_at = ? WHERE id = ?`,
-      targetVersion.version,
-      targetVersion.description,
-      targetVersion.instructions,
-      targetVersion.trigger_patterns_json,
-      requiredToolsJson,
-      paramsJson,
-      handlerCode,
-      skillType,
-      enabled,
-      now,
-      skillId
-    );
+      this.db.execute(
+        `UPDATE skills SET version = ?, description = ?, instructions = ?, trigger_patterns_json = ?, required_tools_json = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, status = 'active', updated_at = ? WHERE id = ?`,
+        targetVersion.version,
+        targetVersion.description,
+        targetVersion.instructions,
+        targetVersion.trigger_patterns_json,
+        requiredToolsJson,
+        paramsJson,
+        handlerCode,
+        skillType,
+        enabled,
+        now,
+        skillId
+      );
 
-    const updated = this.getSkill(skillId)!;
+      return this.getSkill(skillId)!;
+    });
+
     if (!updated.isBuiltIn) {
       this.saveSkillToDisk(updated);
     }
@@ -1354,7 +1240,6 @@ export class SkillEngine {
     const sanitizedSlug = rawName.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().replace(/^-+|-+$/g, '') || 'custom-skill';
     const id = data.id ? String(data.id).trim() : `skill-${sanitizedSlug}`;
     const now = Date.now();
-    const existing = this.getSkill(id);
 
     const patterns = Array.isArray(data.triggerPatterns) && data.triggerPatterns.length > 0
       ? data.triggerPatterns
@@ -1374,70 +1259,86 @@ export class SkillEngine {
       ? data.parameters
       : '{}';
 
-    if (existing) {
-      if (existing.isBuiltIn && !enabled) {
-        return existing;
-      }
-      const unchanged =
-        existing.instructions === instructions &&
-        (existing.description || '') === (data.description || '') &&
-        (existing.handlerCode || null) === (data.handlerCode || null) &&
-        JSON.stringify(existing.requiredTools || []) === JSON.stringify(requiredTools) &&
-        JSON.stringify(existing.triggerPatterns || []) === JSON.stringify(patterns) &&
-        existing.skillType === skillType &&
-        existing.status === status &&
-        existing.enabled === enabled;
-      if (!unchanged) {
-        this.archiveSkillVersion(existing, 'bundle-import', 'Imported updated skill definition');
-      }
-      this.db.execute(
-        `UPDATE skills SET version = ?, description = ?, instructions = ?, required_tools_json = ?, trigger_patterns_json = ?, status = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, updated_at = ?
-         WHERE id = ?`,
-        data.version || this.bumpPatchVersion(existing.version),
-        data.description || '',
-        instructions,
-        JSON.stringify(requiredTools),
-        JSON.stringify(patterns),
-        status,
-        paramsJson,
-        data.handlerCode || null,
-        skillType,
-        enabled ? 1 : 0,
-        now,
-        id
-      );
-    } else {
-      this.db.execute(
-        `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?)`,
-        id,
-        rawName,
-        data.version || '1.0.0',
-        data.description || '',
-        instructions,
-        JSON.stringify(requiredTools),
-        JSON.stringify(patterns),
-        status,
-        paramsJson,
-        data.handlerCode || null,
-        skillType,
-        enabled ? 1 : 0,
-        now,
-        now
-      );
-    }
+    const txResult = this.db.transactionSync(() => {
+      const existing = this.getSkill(id) || this.getSkill(rawName);
 
-    const imported = this.getSkill(id)!;
-    if (!importOpts?.skipDiskSave) {
-      this.saveSkillToDisk(imported);
+      if (existing) {
+        const existingParamsJson = typeof existing.parameters === 'object' && existing.parameters !== null
+          ? JSON.stringify(existing.parameters)
+          : (typeof existing.parameters === 'string' ? existing.parameters : '{}');
+        const unchanged =
+          existing.name === rawName &&
+          existing.instructions === instructions &&
+          (existing.description || '') === (data.description || '') &&
+          (existing.handlerCode || null) === (data.handlerCode || null) &&
+          JSON.stringify(existing.requiredTools || []) === JSON.stringify(requiredTools) &&
+          JSON.stringify(existing.triggerPatterns || []) === JSON.stringify(patterns) &&
+          (existing.skillType || 'prompt_instruction') === skillType &&
+          existing.status === status &&
+          (existing.enabled !== false) === enabled &&
+          existingParamsJson === paramsJson &&
+          (!data.version || data.version === existing.version);
+
+        if (existing.isBuiltIn) {
+          if (unchanged) {
+            return { skill: existing, shouldSaveToDisk: false };
+          }
+          throw new Error(`Cannot overwrite built-in system skill '${existing.id}'`);
+        }
+
+        if (!unchanged) {
+          this.archiveSkillVersion(existing, 'bundle-import', 'Imported updated skill definition');
+        }
+        this.db.execute(
+          `UPDATE skills SET version = ?, description = ?, instructions = ?, required_tools_json = ?, trigger_patterns_json = ?, status = ?, parameters_json = ?, handler_code = ?, skill_type = ?, enabled = ?, updated_at = ?
+           WHERE id = ?`,
+          data.version || this.bumpPatchVersion(existing.version),
+          data.description || '',
+          instructions,
+          JSON.stringify(requiredTools),
+          JSON.stringify(patterns),
+          status,
+          paramsJson,
+          data.handlerCode || null,
+          skillType,
+          enabled ? 1 : 0,
+          now,
+          existing.id
+        );
+        return { skill: this.getSkill(existing.id)!, shouldSaveToDisk: true };
+      } else {
+        this.db.execute(
+          `INSERT INTO skills (id, name, version, description, instructions, required_tools_json, trigger_patterns_json, is_built_in, status, evidence_count, success_count, failure_count, parameters_json, handler_code, skill_type, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?)`,
+          id,
+          rawName,
+          data.version || '1.0.0',
+          data.description || '',
+          instructions,
+          JSON.stringify(requiredTools),
+          JSON.stringify(patterns),
+          status,
+          paramsJson,
+          data.handlerCode || null,
+          skillType,
+          enabled ? 1 : 0,
+          now,
+          now
+        );
+        return { skill: this.getSkill(id)!, shouldSaveToDisk: true };
+      }
+    });
+
+    if (txResult.shouldSaveToDisk && !importOpts?.skipDiskSave) {
+      this.saveSkillToDisk(txResult.skill);
     }
-    return imported;
+    return txResult.skill;
   }
 
   /**
    * Imports a bundle containing multiple skills.
    */
-  public importSkillBundle(rawJson: string | object): { imported: number; skills: Skill[] } {
+  public importSkillBundle(rawJson: string | object, importOpts?: { skipDiskSave?: boolean }): { imported: number; skills: Skill[] } {
     let parsed: any;
     if (typeof rawJson === 'string') {
       try {
@@ -1463,13 +1364,24 @@ export class SkillEngine {
       ? [parsed]
       : [];
 
-    const imported: Skill[] = [];
-    for (const item of items) {
-      try {
-        const s = this.importSkill(item);
-        imported.push(s);
-      } catch (err: any) {
-        console.warn(`[SkillEngine] Failed to import skill item:`, err.message);
+    const imported = this.db.transactionSync(() => {
+      const results: Skill[] = [];
+      for (const item of items) {
+        try {
+          const s = this.importSkill(item, { skipDiskSave: true });
+          results.push(s);
+        } catch (err: any) {
+          console.warn(`[SkillEngine] Failed to import skill item:`, err.message);
+        }
+      }
+      return results;
+    });
+
+    if (!importOpts?.skipDiskSave) {
+      for (const s of imported) {
+        if (!s.isBuiltIn) {
+          this.saveSkillToDisk(s);
+        }
       }
     }
 
@@ -1571,7 +1483,7 @@ export class SkillEngine {
       if (stat.isFile()) {
         if (targetDir.endsWith('.json')) {
           const raw = fs.readFileSync(targetDir, 'utf-8');
-          const res = this.importSkillBundle(sanitizeUntrustedJson(raw));
+          const res = this.importSkillBundle(sanitizeUntrustedJson(raw), { skipDiskSave: true });
           return { loadedCount: res.imported, skills: res.skills };
         } else if (targetDir.endsWith('.md')) {
           const rawMd = fs.readFileSync(targetDir, 'utf-8');
@@ -1659,7 +1571,7 @@ export class SkillEngine {
       } else if (directSkillJson) {
         try {
           const raw = fs.readFileSync(directSkillJson, 'utf-8');
-          const skill = this.importSkill(sanitizeUntrustedJson(raw));
+          const skill = this.importSkill(sanitizeUntrustedJson(raw), { skipDiskSave: true });
           return { loadedCount: 1, skills: [skill] };
         } catch (err: any) {
           console.warn(`[SkillEngine] Failed to parse ${directSkillJson}:`, err.message);
@@ -1718,7 +1630,7 @@ export class SkillEngine {
           } else if (fs.existsSync(skillJson)) {
             try {
               const raw = fs.readFileSync(skillJson, 'utf-8');
-              const skill = this.importSkill(sanitizeUntrustedJson(raw));
+              const skill = this.importSkill(sanitizeUntrustedJson(raw), { skipDiskSave: true });
               loaded.push(skill);
             } catch (err: any) {
               console.warn(`[SkillEngine] Failed to parse ${skillJson}:`, err.message);
@@ -1731,7 +1643,7 @@ export class SkillEngine {
             }
             try {
               const raw = fs.readFileSync(fullPath, 'utf-8');
-              const res = this.importSkillBundle(sanitizeUntrustedJson(raw));
+              const res = this.importSkillBundle(sanitizeUntrustedJson(raw), { skipDiskSave: true });
               loaded.push(...res.skills);
             } catch (err) { console.debug("[skill_engine] Suppressed exception in catch block:", err); }
           } else if (entry.name.endsWith('.md') && entry.name.toLowerCase() !== 'readme.md') {

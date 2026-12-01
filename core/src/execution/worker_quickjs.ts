@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { newQuickJSWASMModuleFromVariant, QuickJSContext } from 'quickjs-emscripten-core';
 import variant from '@jitl/quickjs-singlefile-cjs-release-sync';
@@ -125,9 +126,18 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
     contextHandle.dispose();
 
     // Safe setTimeout / clearTimeout backed by host timer & QuickJS pending job pump
+    const MAX_ACTIVE_TIMERS = 128;
+    const MAX_TOTAL_TIMERS = 1000;
     let nextTimerId = 1;
+    let totalTimersAllocated = 0;
 
     const setTimeoutFn = ctx.newFunction('__kin_set_timeout', (fnHandle, msHandle) => {
+      if (activeTimers.size >= MAX_ACTIVE_TIMERS || totalTimersAllocated >= MAX_TOTAL_TIMERS) {
+        throw new Error(
+          `QuickJS sandbox timer limit exceeded (active=${activeTimers.size}/${MAX_ACTIVE_TIMERS}, total=${totalTimersAllocated}/${MAX_TOTAL_TIMERS})`
+        );
+      }
+      totalTimersAllocated++;
       const id = nextTimerId++;
       const delay = Math.min(Math.max(Number(ctx.dump(msHandle)) || 0, 0), 60000);
       const dupFn = fnHandle.dup();
@@ -460,6 +470,24 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
 }
 
 let cachedSeaWorkerPath: string | null = null;
+let seaWorkerCleanupRegistered = false;
+
+function registerSeaWorkerCleanup(): void {
+  if (seaWorkerCleanupRegistered) return;
+  seaWorkerCleanupRegistered = true;
+  process.once('exit', () => {
+    if (cachedSeaWorkerPath) {
+      try {
+        if (fs.existsSync(cachedSeaWorkerPath)) {
+          fs.unlinkSync(cachedSeaWorkerPath);
+        }
+      } catch {
+        // Ignore cleanup errors during process exit
+      }
+      cachedSeaWorkerPath = null;
+    }
+  });
+}
 
 function resolveWorkerScriptPath(): string | null {
   try {
@@ -473,8 +501,16 @@ function resolveWorkerScriptPath(): string | null {
         }
         const rawAsset = sea.getAsset('worker_quickjs.cjs');
         const outPath = path.join(os.tmpdir(), `kin-sea-worker-quickjs-${process.pid}.cjs`);
-        fs.writeFileSync(outPath, Buffer.from(rawAsset));
+        const tmpPath = `${outPath}.${process.hrtime.bigint()}.${Math.random().toString(36).slice(2)}.tmp`;
+        fs.writeFileSync(tmpPath, Buffer.from(rawAsset), { mode: 0o600 });
+        try {
+          fs.chmodSync(tmpPath, 0o600);
+        } catch {
+          // Best-effort on Windows
+        }
+        fs.renameSync(tmpPath, outPath);
         cachedSeaWorkerPath = outPath;
+        registerSeaWorkerCleanup();
         return outPath;
       }
     }
@@ -487,7 +523,12 @@ function resolveWorkerScriptPath(): string | null {
     return null;
   }
 
-  const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
+  const baseDir =
+    typeof import.meta !== 'undefined' && (import.meta as any)?.url
+      ? path.dirname(fileURLToPath((import.meta as any).url))
+      : typeof __dirname !== 'undefined'
+      ? __dirname
+      : process.cwd();
   const candidates = [
     path.resolve(baseDir, 'worker_quickjs.js'),
     path.resolve(process.cwd(), 'core', 'dist', 'execution', 'worker_quickjs.js'),
@@ -536,6 +577,11 @@ export async function runQuickJSWorker(options: QuickJSRunOptions): Promise<Quic
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      try {
+        void worker.terminate();
+      } catch {
+        // Ignore termination failure if worker already exited
+      }
       resolve(res);
     };
 
@@ -548,8 +594,10 @@ export async function runQuickJSWorker(options: QuickJSRunOptions): Promise<Quic
       if (msg?.type === 'tool_call' && options.onToolCall) {
         try {
           const result = await options.onToolCall(msg.name, msg.args || {});
+          if (settled) return;
           worker.postMessage({ type: 'tool_result', id: msg.id, result });
         } catch (err: any) {
+          if (settled) return;
           worker.postMessage({ type: 'tool_result', id: msg.id, error: err?.message || String(err) });
         }
         return;
@@ -564,8 +612,13 @@ export async function runQuickJSWorker(options: QuickJSRunOptions): Promise<Quic
     });
 
     worker.on('exit', (code) => {
-      if (!settled && code !== 0) {
-        finish({ success: false, error: `QuickJS worker exited with code ${code}` });
+      if (!settled) {
+        finish({
+          success: false,
+          error: code === 0
+            ? 'QuickJS worker exited cleanly before returning a result'
+            : `QuickJS worker exited with code ${code}`,
+        });
       }
     });
   });
@@ -607,11 +660,13 @@ if (!isMainThread && parentPort && workerData && workerData.__kinQuickJsWorker =
   })
     .then((result) => {
       parentPort!.postMessage({ type: 'done', result });
+      try { parentPort!.close(); } catch {}
     })
     .catch((err: any) => {
       parentPort!.postMessage({
         type: 'done',
         result: { success: false, error: err?.message || String(err) },
       });
+      try { parentPort!.close(); } catch {}
     });
 }

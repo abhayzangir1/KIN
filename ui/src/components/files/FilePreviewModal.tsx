@@ -21,17 +21,106 @@ import {
   Shield,
   Search,
 } from 'lucide-react';
-import { useKinStore } from '../../store/kinStore.js';
+import { useKinStore, getIpcToken, isLocalKinApiUrl } from '../../store/kinStore.js';
+import { resolveAndSanitizePreviewUrl } from '../../utils/urlSanitizer.js';
 import { CodeBlock } from '../code/CodeBlock.js';
 import { MarkdownPreview } from './MarkdownPreview.js';
+
+export { resolveAndSanitizePreviewUrl };
+
+export async function downloadPreviewFileTarget(params: {
+  filename: string;
+  mimeType?: string;
+  blobPreviewUrl?: string;
+  resolvedRawUrl?: string | null;
+  textContent?: string | null;
+  addToast?: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
+}): Promise<boolean> {
+  const { filename, mimeType, blobPreviewUrl, resolvedRawUrl, textContent, addToast } = params;
+  const triggerAnchorDownload = (href: string) => {
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  if (blobPreviewUrl && /^(blob:|data:)/i.test(blobPreviewUrl)) {
+    triggerAnchorDownload(blobPreviewUrl);
+    addToast?.(`Downloading ${filename}`, 'info');
+    return true;
+  }
+
+  if (resolvedRawUrl) {
+    const sanitized = resolveAndSanitizePreviewUrl(resolvedRawUrl);
+    const safeUrl = sanitized.url;
+    if (!safeUrl) {
+      addToast?.(sanitized.isUnsafe ? 'Blocked unsafe download URL' : 'Download target URL is unavailable', 'error');
+      return false;
+    }
+    if (/^(blob:|data:)/i.test(safeUrl)) {
+      triggerAnchorDownload(safeUrl);
+      addToast?.(`Downloading ${filename}`, 'info');
+      return true;
+    }
+    try {
+      const isApiUrl = isLocalKinApiUrl(safeUrl);
+      const headers: Record<string, string> = {};
+      if (isApiUrl) {
+        const token = await getIpcToken();
+        if (token) {
+          headers['x-kin-auth'] = token;
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+      }
+      const dlUrl = isApiUrl
+        ? safeUrl.includes('?')
+          ? `${safeUrl}&download=true`
+          : `${safeUrl}?download=true`
+        : safeUrl;
+      const res = await fetch(dlUrl, { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      triggerAnchorDownload(objUrl);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+      addToast?.(`Downloading ${filename}`, 'info');
+      return true;
+    } catch (err: any) {
+      addToast?.(`Download failed: ${err?.message || 'Network error'}`, 'error');
+      return false;
+    }
+  }
+
+  if (textContent) {
+    const blob = new Blob([textContent], { type: mimeType || 'text/plain' });
+    const blobUrl = URL.createObjectURL(blob);
+    triggerAnchorDownload(blobUrl);
+    URL.revokeObjectURL(blobUrl);
+    addToast?.(`Downloaded ${filename}`, 'info');
+    return true;
+  }
+
+  addToast?.('Download target URL is unavailable', 'warning');
+  return false;
+}
 
 export const FilePreviewModal: React.FC = () => {
   const { previewFile, closeFilePreview, addToast, activeProjectId } = useKinStore();
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [copied, setCopied] = useState<boolean>(false);
-  const [textContent, setTextContent] = useState<string | null>(null);
+  const [textContent, setTextContent] = useState<string | null>(() => previewFile?.content || null);
   const [isLoadingContent, setIsLoadingContent] = useState<boolean>(false);
-  const [viewMode, setViewMode] = useState<'rendered' | 'code' | 'table'>('rendered');
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'rendered' | 'code' | 'table'>(() => {
+    const fn = previewFile ? previewFile.filename || (previewFile as any).name || '' : '';
+    const mime = previewFile?.mimeType || '';
+    if (mime === 'text/csv' || mime.includes('tab-separated') || /\.(csv|tsv)$/i.test(fn)) {
+      return 'table';
+    }
+    return 'rendered';
+  });
   const [tableSearch, setTableSearch] = useState<string>('');
 
   function isTextOrCode(fn: string, mime: string = '') {
@@ -91,8 +180,10 @@ export const FilePreviewModal: React.FC = () => {
   }
 
   useEffect(() => {
+    let cancelled = false;
     setZoomLevel(1);
     setCopied(false);
+    setPreviewError(null);
     setTextContent(previewFile?.content || null);
 
     if (previewFile) {
@@ -112,51 +203,69 @@ export const FilePreviewModal: React.FC = () => {
       } else if (previewFile.path && activeProjectId && (isTextOrCode(fn, mime) || isHtml(fn, mime))) {
         setIsLoadingContent(true);
         const cleanPath = previewFile.path.replace(/^file:\/\/\//, '').replace(/#[L\d-]+$/i, '');
-        const token = typeof window !== 'undefined'
-          ? window.sessionStorage?.getItem('kin_ipc_token') || window.localStorage?.getItem('kin_ipc_token')
-          : null;
-        const headers: Record<string, string> = {};
-        if (token) {
-          headers['x-kin-auth'] = token;
-          headers['Authorization'] = `Bearer ${token}`;
-        }
-        const fetchUrl = `/api/projects/${activeProjectId}/artifacts?path=${encodeURIComponent(cleanPath)}`;
-        fetch(fetchUrl, { headers })
-          .then((res) => {
+        const relUrl = `/api/projects/${encodeURIComponent(activeProjectId)}/artifacts?path=${encodeURIComponent(cleanPath)}`;
+        const resolved = resolveAndSanitizePreviewUrl(relUrl);
+        (async () => {
+          try {
+            const targetUrl = resolved.url || relUrl;
+            const headers: Record<string, string> = {};
+            if (isLocalKinApiUrl(targetUrl)) {
+              const token = await getIpcToken();
+              if (token) {
+                headers['x-kin-auth'] = token;
+                headers['Authorization'] = `Bearer ${token}`;
+              }
+            }
+            const res = await fetch(targetUrl, { headers });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.json();
-          })
-          .then((data) => {
-            setTextContent(data.content || null);
-          })
-          .catch((err) => {
-            console.warn('[KIN UI] Could not load artifact content:', err);
-            setTextContent(null);
-          })
-          .finally(() => setIsLoadingContent(false));
+            const data = await res.json();
+            if (!cancelled) setTextContent(data.content || null);
+          } catch (err: any) {
+            if (!cancelled) {
+              console.warn('[KIN UI] Could not load artifact content:', err);
+              setTextContent(null);
+              setPreviewError(err?.message || 'Could not load artifact content');
+            }
+          } finally {
+            if (!cancelled) setIsLoadingContent(false);
+          }
+        })();
       } else if (previewFile.url && (isTextOrCode(fn, mime) || isHtml(fn, mime))) {
-        setIsLoadingContent(true);
-        const token = typeof window !== 'undefined'
-          ? window.sessionStorage?.getItem('kin_ipc_token') || window.localStorage?.getItem('kin_ipc_token')
-          : null;
-        const headers: Record<string, string> = {};
-        if (token) {
-          headers['x-kin-auth'] = token;
-          headers['Authorization'] = `Bearer ${token}`;
+        const resolved = resolveAndSanitizePreviewUrl(previewFile.url);
+        if (!resolved.url) {
+          setPreviewError(resolved.isUnsafe ? 'Blocked unsafe preview URL' : 'Unavailable preview URL');
+          return;
         }
-        fetch(previewFile.url, { headers })
-          .then((res) => {
+        setIsLoadingContent(true);
+        (async () => {
+          try {
+            const headers: Record<string, string> = {};
+            if (isLocalKinApiUrl(resolved.url!)) {
+              const token = await getIpcToken();
+              if (token) {
+                headers['x-kin-auth'] = token;
+                headers['Authorization'] = `Bearer ${token}`;
+              }
+            }
+            const res = await fetch(resolved.url!, { headers });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.text();
-          })
-          .then((text) => setTextContent(text))
-          .catch((err) => {
-            console.warn('[KIN UI] Could not load file text content:', err);
-            setTextContent(null);
-          })
-          .finally(() => setIsLoadingContent(false));
+            const text = await res.text();
+            if (!cancelled) setTextContent(text);
+          } catch (err: any) {
+            if (!cancelled) {
+              console.warn('[KIN UI] Could not load file text content:', err);
+              setTextContent(null);
+              setPreviewError(err?.message || 'Could not load file text content');
+            }
+          } finally {
+            if (!cancelled) setIsLoadingContent(false);
+          }
+        })();
       }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [previewFile, activeProjectId]);
 
   // Handle Escape key to close
@@ -176,7 +285,11 @@ export const FilePreviewModal: React.FC = () => {
     if (!textContent || !previewFile || !isCsv(fn, previewFile.mimeType || '')) {
       return null;
     }
-    const delimiter = previewFile.filename.endsWith('.tsv') ? '\t' : ',';
+    const effectiveName = (previewFile.filename || (previewFile as any).name || '').toLowerCase();
+    const delimiter =
+      effectiveName.endsWith('.tsv') || (previewFile.mimeType || '').toLowerCase().includes('tab-separated')
+        ? '\t'
+        : ',';
     const lines = textContent.trim().split(/\r?\n/);
     if (lines.length === 0) return null;
 
@@ -221,45 +334,70 @@ export const FilePreviewModal: React.FC = () => {
   const previewCleanPath = previewFile?.path
     ? previewFile.path.replace(/^file:\/\/\//, '').replace(/#[L\d-]+$/i, '')
     : undefined;
-  const previewToken = typeof window !== 'undefined'
-    ? window.sessionStorage?.getItem('kin_ipc_token') || window.localStorage?.getItem('kin_ipc_token')
-    : null;
-  const rawUrl =
+  const candidateRawUrl =
     previewFile?.url ||
     (previewCleanPath && activeProjectId
-      ? `/api/projects/${activeProjectId}/artifacts?path=${encodeURIComponent(previewCleanPath)}&raw=true`
+      ? `/api/projects/${encodeURIComponent(activeProjectId)}/artifacts?path=${encodeURIComponent(previewCleanPath)}&raw=true`
       : undefined);
+  const { url: resolvedRawUrl, isUnsafe: isUnsafePreviewUrl } = useMemo(
+    () => resolveAndSanitizePreviewUrl(candidateRawUrl),
+    [candidateRawUrl]
+  );
   const [blobPreviewUrl, setBlobPreviewUrl] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     let revoked = false;
     let objectUrl: string | undefined;
-    if (!rawUrl || (!isImage(previewFile?.filename || '', previewFile?.mimeType || '') && !isPdf(previewFile?.filename || '', previewFile?.mimeType || '') && !isAudio(previewFile?.filename || '', previewFile?.mimeType || '') && !isVideo(previewFile?.filename || '', previewFile?.mimeType || ''))) {
+    const fn = previewFile?.filename || (previewFile as any)?.name || '';
+    const mime = previewFile?.mimeType || '';
+    if (
+      !resolvedRawUrl ||
+      (!isImage(fn, mime) && !isPdf(fn, mime) && !isAudio(fn, mime) && !isVideo(fn, mime))
+    ) {
       setBlobPreviewUrl(undefined);
       return;
     }
-    const headers: Record<string, string> = {};
-    if (previewToken) {
-      headers['x-kin-auth'] = previewToken;
-      headers['Authorization'] = `Bearer ${previewToken}`;
+
+    if (/^(blob:|data:)/i.test(resolvedRawUrl)) {
+      setBlobPreviewUrl(resolvedRawUrl);
+      return;
     }
-    fetch(rawUrl, { headers })
-      .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((blob) => {
+
+    (async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (isLocalKinApiUrl(resolvedRawUrl)) {
+          const token = await getIpcToken();
+          if (token) {
+            headers['x-kin-auth'] = token;
+            headers['Authorization'] = `Bearer ${token}`;
+          }
+        }
+        const res = await fetch(resolvedRawUrl, { headers });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
         if (revoked) return;
         objectUrl = URL.createObjectURL(blob);
         setBlobPreviewUrl(objectUrl);
-      })
-      .catch(() => {
-        if (!revoked) setBlobPreviewUrl(rawUrl);
-      });
+      } catch (err: any) {
+        if (!revoked) {
+          setBlobPreviewUrl(undefined);
+          setPreviewError(err?.message || 'Failed to load authenticated preview');
+        }
+      }
+    })();
+
     return () => {
       revoked = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [rawUrl, previewToken, previewFile?.filename, previewFile?.mimeType]);
+  }, [resolvedRawUrl, previewFile?.filename, (previewFile as any)?.name, previewFile?.mimeType]);
 
-  const effectiveUrl = useMemo(() => blobPreviewUrl || rawUrl, [blobPreviewUrl, rawUrl]);
+  const effectiveUrl = useMemo(() => {
+    if (blobPreviewUrl) return blobPreviewUrl;
+    if (resolvedRawUrl && /^(blob:|data:)/i.test(resolvedRawUrl)) return resolvedRawUrl;
+    return undefined;
+  }, [blobPreviewUrl, resolvedRawUrl]);
 
   if (!previewFile) return null;
 
@@ -330,38 +468,29 @@ export const FilePreviewModal: React.FC = () => {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
-  const handleDownload = () => {
-    if (effectiveUrl) {
-      const a = document.createElement('a');
-      const dlUrl = effectiveUrl.includes('?') ? `${effectiveUrl}&download=true` : `${effectiveUrl}?download=true`;
-      a.href = dlUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      addToast(`Downloading ${filename}`, 'info');
-    } else if (textContent) {
-      const blob = new Blob([textContent], { type: mimeType || 'text/plain' });
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
-      addToast(`Downloaded ${filename}`, 'info');
-    } else {
-      addToast('Download target URL is unavailable', 'warning');
-    }
+  const handleDownload = async () => {
+    await downloadPreviewFileTarget({
+      filename,
+      mimeType,
+      blobPreviewUrl,
+      resolvedRawUrl,
+      textContent,
+      addToast,
+    });
   };
 
   const handleCopyContent = () => {
-    if (textContent) {
-      navigator.clipboard.writeText(textContent);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-      addToast('File content copied to clipboard', 'info');
+    if (textContent && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(textContent)
+        .then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+          addToast('File content copied to clipboard', 'info');
+        })
+        .catch(() => {
+          addToast('Failed to copy file content', 'warning');
+        });
     }
   };
 
@@ -520,7 +649,7 @@ export const FilePreviewModal: React.FC = () => {
             )}
 
             {/* Download Button */}
-            {(effectiveUrl || textContent) && (
+            {(effectiveUrl || resolvedRawUrl || textContent) && (
               <button
                 type="button"
                 onClick={handleDownload}
@@ -545,15 +674,28 @@ export const FilePreviewModal: React.FC = () => {
 
         {/* Viewer Viewport */}
         <div className="flex-1 overflow-auto bg-kin-bg/50 p-4 flex items-center justify-center relative">
-          {/* 1. Image Viewer */}
-          {isImg ? (
+          {isUnsafePreviewUrl ? (
+            <div className="text-center p-8 space-y-2">
+              <Shield className="w-10 h-10 text-rose-400 mx-auto" />
+              <div className="text-sm font-semibold text-kin-text">Blocked Unsafe Preview URL</div>
+              <p className="text-xs text-kin-muted max-w-md mx-auto">
+                The supplied file URL uses an unpermitted or unsafe scheme and was blocked for security.
+              </p>
+            </div>
+          ) : isImg ? (
             <div className="overflow-auto max-w-full max-h-full flex items-center justify-center">
-              <img
-                src={effectiveUrl || (previewFile.contentBase64 ? `data:${mimeType || 'image/png'};base64,${previewFile.contentBase64}` : '')}
-                alt={filename}
-                style={{ transform: `scale(${zoomLevel})`, transition: 'transform 0.15s ease-out' }}
-                className="max-h-[70vh] max-w-full object-contain rounded-lg shadow-lg border border-kin-border select-none"
-              />
+              {effectiveUrl || previewFile.contentBase64 ? (
+                <img
+                  src={effectiveUrl || `data:${mimeType || 'image/png'};base64,${previewFile.contentBase64}`}
+                  alt={filename}
+                  style={{ transform: `scale(${zoomLevel})`, transition: 'transform 0.15s ease-out' }}
+                  className="max-h-[70vh] max-w-full object-contain rounded-lg shadow-lg border border-kin-border select-none"
+                />
+              ) : (
+                <div className="text-center p-8 text-xs text-kin-muted">
+                  {previewError ? `Image preview unavailable: ${previewError}` : 'Loading image preview...'}
+                </div>
+              )}
             </div>
           ) : isDocPdf ? (
             /* 2. PDF Viewer */
@@ -561,14 +703,17 @@ export const FilePreviewModal: React.FC = () => {
               <iframe
                 src={effectiveUrl || `data:application/pdf;base64,${previewFile.contentBase64}`}
                 title={filename}
-                className="w-full h-full rounded-xl border border-kin-border bg-white"
+                style={{ backgroundColor: '#ffffff' }}
+                className="w-full h-full rounded-xl border border-kin-border bg-kin-surface"
               />
             ) : (
               <div className="text-center p-8 space-y-3">
                 <FileText className="w-12 h-12 text-kin-muted mx-auto opacity-50" />
                 <div className="text-sm font-semibold text-kin-text">PDF Document: {filename}</div>
                 <p className="text-xs text-kin-muted max-w-md mx-auto">
-                  PDF preview requires direct file URL. You can download the document to open in your system reader.
+                  {previewError
+                    ? `PDF preview unavailable (${previewError}). You can download the document to open in your system reader.`
+                    : 'PDF preview requires direct file URL. You can download the document to open in your system reader.'}
                 </p>
                 <button
                   type="button"
@@ -581,25 +726,36 @@ export const FilePreviewModal: React.FC = () => {
             )
           ) : isHtmlDoc && viewMode === 'rendered' ? (
             /* 3. HTML Rendered Webpage Viewer */
-            <div className="w-full h-full rounded-xl border border-kin-border overflow-hidden shadow-lg flex flex-col bg-white">
-              <div className="px-3.5 py-1.5 bg-slate-900 border-b border-slate-800 text-[11px] text-slate-300 font-mono flex items-center justify-between select-none shrink-0">
+            <div className="w-full h-full rounded-xl border border-kin-border overflow-hidden shadow-lg flex flex-col bg-kin-surface">
+              <div className="px-3.5 py-1.5 bg-kin-card border-b border-kin-border text-[11px] text-kin-muted font-mono flex items-center justify-between select-none shrink-0">
                 <div className="flex items-center space-x-1.5">
                   <Shield className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-white font-semibold">Sandboxed Webpage</span>
-                  <span className="text-slate-400 hidden sm:inline">• Scripts & network isolated</span>
+                  <span className="text-kin-text font-semibold">Sandboxed Webpage</span>
+                  <span className="text-kin-muted hidden sm:inline">• Scripts &amp; network isolated</span>
                 </div>
-                <span className="text-[10px] uppercase px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                <span className="text-[10px] uppercase px-1.5 py-0.2 rounded bg-kin-surface text-kin-muted border border-kin-border">
                   HTML Sandbox
                 </span>
               </div>
-              <iframe
-                srcDoc={textContent || undefined}
-                src={!textContent ? effectiveUrl : undefined}
-                title={filename}
-                sandbox="allow-scripts"
-                style={{ backgroundColor: '#ffffff' }}
-                className="w-full flex-1 border-0"
-              />
+              {textContent !== null ? (
+                <iframe
+                  srcDoc={textContent}
+                  title={filename}
+                  sandbox="allow-scripts"
+                  style={{ backgroundColor: '#ffffff' }}
+                  className="w-full flex-1 border-0"
+                />
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2 bg-kin-surface">
+                  <div className="text-xs text-kin-muted">
+                    {isLoadingContent
+                      ? 'Loading HTML preview...'
+                      : previewError
+                      ? `Unable to load HTML preview: ${previewError}`
+                      : 'HTML content unavailable for inline preview.'}
+                  </div>
+                </div>
+              )}
             </div>
           ) : isMdDoc && viewMode === 'rendered' && textContent ? (
             /* 4. Rendered Markdown Document View */
