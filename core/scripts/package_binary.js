@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildSync } from 'esbuild';
 import { inject } from 'postject';
@@ -75,127 +76,99 @@ const coreBinaryNames = new Set([
   `kin-core-${nativeTriple}${binaryExt}`,
 ]);
 
-function pruneStaleBinaries(dir, allowedNames) {
-  if (!fs.existsSync(dir)) return;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    if (!entry.name.startsWith('kin-core')) continue;
-    if (allowedNames.has(entry.name)) continue;
-    const stalePath = path.join(dir, entry.name);
-    try {
-      fs.unlinkSync(stalePath);
-      console.log(`[KIN PACKAGE] Pruned stale sidecar binary: ${stalePath}`);
-    } catch (err) {
-      console.warn(`[KIN PACKAGE] Could not prune stale binary ${entry.name}:`, err.message);
-    }
-  }
-}
-
-pruneStaleBinaries(tauriBinariesDir, tauriBinaryNames);
-pruneStaleBinaries(coreBinariesDir, coreBinaryNames);
-
 console.log(`[KIN PACKAGE] Target binary variants:`, {
   tauri: Array.from(tauriBinaryNames),
   core: Array.from(coreBinaryNames),
 });
 
 // 4. Bundle with the local, lockfile-pinned build dependencies.
-const bundledDaemonPath = path.resolve(coreDir, 'dist', 'bundle_daemon.cjs');
-const { STANDARD_CONNECTOR_FLAG, STANDARD_CONNECTOR_SOURCE } = await import(pathToFileURL(standardConnectorSourcePath));
-fs.writeFileSync(path.resolve(coreDir, 'dist', 'standard_connector_entry.mjs'), STANDARD_CONNECTOR_SOURCE);
-const seaEntryPath = path.resolve(coreDir, 'dist', 'sea_entry.mjs');
-fs.writeFileSync(seaEntryPath, `
-const entry = process.argv.length === 3 && process.argv[2] === ${JSON.stringify(STANDARD_CONNECTOR_FLAG)}
-  ? import('./standard_connector_entry.mjs')
-  : import('./start_daemon.js');
-entry.catch(error => {
-  console.error(error);
+const buildDir = fs.realpathSync(path.join(coreDir, 'dist'));
+const packageDir = fs.mkdtempSync(path.join(buildDir, 'sea-'));
+await buildSidecars().finally(() => {
+  if (path.dirname(fs.realpathSync(packageDir)) !== buildDir) {
+    throw new Error(`Unexpected SEA staging directory: ${packageDir}`);
+  }
+  fs.rmSync(packageDir, { recursive: true, force: true });
+}).catch(error => {
+  console.error('[KIN PACKAGE] Packaging failed:', error.message);
   process.exitCode = 1;
 });
-`);
-const bundleOptions = {
-  absWorkingDir: coreDir,
-  bundle: true,
-  platform: 'node',
-  format: 'cjs',
-  logLevel: 'info',
-  // The embedded CommonJS modules have no ESM URL. Use their existing directory fallbacks.
-  define: { 'import.meta.url': 'undefined' },
-};
-console.log('[KIN PACKAGE] Bundling core daemon with esbuild for SEA embedding...');
-buildSync({ ...bundleOptions, entryPoints: [seaEntryPath], outfile: bundledDaemonPath });
 
-const workerQuickJsBundle = path.resolve(coreDir, 'dist', 'worker_quickjs.cjs');
-console.log('[KIN PACKAGE] Pre-bundling QuickJS worker (worker_quickjs.cjs)...');
-buildSync({ ...bundleOptions, entryPoints: [workerQuickJsSrc], outfile: workerQuickJsBundle, target: 'node20' });
-
-const seaConfigPath = path.resolve(coreDir, 'sea-config.json');
-const seaBlobPath = path.resolve(coreDir, 'sea-prep.blob');
-const seaAssets = { 'worker_quickjs.cjs': path.relative(coreDir, workerQuickJsBundle).replace(/\\/g, '/') };
-if (includeUiAssets) {
-  const walkUi = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walkUi(full);
-      } else if (entry.isFile()) {
-        const rel = path.relative(uiDistDir, full).replace(/\\/g, '/');
-        seaAssets[`ui/dist/${rel}`] = path.relative(coreDir, full).replace(/\\/g, '/');
-      }
-    }
+async function buildSidecars() {
+  const bundledDaemonPath = path.join(packageDir, 'bundle_daemon.cjs');
+  const { STANDARD_CONNECTOR_FLAG, STANDARD_CONNECTOR_SOURCE } = await import(pathToFileURL(standardConnectorSourcePath));
+  fs.writeFileSync(path.join(packageDir, 'standard_connector_entry.mjs'), STANDARD_CONNECTOR_SOURCE);
+  const seaEntryPath = path.join(packageDir, 'sea_entry.mjs');
+  fs.writeFileSync(seaEntryPath, `
+  const entry = process.argv.length === 3 && process.argv[2] === ${JSON.stringify(STANDARD_CONNECTOR_FLAG)}
+    ? import('./standard_connector_entry.mjs')
+    : import('../start_daemon.js');
+  entry.catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+  `);
+  const bundleOptions = {
+    absWorkingDir: packageDir,
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    logLevel: 'info',
+    // The embedded CommonJS modules have no ESM URL. Use their existing directory fallbacks.
+    define: { 'import.meta.url': 'undefined' },
   };
-  walkUi(uiDistDir);
-}
+  console.log('[KIN PACKAGE] Bundling core daemon with esbuild for SEA embedding...');
+  buildSync({ ...bundleOptions, entryPoints: [seaEntryPath], outfile: bundledDaemonPath });
 
-const seaConfig = {
-  main: path.relative(coreDir, bundledDaemonPath).replace(/\\/g, '/'),
-  output: path.relative(coreDir, seaBlobPath).replace(/\\/g, '/'),
-  disableExperimentalSEAWarning: true,
-  useCodeCache: false,
-  assets: seaAssets,
-};
+  const workerQuickJsBundle = path.join(packageDir, 'worker_quickjs.cjs');
+  console.log('[KIN PACKAGE] Pre-bundling QuickJS worker (worker_quickjs.cjs)...');
+  buildSync({ ...bundleOptions, entryPoints: [workerQuickJsSrc], outfile: workerQuickJsBundle, target: 'node20' });
 
-fs.writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2), 'utf-8');
-
-console.log('[KIN PACKAGE] Generating Node SEA blob...');
-try {
-  execFileSync(process.execPath, ['--experimental-sea-config', seaConfigPath], { cwd: coreDir, stdio: 'inherit' });
-} catch (e) {
-  console.error('[KIN PACKAGE] SEA blob generation failed:', e.message);
-  throw e;
-}
-
-if (!fs.existsSync(seaBlobPath)) {
-  throw new Error(`[KIN PACKAGE] SEA blob missing at: ${seaBlobPath}`);
-}
-
-// 5. Create native sidecar binary via single-shot postject template
-const nodeExecutable = process.execPath;
-const templateBinary = path.resolve(coreBinariesDir, `kin-core-template${binaryExt}`);
-function resolveWindowsSignTool() {
-  const configuredPath = process.env.TAURI_WINDOWS_SIGNTOOL_PATH;
-  if (configuredPath) return configuredPath;
-
-  const programFiles = process.env['ProgramFiles(x86)'] || process.env.ProgramFiles;
-  if (programFiles) {
-    const sdkBin = path.join(programFiles, 'Windows Kits', '10', 'bin');
-    if (fs.existsSync(sdkBin)) {
-      const versions = fs.readdirSync(sdkBin)
-        .filter(name => /^\d+\.\d+\.\d+\.\d+$/.test(name))
-        .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
-      const sdkArch = arch === 'ia32' ? 'x86' : arch;
-      for (const version of versions) {
-        const exe = path.join(sdkBin, version, sdkArch, 'signtool.exe');
-        if (fs.statSync(exe, { throwIfNoEntry: false })?.isFile()) return exe;
+  const seaConfigPath = path.join(packageDir, 'sea-config.json');
+  const seaBlobPath = path.join(packageDir, 'sea-prep.blob');
+  const seaAssets = { 'worker_quickjs.cjs': path.basename(workerQuickJsBundle) };
+  if (includeUiAssets) {
+    const walkUi = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walkUi(full);
+        } else if (entry.isFile()) {
+          const rel = path.relative(uiDistDir, full).replace(/\\/g, '/');
+          seaAssets[`ui/dist/${rel}`] = path.relative(packageDir, full).replace(/\\/g, '/');
+        }
       }
-    }
+    };
+    walkUi(uiDistDir);
   }
-  return 'signtool.exe';
-}
 
-const signTool = platform === 'win32' ? resolveWindowsSignTool() : undefined;
+  const seaConfig = {
+    main: path.basename(bundledDaemonPath),
+    output: path.basename(seaBlobPath),
+    disableExperimentalSEAWarning: true,
+    useCodeCache: false,
+    assets: seaAssets,
+  };
 
-try {
+  fs.writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2), 'utf-8');
+
+  console.log('[KIN PACKAGE] Generating Node SEA blob...');
+  try {
+    execFileSync(process.execPath, ['--experimental-sea-config', seaConfigPath], { cwd: packageDir, stdio: 'inherit' });
+  } catch (e) {
+    console.error('[KIN PACKAGE] SEA blob generation failed:', e.message);
+    throw e;
+  }
+
+  if (!fs.existsSync(seaBlobPath)) {
+    throw new Error(`[KIN PACKAGE] SEA blob missing at: ${seaBlobPath}`);
+  }
+
+  // 5. Create native sidecar binary via single-shot postject template
+  const nodeExecutable = process.execPath;
+  const templateBinary = path.join(packageDir, `kin-core-template${binaryExt}`);
+  const signTool = platform === 'win32' ? resolveWindowsSignTool() : undefined;
+
   fs.copyFileSync(nodeExecutable, templateBinary);
 
   // Pre-injection signature removal to prevent PE / Mach-O header issues
@@ -251,10 +224,7 @@ try {
 
   for (const dest of destinations) {
     try {
-      fs.copyFileSync(templateBinary, dest);
-      if (platform !== 'win32') {
-        fs.chmodSync(dest, 0o755);
-      }
+      publishCopy(templateBinary, dest, platform !== 'win32' ? 0o755 : undefined);
       const stat = fs.statSync(dest);
       console.log(`[KIN PACKAGE] Successfully populated sidecar binary: ${dest} (${(stat.size / (1024 * 1024)).toFixed(1)} MB)`);
     } catch (err) {
@@ -262,23 +232,45 @@ try {
       throw err;
     }
   }
-} finally {
-  if (fs.existsSync(templateBinary)) {
-    try { fs.unlinkSync(templateBinary); } catch {}
+
+  // Copy schema.sql into distribution folders
+  const distStorageDir = path.join(coreDir, 'dist', 'storage');
+  fs.mkdirSync(distStorageDir, { recursive: true });
+  for (const destination of [tauriBinariesDir, coreBinariesDir, distStorageDir]) {
+    publishCopy(schemaSrc, path.join(destination, 'schema.sql'));
   }
-  if (fs.existsSync(seaBlobPath)) {
-    try { fs.unlinkSync(seaBlobPath); } catch {}
-  }
-  if (fs.existsSync(seaConfigPath)) {
-    try { fs.unlinkSync(seaConfigPath); } catch {}
-  }
+
+  console.log('[KIN PACKAGE] Sidecar packaging complete.');
 }
 
-// Copy schema.sql into distribution folders
-const distStorageDir = path.join(coreDir, 'dist', 'storage');
-fs.mkdirSync(distStorageDir, { recursive: true });
-for (const destination of [tauriBinariesDir, coreBinariesDir, distStorageDir]) {
-  fs.copyFileSync(schemaSrc, path.join(destination, 'schema.sql'));
+function resolveWindowsSignTool() {
+  const configuredPath = process.env.TAURI_WINDOWS_SIGNTOOL_PATH;
+  if (configuredPath) return configuredPath;
+
+  const programFiles = process.env['ProgramFiles(x86)'] || process.env.ProgramFiles;
+  if (programFiles) {
+    const sdkBin = path.join(programFiles, 'Windows Kits', '10', 'bin');
+    if (fs.existsSync(sdkBin)) {
+      const versions = fs.readdirSync(sdkBin)
+        .filter(name => /^\d+\.\d+\.\d+\.\d+$/.test(name))
+        .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+      const sdkArch = arch === 'ia32' ? 'x86' : arch;
+      for (const version of versions) {
+        const exe = path.join(sdkBin, version, sdkArch, 'signtool.exe');
+        if (fs.statSync(exe, { throwIfNoEntry: false })?.isFile()) return exe;
+      }
+    }
+  }
+  return 'signtool.exe';
 }
 
-console.log('[KIN PACKAGE] Sidecar packaging complete.');
+function publishCopy(source, destination, mode) {
+  const staged = path.join(path.dirname(destination), `.${path.basename(destination)}.${randomUUID()}.tmp`);
+  try {
+    fs.copyFileSync(source, staged, fs.constants.COPYFILE_EXCL);
+    if (mode !== undefined) fs.chmodSync(staged, mode);
+    fs.renameSync(staged, destination);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
