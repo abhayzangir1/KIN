@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createReleaseManifest, stageReleaseAssets } from '../../scripts/verify-release-assets.mjs';
 import { assembleReleaseDraft } from '../../scripts/assemble-release-draft.mjs';
+import { signReleaseManifest } from '../../scripts/release-signing.mjs';
 
 const tempRoot = realpathSync(tmpdir());
 const names = [
@@ -66,6 +67,10 @@ describe('Draft release checksum manifest', () => {
   });
 
   describe('draft upload and retry', () => {
+    const signingKeys = generateKeyPairSync('ed25519');
+    const privateKey = Buffer.from(signingKeys.privateKey.export({ format: 'pem', type: 'pkcs8' })).toString('base64');
+    const publicKey = signingKeys.publicKey.export({ format: 'pem', type: 'spki' });
+
     async function fixture() {
       const assetDir = path.join(assets, 'local-assets');
       mkdirSync(assetDir);
@@ -73,8 +78,11 @@ describe('Draft release checksum manifest', () => {
       const context = {
         repo: 'fixtures/kin', tag: 'v0.1.5', commit: 'a'.repeat(40), runId: '1234', assetDir,
         manifestPath: path.join(assets, 'SHA256SUMS.txt'),
+        publicKeyFile: path.join(assets, 'release-signing.pub'),
       };
       writeFileSync(context.manifestPath, await createReleaseManifest(assetDir, context.tag));
+      writeFileSync(context.publicKeyFile, publicKey);
+      await signReleaseManifest(context.manifestPath, privateKey, context.publicKeyFile);
       const commands: string[][] = [];
       const uploaded = new Map<string, Buffer>();
       const state = {
@@ -129,13 +137,14 @@ describe('Draft release checksum manifest', () => {
       const [first] = uploaded.keys();
 
       state.stopAfterOneUpload = false;
-      await expect(assembleReleaseDraft(context, gh)).resolves.toBe(8);
+      await expect(assembleReleaseDraft(context, gh)).resolves.toBe(9);
+      expect(uploaded.get('SHA256SUMS.txt.sig')).toEqual(readFileSync(`${context.manifestPath}.sig`));
       const uploads = commands.filter(args => args[1] === 'upload');
       expect(uploads).toHaveLength(2);
       expect(uploads[1].slice(5).map(file => path.basename(file))).not.toContain(first);
       expect(commands.filter(args => args[1] === 'create')).toHaveLength(1);
 
-      await expect(assembleReleaseDraft(context, gh)).resolves.toBe(8);
+      await expect(assembleReleaseDraft(context, gh)).resolves.toBe(9);
       expect(commands.filter(args => args[1] === 'upload')).toHaveLength(2);
     });
 
@@ -177,6 +186,25 @@ describe('Draft release checksum manifest', () => {
       writeFileSync(context.manifestPath, 'stale SHA256SUMS.txt');
       await expect(assembleReleaseDraft(context, gh)).rejects.toThrow('local checksum manifest does not match');
       expect(commands).toEqual([]);
+    });
+
+    it('refuses a forged or missing manifest signature before contacting GitHub', async () => {
+      const { context, gh, commands } = await fixture();
+      const signature = `${context.manifestPath}.sig`;
+      writeFileSync(signature, Buffer.alloc(64));
+      await expect(assembleReleaseDraft(context, gh)).rejects.toThrow('invalid Ed25519 signature');
+      rmSync(signature);
+      await expect(assembleReleaseDraft(context, gh)).rejects.toThrow('ENOENT');
+      expect(commands).toEqual([]);
+    });
+
+    it('refuses a private key that differs from the pinned public key', async () => {
+      const { context } = await fixture();
+      const wrongKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' });
+      writeFileSync(context.publicKeyFile, wrongKey);
+      rmSync(`${context.manifestPath}.sig`);
+      await expect(signReleaseManifest(context.manifestPath, privateKey, context.publicKeyFile)).rejects.toThrow('invalid Ed25519 signature');
+      expect(readdirSync(assets)).not.toContain('SHA256SUMS.txt.sig');
     });
   });
 });

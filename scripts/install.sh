@@ -8,7 +8,8 @@
 
 set -euo pipefail
 
-source "$(dirname "${BASH_SOURCE[0]}")/lib/release-assets.sh"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/release-assets.sh"
 
 REPO="abhayzangir1/KIN"
 INSTALL_DIR="${HOME}/.local/bin"
@@ -72,9 +73,28 @@ if [[ -z "$CHECKSUM_URL" ]]; then
     echo "Release $TAG_NAME is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup." >&2
     exit 1
 fi
+SIGNATURE_URL="$(select_asset SHA256SUMS.txt.sig)"
+if [[ -z "$SIGNATURE_URL" ]]; then
+    echo "Release $TAG_NAME is missing SHA256SUMS.txt.sig. No installer was downloaded." >&2
+    exit 1
+fi
+if [[ ! -f "$SCRIPT_DIR/release-signing.pub" ]]; then
+    echo 'This checkout is missing the trusted release public key. No installer was downloaded.' >&2
+    exit 1
+fi
+if ! command -v openssl >/dev/null 2>&1; then
+    echo 'OpenSSL 3 is required to verify Linux release signatures.' >&2
+    exit 1
+fi
 
-echo -e "\033[1;33m[2/4] Reading SHA-256 checksum...\033[0m"
+echo -e "\033[1;33m[2/4] Verifying the signed SHA-256 manifest...\033[0m"
 curl -fsSL --proto '=https' --proto-redir '=https' -o "${TEMP_DIR}/SHA256SUMS.txt" "${CHECKSUM_URL}"
+curl -fsSL --proto '=https' --proto-redir '=https' -o "${TEMP_DIR}/SHA256SUMS.txt.sig" "${SIGNATURE_URL}"
+if ! openssl pkeyutl -verify -pubin -inkey "$SCRIPT_DIR/release-signing.pub" -rawin \
+        -in "$TEMP_DIR/SHA256SUMS.txt" -sigfile "$TEMP_DIR/SHA256SUMS.txt.sig" >/dev/null; then
+    echo 'Release manifest signature verification failed. No installer was downloaded.' >&2
+    exit 1
+fi
 if ! EXPECTED_HASH="$(release_asset_sha256 "${TEMP_DIR}/SHA256SUMS.txt" "$FILE_NAME")"; then
     echo "Release must contain one valid SHA-256 checksum for ${FILE_NAME}." >&2
     exit 1

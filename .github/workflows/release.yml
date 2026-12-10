@@ -38,10 +38,11 @@ jobs:
           APPLE_ID_PRESENT: ${{ secrets.APPLE_ID != '' }}
           APPLE_PASSWORD_PRESENT: ${{ secrets.APPLE_PASSWORD != '' }}
           APPLE_TEAM_ID_PRESENT: ${{ secrets.APPLE_TEAM_ID != '' }}
+          KIN_RELEASE_SIGNING_KEY_PRESENT: ${{ secrets.KIN_RELEASE_SIGNING_KEY != '' }}
         run: |
           set -euo pipefail
           missing=0
-          for secret in WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for secret in WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID KIN_RELEASE_SIGNING_KEY; do
             present="${secret}_PRESENT"
             if [[ "${!present}" != true ]]; then
               printf 'Missing required GitHub Actions secret: %s\n' "$secret" >&2
@@ -57,6 +58,8 @@ jobs:
           node-version: '24.12.0'
       - name: Audit npm lockfile
         run: npm audit --registry https://registry.npmjs.org
+      - name: Check the pinned release public key
+        run: node scripts/release-signing.mjs --check-key
       - name: Validate tag and draft ownership
         id: validate
         shell: bash
@@ -349,6 +352,12 @@ jobs:
             cat SHA256SUMS.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign the verified checksum manifest
+        env:
+          KIN_RELEASE_SIGNING_KEY: ${{ secrets.KIN_RELEASE_SIGNING_KEY }}
+          GH_TOKEN: ''
+        run: node scripts/release-signing.mjs SHA256SUMS.txt
 
       - name: Create draft and verify the uploaded bytes
         shell: bash

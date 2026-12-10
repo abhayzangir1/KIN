@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createReleaseManifest, hashReleaseAsset } from './verify-release-assets.mjs';
+import { verifyReleaseSignature } from './release-signing.mjs';
 
 const checksumName = 'SHA256SUMS.txt';
 const execGh = promisify(execFile);
@@ -83,16 +84,24 @@ export async function assembleReleaseDraft(context, gh = runGh) {
   if (path.basename(manifestPath) !== checksumName || await hashReleaseAsset(manifestPath) !== manifestDigest) {
     throw new Error('The local checksum manifest does not match the verified assets.');
   }
+  const signaturePath = `${manifestPath}.sig`;
+  const signatureDigest = await hashReleaseAsset(signaturePath);
+  const signature = await readFile(signaturePath);
+  if (createHash('sha256').update(signature).digest('hex') !== signatureDigest) {
+    throw new Error('The release manifest signature changed while being verified.');
+  }
+  await verifyReleaseSignature(Buffer.from(manifest, 'utf8'), signature, context.publicKeyFile);
   const expected = new Map(manifest.trimEnd().split('\n').map(line => {
     const [digest, name] = line.split('  ');
     return [name, { digest, file: path.resolve(assetDir, name) }];
   }));
   expected.set(checksumName, { digest: manifestDigest, file: path.resolve(manifestPath) });
+  expected.set(`${checksumName}.sig`, { digest: signatureDigest, file: path.resolve(signaturePath) });
 
   let draft = await findOwnedDraft(context, gh);
   if (!draft) {
     await gh(['release', 'create', tag, '--repo', repo, '--verify-tag', '--draft', '--title', `KIN ${tag}`,
-      '--notes', `Windows x64, macOS Apple Silicon, and Linux x64 and ARM64 desktop packages. Compare your installer against SHA256SUMS.txt before installing.\n\n${marker}`]);
+      '--notes', `Windows x64, macOS Apple Silicon, and Linux x64 and ARM64 desktop packages. Verify SHA256SUMS.txt.sig with the release public key, then compare your installer against SHA256SUMS.txt.\n\n${marker}`]);
     draft = await findOwnedDraft(context, gh);
   }
   if (!Number.isSafeInteger(draft?.id)) throw new Error('The owned release draft could not be found.');
