@@ -14,7 +14,7 @@
 // 11. Observe-Act-Observe-Verify Recovery Engine
 // ============================================================================
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -75,16 +75,21 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
       const displays = await controller.getDisplays();
 
       expect(Array.isArray(displays)).toBe(true);
-      expect(displays.length).toBeGreaterThan(0);
-      expect(displays[0].width).toBeGreaterThan(0);
-      expect(displays[0].height).toBeGreaterThan(0);
+      for (const display of displays) {
+        expect(display.width).toBeGreaterThan(0);
+        expect(display.height).toBeGreaterThan(0);
+      }
 
-      const capture = await controller.captureScreen({ format: 'png' });
-      expect(capture.base64).toBeDefined();
-      expect(capture.base64.length).toBeGreaterThan(50);
-      expect(capture.mimeType).toBe('image/png');
-      expect(capture.width).toBeGreaterThan(0);
-      expect(capture.height).toBeGreaterThan(0);
+      const capture = await controller.captureScreen({ format: 'png' }).catch((err: Error) => err);
+      if (capture instanceof Error) {
+        expect(capture.name).toBe('DesktopCaptureError');
+        expect(capture.message).toMatch(/unavailable on this platform|interactive Windows session/);
+      } else {
+        expect(Buffer.from(capture.base64, 'base64').subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(capture.mimeType).toBe('image/png');
+        expect(capture.width).toBeGreaterThan(0);
+        expect(capture.height).toBeGreaterThan(0);
+      }
     }, 20000);
 
     it('lists top-level GUI windows and handles mouse/keyboard interaction primitives', async () => {
@@ -102,29 +107,39 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
   });
 
   describe('3 & 8. BrowserController: Persistent Sessions & Web Task Step Trajectory', () => {
+    let browserFixture: string;
+    let browserProfile: string;
+
+    beforeEach(() => {
+      vi.stubEnv('KIN_HEADLESS', 'true');
+      browserFixture = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kin-web-control-'));
+      browserProfile = path.join(browserFixture, 'profile');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      const resolved = fs.realpathSync(browserFixture);
+      expect(path.dirname(resolved)).toBe(fs.realpathSync(os.tmpdir()));
+      expect(path.basename(resolved)).toMatch(/^kin-web-control-/);
+      fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 4 });
+    });
+
     it('detects installed browser executable and initializes persistent profile directory', async () => {
-      const customProfile = path.resolve(os.tmpdir(), '.kin_test_browser_profile_' + Date.now());
-      const browser = new BrowserController(customProfile);
+      expect(fs.existsSync(browserProfile)).toBe(false);
+      const browser = new BrowserController(browserProfile);
 
       const exe = browser.findBrowserExecutable();
-      if (!exe) return;
       expect(exe).toBeDefined();
       expect(typeof exe).toBe('string');
       expect(fs.existsSync(exe!)).toBe(true);
 
       const status = browser.getStatus();
-      expect(status.profilePath).toBe(customProfile);
-      expect(fs.existsSync(customProfile)).toBe(true);
-
-      // Clean up test profile dir
-      try {
-        fs.rmSync(customProfile, { recursive: true, force: true });
-      } catch {}
+      expect(status.profilePath).toBe(browserProfile);
+      expect(fs.existsSync(browserProfile)).toBe(true);
     });
 
     it('records and audits web automation step trajectory accurately', async () => {
-      const browser = new BrowserController();
-      if (!browser.findBrowserExecutable()) return;
+      const browser = new BrowserController(browserProfile);
       try {
         const historyBefore = browser.getStepHistory();
         expect(historyBefore.length).toBe(0);
@@ -155,8 +170,7 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
     }, 30000);
 
     it('normalizes and formats navigation URLs correctly including about:blank, file protocols, and whitespace', async () => {
-      const browser = new BrowserController();
-      if (!browser.findBrowserExecutable()) return;
+      const browser = new BrowserController(browserProfile);
       try {
         const navRes = await browser.navigate('  about:blank  ');
         expect(navRes.url).toBe('about:blank');
@@ -167,8 +181,7 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
     });
 
     it('handles remote debugging port probe gracefully and falls back to local browser session', async () => {
-      const browser = new BrowserController();
-      if (!browser.findBrowserExecutable()) return;
+      const browser = new BrowserController(browserProfile);
       try {
         const { browser: sessionBrowser, page } = await browser.ensureBrowser({
           remoteDebuggingUrl: 'http://127.0.0.1:59999',
@@ -444,16 +457,58 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
       expect(Array.isArray(data.windows)).toBe(true);
     }, 60000);
 
-    it('POST /api/system/desktop/screenshot captures screen display', async () => {
-      const res = await fetch(`http://127.0.0.1:${serverPort}/api/system/desktop/screenshot`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ format: 'png' }),
-      });
-      expect(res.status).toBe(200);
-      const data: any = await res.json();
-      expect(data.base64).toBeDefined();
-      expect(data.mimeType).toBe('image/png');
+    it('POST /api/system/desktop/screenshot reports an unavailable capture without an image', async () => {
+      const controller = server.getDesktopController();
+      const original = (controller as any).isWindows;
+      const capture = vi.spyOn(controller, 'runPowerShell').mockResolvedValue({ stdout: '', stderr: 'No display', exitCode: 1 });
+      Object.assign(controller, { isWindows: true });
+      try {
+        const res = await fetch(`http://127.0.0.1:${serverPort}/api/system/desktop/screenshot`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ format: 'png' }),
+        });
+        expect(res.status).toBe(503);
+        expect(res.headers.get('cache-control')).toBe('no-store');
+        const data = await res.json();
+        expect(data.error).toContain('interactive Windows session');
+        expect(data).not.toHaveProperty('base64');
+      } finally {
+        Object.assign(controller, { isWindows: original });
+        capture.mockRestore();
+      }
+    });
+
+    it('cancels desktop capture when the screenshot request disconnects', async () => {
+      const client = new AbortController();
+      let started!: () => void;
+      let stopped!: () => void;
+      const captureStarted = new Promise<void>((resolve) => { started = resolve; });
+      const captureStopped = new Promise<void>((resolve) => { stopped = resolve; });
+      const capture = vi.spyOn(server.getDesktopController(), 'captureScreen').mockImplementation((_options, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            stopped();
+            reject(new Error('Fixture capture cancelled'));
+          }, { once: true });
+          started();
+        })
+      );
+      try {
+        const outcome = fetch(`http://127.0.0.1:${serverPort}/api/system/desktop/screenshot`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: client.signal,
+        }).catch((err: Error) => err);
+        await Promise.race([captureStarted, outcome.then(() => { throw new Error('Request ended before capture started'); })]);
+        client.abort();
+        expect(await outcome).toMatchObject({ name: 'AbortError' });
+        await captureStopped;
+      } finally {
+        client.abort();
+        capture.mockRestore();
+      }
     });
 
     it('GET /api/browser/status returns persistent browser session info', async () => {

@@ -1,7 +1,7 @@
 /**
  * KIN Desktop Theme & Customization Engine
  * Implements the 60-30-10 visual rule with frosted glassmorphism,
- * dynamic CSS variables, Google Fonts injection, and Aurora mesh gradients.
+ * dynamic CSS variables, bundled fonts, and Aurora mesh gradients.
  */
 
 export type ThemeMode = 'dark' | 'light';
@@ -28,7 +28,6 @@ export interface FontOption {
   id: string;
   name: string;
   family: string;
-  googleFont?: string;
   category: 'sans' | 'mono';
 }
 
@@ -42,36 +41,31 @@ export const AVAILABLE_FONTS: FontOption[] = [
   {
     id: 'inter',
     name: 'Inter',
-    family: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
-    googleFont: 'Inter:wght@400;500;600;700',
+    family: "'Inter Variable', -apple-system, BlinkMacSystemFont, sans-serif",
     category: 'sans',
   },
   {
     id: 'jakarta',
     name: 'Plus Jakarta Sans',
-    family: "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif",
-    googleFont: 'Plus+Jakarta+Sans:wght@400;500;600;700',
+    family: "'Plus Jakarta Sans Variable', -apple-system, BlinkMacSystemFont, sans-serif",
     category: 'sans',
   },
   {
     id: 'outfit',
     name: 'Outfit',
-    family: "'Outfit', -apple-system, BlinkMacSystemFont, sans-serif",
-    googleFont: 'Outfit:wght@400;500;600;700',
+    family: "'Outfit Variable', -apple-system, BlinkMacSystemFont, sans-serif",
     category: 'sans',
   },
   {
     id: 'geist',
     name: 'Geist Sans',
-    family: "'Geist', -apple-system, BlinkMacSystemFont, sans-serif",
-    googleFont: 'Geist:wght@400;500;600;700',
+    family: "'Geist Variable', -apple-system, BlinkMacSystemFont, sans-serif",
     category: 'sans',
   },
   {
     id: 'jetbrains',
     name: 'JetBrains Mono',
-    family: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-    googleFont: 'JetBrains+Mono:wght@400;500;600;700',
+    family: "'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace",
     category: 'mono',
   },
 ];
@@ -155,6 +149,11 @@ export const THEME_PRESETS: Record<Exclude<ThemePreset, 'custom'>, ThemeSettings
 
 const THEME_STORAGE_KEY = 'kin_theme_settings';
 
+function resolveFontFamily(family: string): string {
+  // Earlier versions stored the same stacks under the original font family names.
+  return AVAILABLE_FONTS.find(font => font.name === family || font.family.replace(" Variable'", "'") === family)?.family ?? family;
+}
+
 /**
  * Load persisted theme settings or initialize with Deep Ocean Haze / Light Sky Blue default
  */
@@ -168,10 +167,12 @@ export function loadInitialThemeSettings(): ThemeSettings {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && (parsed.mode === 'dark' || parsed.mode === 'light')) {
-        return {
+        const settings: ThemeSettings = {
           ...THEME_PRESETS[parsed.mode === 'light' ? 'sky-blue' : 'ocean-haze'],
           ...parsed,
         };
+        if (typeof settings.fontFamily === 'string') settings.fontFamily = resolveFontFamily(settings.fontFamily);
+        return settings;
       }
     }
     // Backward compatibility with legacy 'kin_theme' key
@@ -197,43 +198,6 @@ export function saveThemeSettings(settings: ThemeSettings): void {
   } catch (err) {
     console.warn('[ThemeEngine] Failed to save settings to localStorage:', err);
   }
-}
-
-function isExternalFontEgressAllowed(): boolean {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
-  try {
-    const masterFlag = localStorage.getItem('kin_master_egress_enabled');
-    if (masterFlag !== null) {
-      return masterFlag === 'true';
-    }
-    const globalConsent = localStorage.getItem('kin_egress_consent_global');
-    if (globalConsent) {
-      const parsed = JSON.parse(globalConsent);
-      return parsed?.masterEgressEnabled === true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-/**
- * Dynamically inject Google Fonts stylesheet for selected font (gated by egress consent)
- */
-function ensureFontLoaded(fontFamilyId: string): void {
-  if (typeof document === 'undefined') return;
-  if (!isExternalFontEgressAllowed()) return;
-  const font = AVAILABLE_FONTS.find((f) => f.id === fontFamilyId || f.family === fontFamilyId);
-  if (!font?.googleFont) return;
-
-  const linkId = `kin-font-${font.id}`;
-  if (document.getElementById(linkId)) return;
-
-  const link = document.createElement('link');
-  link.id = linkId;
-  link.rel = 'stylesheet';
-  link.href = `https://fonts.googleapis.com/css2?family=${font.googleFont}&display=swap`;
-  document.head.appendChild(link);
 }
 
 /**
@@ -324,14 +288,10 @@ export function applyThemeToDom(settings: ThemeSettings): void {
   root.style.setProperty('--kin-glass-opacity', glassOpacity);
 
   // Font Stack
-  const fontOpt = AVAILABLE_FONTS.find((f) => f.family === settings.fontFamily || f.name === settings.fontFamily);
-  if (fontOpt) {
-    ensureFontLoaded(fontOpt.id);
-    root.style.setProperty('--kin-font-family', fontOpt.family);
-    body.style.fontFamily = fontOpt.family;
-  } else if (settings.fontFamily) {
-    root.style.setProperty('--kin-font-family', settings.fontFamily);
-    body.style.fontFamily = settings.fontFamily;
+  if (settings.fontFamily) {
+    const family = resolveFontFamily(settings.fontFamily);
+    root.style.setProperty('--kin-font-family', family);
+    body.style.fontFamily = family;
   }
 
   // Aurora Background Mesh

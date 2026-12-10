@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -535,10 +535,88 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
       expect(result.finalContent).toContain('Acknowledged cancellation of sleep tool');
     });
 
+    it.each(['denial', 'error'])('AgentLoopRunner gates the first model request on lease renewal %s', async (failure) => {
+      const { AgentLoopRunner } = await import('../src/kernel/agent_loop.js');
+      const invoke = vi.fn();
+      const runner = new AgentLoopRunner({ invoke } as any, { getToolSchemas: () => [] } as any, {} as any, { matchSkills: () => [] } as any);
+      const result = await runner.execute({
+        modelId: 'ollama/llama3', userPrompt: 'Read a file', systemPrompt: 'System instructions',
+        worktreeRoot: testRepoDir, autonomyMode: 'AUTO', taskId: 'initial-lease', watchdogIntervalMs: 20,
+        onRenewLease: async () => {
+          if (failure === 'error') throw new Error('Lease renewal fixture failure');
+          return false;
+        },
+      });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ isAborted: true, interrupted: true, reason: expect.stringContaining('lease expired') });
+    });
+
+    it('AgentLoopRunner rechecks ownership before accepting a model response that arrives before the first watchdog tick', async () => {
+      const { AgentLoopRunner } = await import('../src/kernel/agent_loop.js');
+      const invoke = vi.fn(async () => ({ content: 'Unconfirmed result' }));
+      const runner = new AgentLoopRunner({ invoke } as any, { getToolSchemas: () => [] } as any, {} as any, { matchSkills: () => [] } as any);
+      const renew = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+      const result = await runner.execute({
+        modelId: 'ollama/llama3', userPrompt: 'Read a file', systemPrompt: 'System instructions',
+        worktreeRoot: testRepoDir, autonomyMode: 'AUTO', taskId: 'model-result-lease', watchdogIntervalMs: 15_000,
+        onRenewLease: renew,
+      });
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ isAborted: true, reason: expect.stringContaining('Lost task lease ownership') });
+      expect(result.finalContent).not.toContain('Unconfirmed result');
+    });
+
+    it.each(['model', 'tool'])('AgentLoopRunner discards a %s result when its pending renewal denies ownership', async (phase) => {
+      const { AgentLoopRunner } = await import('../src/kernel/agent_loop.js');
+      const model = Promise.withResolvers<any>();
+      const tool = Promise.withResolvers<any>();
+      const pending = Promise.withResolvers<boolean>();
+      const onHeartbeat = vi.fn();
+      const proposed = { content: '', toolCalls: [{ name: 'readFile', parameters: { path: 'fixture.txt' } }] };
+      const invoke = vi.fn(() => phase === 'model' ? model.promise : Promise.resolve(proposed));
+      const executeTool = vi.fn(() => tool.promise);
+      const renewInPhase = vi.fn(() => pending.promise);
+      const renew = () => {
+        const active = phase === 'model' ? invoke.mock.calls.length > 0 : executeTool.mock.calls.length > 0;
+        return active ? renewInPhase() : true;
+      };
+      const onToolEnd = vi.fn();
+      const runner = new AgentLoopRunner({ invoke } as any, {
+        executeTool,
+        getToolSchemas: () => [{ name: 'readFile', description: 'Reads a file' }],
+      } as any, {} as any, { matchSkills: () => [] } as any);
+      const execution = runner.execute({
+        modelId: 'ollama/llama3', userPrompt: 'Read a file', systemPrompt: 'System instructions',
+        worktreeRoot: testRepoDir, autonomyMode: 'AUTO', taskId: 'phase-lease', watchdogIntervalMs: 10,
+        maxTurns: 1, allowedCapabilities: ['*'], onRenewLease: renew, onHeartbeat, onToolEnd,
+      });
+      try {
+        await vi.waitFor(() => expect(onHeartbeat.mock.calls.length).toBeGreaterThanOrEqual(4));
+        expect(renewInPhase).toHaveBeenCalledTimes(1);
+        if (phase === 'tool') expect(executeTool).toHaveBeenCalledTimes(1);
+        model.resolve(proposed);
+        tool.resolve({ success: true, output: 'late-result', riskLevel: 'LOW' });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(onToolEnd).not.toHaveBeenCalled();
+        if (phase === 'model') expect(executeTool).not.toHaveBeenCalled();
+        pending.resolve(false);
+        expect(await execution).toMatchObject({ isAborted: true, reason: expect.stringContaining('Lost task lease ownership') });
+        if (phase === 'model') expect(executeTool).not.toHaveBeenCalled();
+        else expect(onToolEnd).toHaveBeenCalledWith('readFile', undefined, expect.stringContaining('lease expired'));
+      } finally {
+        model.resolve(proposed);
+        tool.resolve({ success: true });
+        pending.resolve(false);
+        await execution;
+      }
+    });
+
     it('AgentLoopRunner immediately terminates in-flight tool and halts execution when watchdog detects task lease loss', async () => {
       const { AgentLoopRunner } = await import('../src/kernel/agent_loop.js');
 
       let abortedViaLeaseLoss = false;
+      let toolStarted = false;
       const mockModelGateway: any = {
         invoke: async () => ({
           content: '<tool_call>{"name": "executeShell", "parameters": {"command": "long_worker"}}</tool_call>',
@@ -551,6 +629,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         getToolSchemas: () => [{ name: 'executeShell', description: 'Executes shell command' }],
         getBrowserController: () => ({ getStatus: () => ({ currentUrl: '', pageTitle: '' }) }),
         executeTool: async (toolName: string, params: any, context: any) => {
+          toolStarted = true;
           return new Promise((resolve) => {
             const signal = context.abortSignal;
             if (signal) {
@@ -584,9 +663,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         allowedCapabilities: ['*'],
         taskId: 'task-lease-123',
         watchdogIntervalMs: 50,
-        onRenewLease: async () => {
-          return false;
-        },
+        onRenewLease: () => !toolStarted,
       });
 
       expect(abortedViaLeaseLoss).toBe(true);
@@ -600,6 +677,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
 
       let abortedViaLeaseException = false;
       let toolEndCalled = false;
+      let toolStarted = false;
       const mockModelGateway: any = {
         invoke: async () => ({
           content: '<tool_call>{"name": "executeShell", "parameters": {"command": "long_worker"}}</tool_call>',
@@ -612,6 +690,7 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         getToolSchemas: () => [{ name: 'executeShell', description: 'Executes shell command' }],
         getBrowserController: () => ({ getStatus: () => ({ currentUrl: '', pageTitle: '' }) }),
         executeTool: async (toolName: string, params: any, context: any) => {
+          toolStarted = true;
           return new Promise((resolve) => {
             const signal = context.abortSignal;
             if (signal) {
@@ -648,8 +727,9 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
         onToolEnd: () => {
           toolEndCalled = true;
         },
-        onRenewLease: async () => {
-          throw new Error('Database connection lost during lease renewal');
+        onRenewLease: () => {
+          if (toolStarted) throw new Error('Database connection lost during lease renewal');
+          return true;
         },
       });
 

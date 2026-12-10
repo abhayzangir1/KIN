@@ -333,7 +333,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
       }
     });
 
-    it('PATCH /api/tasks/:id/status requires valid IPC token and signature for manual completion', async () => {
+    it.each(['browser', 'desktop'])('requires the %s IPC token and its signature for manual completion', async (client) => {
       taskRepo.createTask({
         id: 't-manual-signoff',
         goalId: 'goal-audit',
@@ -343,7 +343,10 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
         updatedAt: Date.now(),
       });
 
-      const server = new CoreServer({ port: 0, dbPath });
+      const desktopIpc = client === 'desktop'
+        ? { token: crypto.randomBytes(32).toString('hex'), instance: crypto.randomBytes(32).toString('hex') }
+        : undefined;
+      const server = new CoreServer({ port: 0, dbPath, desktopIpc });
       const port = await server.start();
       try {
         // 1. Missing Authorization header -> 401
@@ -366,7 +369,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
         expect(resBadAuth.status).toBe(403);
 
         // 3. Valid IPC token with operator signature -> 200
-        const ipcToken = (server as any).ipcAuthToken;
+        const ipcToken = desktopIpc?.token ?? server.getIpcAuthToken();
         const operatorSig = crypto.createHmac('sha256', ipcToken).update('t-manual-signoff:completed').digest('hex');
         const resValid = await fetch(`http://127.0.0.1:${port}/api/tasks/t-manual-signoff/status`, {
           method: 'PATCH',

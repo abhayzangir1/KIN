@@ -1,6 +1,6 @@
 # Tutorial 4: Compound Workflows, Architectural Decisions, and Quota Guard
 
-This tutorial covers advanced operational techniques in KIN: chaining compound slash commands, capturing Architecture Decision Records (ADRs) with automatic memory propagation, handling rate-limit quotas with automatic local failover, and resuming workflows after unexpected crashes.
+This tutorial covers compound slash commands, Architecture Decision Records (ADRs), switching models after a provider rate limit, and resuming workflows after unexpected crashes.
 
 ---
 
@@ -49,16 +49,16 @@ Agents will automatically reference these decisions during subsequent code revie
 
 ---
 
-## 3. Handling Rate Limits with Quota Guard Failover
+## 3. Switching Models After a Provider Rate Limit
 
 When working with cloud inference providers (OpenAI, Anthropic, OpenRouter), you may encounter HTTP 429 (Rate Limit Exceeded) or credit exhaustion.
 
 ### How KIN Quota Guard Protects Your Work:
 1. **Autonomous Pause**: When a 429 or quota error occurs, KIN does NOT crash the active run. It transitions the run state to `quota_paused` and checkpoints the exact step and partial thoughts.
 2. **Real-time Alert Banner**: A high-visibility Quota Guard banner appears in the UI with the affected provider name, rate-limit reset estimation, and action buttons:
-   - **⚡ Switch & Resume**: Opens model selection to pick an alternate model and resume.
-   - **🦙 Switch to Ollama**: 1-click fallback to your local Ollama daemon.
-   - **Resume Now**: Retries from the checkpoint once quota resets.
+   - Select an alternate model in the banner and choose **Switch & Resume**.
+   - Choose **Switch to Ollama** when the banner reports Ollama online. This explicitly requests a local model.
+   - Choose **Resume Now** to request an immediate retry on the existing model.
 3. **Checkpoint Recovery**: Once switched or resumed, the agent loop picks up from the saved checkpoint without losing channel context.
 
 ---

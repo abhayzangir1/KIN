@@ -12,7 +12,7 @@
 // 9. Workspace Layer             18. Deployment Infrastructure
 // ============================================================================
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -32,16 +32,20 @@ describe('KIN 18-Layer AI Agent Harness Production Verification', () => {
   let serverPort: number;
   let baseUrl: string;
   let ipcToken: string;
+  let fixtureRepo: string;
 
   beforeAll(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-18-layer-prod-'));
     testDbPath = path.join(tempDir, 'kin_18_layer_test.sqlite');
+    fixtureRepo = fs.mkdtempSync(path.join(tempDir, 'project-'));
+    vi.stubEnv('KIN_DATA_DIR', path.join(tempDir, 'data'));
 
     // Instantiate clean CoreServer with IPC authentication enabled
     server = new CoreServer({
       port: 0,
       dbPath: testDbPath,
       requireIpcAuth: true,
+      defaultRepoPath: fixtureRepo,
     });
 
     serverPort = await server.start();
@@ -54,16 +58,11 @@ describe('KIN 18-Layer AI Agent Harness Production Verification', () => {
       await server.stop();
     }
     try {
-      const localKinMcp = path.resolve(process.cwd(), '.kin', 'mcp.json');
-      if (fs.existsSync(localKinMcp)) {
-        fs.unlinkSync(localKinMcp);
-      }
-    } catch {}
-    try {
       if (fs.existsSync(tempDir)) {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     } catch {}
+    vi.unstubAllEnvs();
   });
 
   // Reusable HTTP request helper
@@ -320,19 +319,33 @@ describe('KIN 18-Layer AI Agent Harness Production Verification', () => {
       expect(data.activeProjectId).toBe('proj-kin');
     });
 
-    it('persists a new connector configuration in project scope', async () => {
+    it('persists a project connector and completes its MCP tools discovery', async () => {
+      const fixture = path.join(fixtureRepo, 'mcp-fixture.cjs');
+      fs.writeFileSync(fixture, `
+        const { createInterface } = require('node:readline');
+        const tools = [{ name: 'fixture_ping', description: 'Responds to the test fixture', inputSchema: { type: 'object' } }];
+        createInterface({ input: process.stdin }).on('line', (line) => {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) return;
+          const result = method === 'initialize'
+            ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1.0.0' } }
+            : method === 'tools/list' ? { tools } : undefined;
+          const response = result === undefined ? { error: { code: -32601, message: 'Unknown fixture method' } } : { result };
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, ...response }));
+        });
+      `);
+      const config = { name: 'test-project-mcp', command: 'node', args: [fixture] };
       const res = await request('POST', '/api/mcp/connectors/save', { 'X-IPC-Token': ipcToken }, {
         scope: 'project',
-        name: 'test-project-mcp',
-        config: {
-          command: 'node',
-          args: ['--version'],
-          env: { NODE_ENV: 'test' },
-        },
+        name: config.name,
+        config,
         projectId: 'proj-kin',
       });
       expect([200, 201]).toContain(res.statusCode);
       expect(res.json().success).toBe(true);
+      const probe = await request('POST', '/api/mcp/connectors/test', { 'X-IPC-Token': ipcToken }, { config, projectId: 'proj-kin' });
+      expect(probe.statusCode).toBe(200);
+      expect(probe.json()).toMatchObject({ success: true, toolsCount: 1 });
     });
   });
 

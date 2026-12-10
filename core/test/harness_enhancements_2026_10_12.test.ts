@@ -187,6 +187,46 @@ describe('KIN Agent Harness Enhancements & Hardening Suite (2026-10-12)', () => 
       expect(fs.readFileSync(mergedFilePath, 'utf-8').trim()).toBe('Brand new untracked content');
     });
 
+    it.each(['git', 'shadow'])('preserves operator edits and the source worktree in a dirty %s project', async (mode) => {
+      const operatorFile = path.join(tempBaseDir, 'local.txt');
+      fs.writeFileSync(operatorFile, 'committed\n');
+      if (mode === 'git') {
+        const git = (args: string[]) => execFileAsync('git', args, { cwd: tempBaseDir });
+        await git(['init', '--initial-branch=main']);
+        await git(['config', 'user.name', 'Harness Tester']);
+        await git(['config', 'user.email', 'tester@local']);
+        await git(['add', 'local.txt']);
+        await git(['commit', '-m', 'Initial commit']);
+      }
+      const manager = new WorktreeManager(tempBaseDir);
+      const source = await manager.provisionWorktree('preserve-dirty');
+      const agentFile = path.join(source.worktreePath, 'agent.txt');
+      fs.writeFileSync(agentFile, 'agent change');
+      await manager.commitWorktreeChanges(source.worktreePath, 'Agent changes');
+      fs.writeFileSync(operatorFile, 'uncommitted operator edit\n');
+
+      const refused = await manager.verifyAndMerge(source.worktreePath, source.branch, 'main');
+      expect(refused.success).toBe(false);
+      expect(refused.error).toContain('destination has tracked changes');
+      expect(fs.readFileSync(operatorFile, 'utf8')).toBe('uncommitted operator edit\n');
+      expect(fs.readFileSync(agentFile, 'utf8')).toBe('agent change');
+      expect(fs.existsSync(path.join(tempBaseDir, 'agent.txt'))).toBe(false);
+
+      fs.writeFileSync(operatorFile, 'committed\n');
+      expect((await manager.verifyAndMerge(source.worktreePath, source.branch, 'main')).success).toBe(true);
+      expect(fs.readFileSync(path.join(tempBaseDir, 'agent.txt'), 'utf8')).toBe('agent change');
+      expect(fs.existsSync(source.worktreePath)).toBe(false);
+    });
+
+    it('refuses to remove a directory outside its managed worktrees', async () => {
+      const manager = new WorktreeManager(tempBaseDir);
+      const operatorDirectory = path.join(tempBaseDir, 'operator');
+      fs.mkdirSync(operatorDirectory);
+      fs.writeFileSync(path.join(operatorDirectory, 'keep.txt'), 'operator owned');
+      await expect(manager.removeWorktree(operatorDirectory)).rejects.toThrow('managed worktree directory');
+      expect(fs.readFileSync(path.join(operatorDirectory, 'keep.txt'), 'utf8')).toBe('operator owned');
+    });
+
     it('synchronizes shadow repo merges faithfully to projectRoot', async () => {
       // Non-git directory
       const shadowTestDir = path.join(tempBaseDir, 'non_git_project');
@@ -248,6 +288,12 @@ describe('KIN Agent Harness Enhancements & Hardening Suite (2026-10-12)', () => 
       const originalFetch = globalThis.fetch;
       try {
         globalThis.fetch = vi.fn().mockImplementation(async (url: string, init: any) => {
+          if (url.endsWith('/api/tags')) return Response.json({ models: [{ name: 'qwen2.5-coder:3b' }] });
+          if (url.endsWith('/api/show')) {
+            expect(JSON.parse(init.body)).toEqual({ model: 'qwen2.5-coder:3b' });
+            return Response.json({ capabilities: ['completion', 'tools'] });
+          }
+          expect(url).toBe('http://127.0.0.1:9999/api/chat');
           const body = JSON.parse(init.body);
           expect(body.tools).toBeDefined();
           expect(body.tools.length).toBe(1);
@@ -270,12 +316,7 @@ describe('KIN Agent Harness Enhancements & Hardening Suite (2026-10-12)', () => 
             done: true,
           }) + '\n';
 
-          return {
-            ok: true,
-            status: 200,
-            text: async () => chunk1,
-            body: null,
-          } as any;
+          return new Response(chunk1, { headers: { 'Content-Type': 'application/x-ndjson' } });
         });
 
         const result = await gateway.invoke({
@@ -306,7 +347,10 @@ describe('KIN Agent Harness Enhancements & Hardening Suite (2026-10-12)', () => 
       const gateway = new ModelGateway({ ollamaHost: 'http://127.0.0.1:9999' });
       const originalFetch = globalThis.fetch;
       try {
-        globalThis.fetch = vi.fn().mockImplementation(async () => {
+        globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+          if (url.endsWith('/api/tags')) return Response.json({ models: [{ name: 'qwen2.5-coder:3b' }] });
+          if (url.endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'tools'] });
+          expect(url).toBe('http://127.0.0.1:9999/api/chat');
           // Chunk 1 and chunk 2 both contain the identical tool_call
           const chunk1 = JSON.stringify({
             message: {
@@ -341,12 +385,7 @@ describe('KIN Agent Harness Enhancements & Hardening Suite (2026-10-12)', () => 
             done: true,
           }) + '\n';
 
-          return {
-            ok: true,
-            status: 200,
-            text: async () => chunk1 + chunk2,
-            body: null,
-          } as any;
+          return new Response(chunk1 + chunk2, { headers: { 'Content-Type': 'application/x-ndjson' } });
         });
 
         const result = await gateway.invoke({

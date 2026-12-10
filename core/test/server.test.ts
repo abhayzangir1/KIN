@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { CoreServer } from '../src/server/core_server.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -954,15 +954,13 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
     (server as any).workspaceRepo.addChannelMember(dmChannelId, agentAId);
     (server as any).workspaceRepo.addChannelMember(dmChannelId, agentBId);
 
-    // Mock modelGateway on server to return a message without completion token
-    const origModelGateway = (server as any).modelGateway;
-    (server as any).modelGateway = {
-      invoke: async () => ({
-        content: 'Responding to peer without completion token',
-        tokensUsed: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-        durationMs: 25,
-      }),
-    };
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async ({ modelId }) => ({
+      content: 'Responding to peer without completion token',
+      modelId,
+      provider: 'ollama',
+      tokensUsed: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+      durationMs: 25,
+    }));
 
     const notifications: any[] = [];
     const origBroadcast = (server as any).broadcastEvent.bind(server);
@@ -987,12 +985,13 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
       // Execute response with recursionDepth = 5 to trigger ceiling
       await (server as any).executeAgentResponse(agentAIdentity, dmChannelId, triggerMsg, 5);
 
+      expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'ollama/llama3' }));
       const ceilingNotif = notifications.find((n) => n.type === 'peer_dm_turn_limit');
       expect(ceilingNotif).toBeDefined();
       expect(ceilingNotif.channelId).toBe(dmChannelId);
       expect(ceilingNotif.message).toContain('Turn depth ceiling reached');
     } finally {
-      (server as any).modelGateway = origModelGateway;
+      invoke.mockRestore();
       (server as any).broadcastEvent = origBroadcast;
     }
   });

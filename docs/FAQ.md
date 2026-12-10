@@ -8,7 +8,7 @@
 Most AI assistants are single-turn chat interfaces or cloud-dependent copilots that run in a single process. KIN is designed as a **local-first autonomous workforce platform**. It gives you a team of specialized coworkers (`@Boss`, `@Coder`, `@Researcher`, `@Reviewer`) operating in shared channels, backed by persistent SQLite storage, four-tier memory scoping, and isolated Git worktrees.
 
 #### Is KIN completely local and private?
-Yes, by architecture. KIN's state, message histories, task trees, decision records, and configurations live entirely on your machine in `kin_storage.sqlite`. When using local inference with **Ollama**, zero tokens or prompts ever leave your workstation. If you choose to configure cloud providers (OpenAI, Anthropic, Gemini, OpenRouter), KIN transmits prompts directly to those providers via encrypted HTTPS using your own API keys. KIN maintains no telemetry servers, telemetry tracking, or external cloud accounts.
+KIN stores its workspace database on your machine. Installed Ollama models can run on your hardware, and KIN checks that an Ollama model is listed locally before sending it a prompt. For a separately managed Ollama instance, disable its own cloud features and restart it to enforce local inference there. Hosted models, external connectors, and browsing can make network requests. [Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
 
 #### What platforms are supported?
 KIN runs natively on:
@@ -21,7 +21,9 @@ KIN runs natively on:
 ### Models & Inference
 
 #### Can I use KIN without paying for any cloud API keys?
-**Absolutely.** KIN provides native integration with **Ollama**. You can run state-of-the-art open-weights models (such as `qwen2.5-coder`, `llama3.3`, `deepseek-r1-distill`, `mistral`, or `phi-4`) entirely on your CPU/GPU for free, with zero network egress.
+Yes. Connect KIN to a local Ollama instance and select an installed model that fits your CPU/GPU. You can run it without a hosted API key. Downloading a model from KIN requires enabling Cloud Egress Consent. Installed local models remain usable after you turn it off.
+
+The font choices under **Settings → Appearance & Theme** are bundled with the workbench and work offline. The built UI includes their SIL Open Font License notices at `/assets/font-licenses.txt`.
 
 #### How does BYOK (Bring Your Own Key) work?
 You can enter API keys for any supported cloud provider in the **Settings & Credentials** modal. Keys are encrypted via AES-256-GCM using `SecretVault` (`<dataDir>/vault.key`) and stored locally in your SQLite database. Cloud egress is disabled by default (`masterEgressEnabled: false`) and requires explicit opt-in before requests leave the device directly to the designated provider's official API endpoint.

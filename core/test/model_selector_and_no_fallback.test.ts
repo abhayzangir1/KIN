@@ -109,6 +109,95 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     vi.unstubAllGlobals();
   });
 
+  it('keeps a failed Ollama turn on the local provider even when cloud prompts are authorized', async () => {
+    const mockFetch = vi.fn(async (url: string) => url.endsWith('/api/tags')
+      ? Response.json({ models: [{ name: 'local-fixture:latest' }] })
+      : new Response('unavailable', { status: 503 }));
+    vi.stubGlobal('fetch', mockFetch);
+    try {
+      const gateway = new ModelGateway({
+        ollamaHost: '127.0.0.1:11434',
+        openaiApiKey: 'fixture-key',
+        egressConsentResolver: () => ({
+          masterEgressEnabled: true,
+          allowPrompts: true,
+          allowSharedMemory: false,
+          allowPrivateNotes: false,
+          allowDirectMessages: false,
+        }),
+      });
+      const result = await gateway.invoke({
+        modelId: 'ollama/local-fixture',
+        fallbackModelId: 'openai/gpt-4o',
+        messages: [{ role: 'user', content: 'test' }],
+      });
+
+      expect(result).toMatchObject({ isError: true, modelId: 'ollama/local-fixture' });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenNthCalledWith(1,
+        'http://127.0.0.1:11434/api/tags',
+        expect.objectContaining({ redirect: 'error' }),
+      );
+      expect(mockFetch).toHaveBeenNthCalledWith(2,
+        'http://127.0.0.1:11434/api/chat',
+        expect.objectContaining({ redirect: 'error' }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('sends prompts only to installed Ollama models that are listed as local', async () => {
+    const mockFetch = vi.fn(async (url: string) => url.endsWith('/api/show')
+      ? Response.json({ capabilities: ['completion'] }) : Response.json({
+      models: [
+        { name: 'local-fixture:latest' },
+        { name: 'fixture-alias:latest', remote_host: 'https://fixture.example.invalid', remote_model: 'fixture' },
+        { name: 'fixture:cloud' },
+      ],
+    }));
+    vi.stubGlobal('fetch', mockFetch);
+    try {
+      const gateway = new ModelGateway({ ollamaHost: '127.0.0.1:11434' });
+      expect((await gateway.fetchProviderModels('ollama')).map(({ id }) => id)).toEqual(['ollama/local-fixture:latest']);
+      for (const modelId of ['ollama/fixture-alias', 'ollama/fixture:cloud', 'ollama/missing']) {
+        await expect(gateway.invoke({ modelId, messages: [{ role: 'user', content: 'local input' }] })).resolves.toMatchObject({
+          isError: true,
+          content: expect.stringContaining('not available as an installed local model'),
+        });
+      }
+      expect(mockFetch.mock.calls.map(([url]) => new URL(url).pathname))
+        .toEqual(['/api/tags', '/api/show', '/api/tags', '/api/tags', '/api/tags']);
+      expect(mockFetch).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:11434/api/show',
+        expect.objectContaining({ redirect: 'error', body: JSON.stringify({ model: 'local-fixture:latest' }) }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('blocks every configured remote Ollama operation before transport without consent', async () => {
+    const mockFetch = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', mockFetch);
+    vi.stubEnv('KIN_ISOLATE_OLLAMA', 'false');
+    try {
+      const gateway = new ModelGateway({ ollamaHost: 'https://ollama.example.invalid' });
+      const readiness = await gateway.checkProviderReadiness('ollama');
+      expect(readiness).toMatchObject({ ready: false, validated: false, message: expect.stringContaining('EGRESS_BLOCKED') });
+      await expect(gateway.getOllamaModels()).resolves.toEqual({ online: false, models: [] });
+      await expect(gateway.fetchProviderModels('ollama')).resolves.toEqual([]);
+      await expect(gateway.verifyProviderConnection('ollama')).resolves.toMatchObject({ valid: false, working: false });
+      await expect(gateway.pullOllamaModel('fixture')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      await expect(gateway.invoke({ modelId: 'ollama/fixture', messages: [] })).resolves.toMatchObject({
+        isError: true,
+        content: expect.stringContaining('EGRESS_BLOCKED'),
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('AgentLoopRunner halts with isModelUnavailable and does not proceed when model errors', async () => {
     const mockGateway: any = {
       invoke: vi.fn().mockResolvedValue({
@@ -317,7 +406,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     expect(memberBoss.activeModelId).toBe(channelModel);
   });
 
-  it('POST /api/models/verify-key validates key and registers models in SQLite on success', async () => {
+  it('POST /api/models/verify-key returns models before the operator saves the key', async () => {
     const origFetch = globalThis.fetch;
     const mockFetch = vi.fn().mockImplementation((url: string, init?: any) => {
       if (String(url).includes('127.0.0.1') || String(url).includes('localhost')) {
@@ -357,6 +446,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
       expect(data.success).toBe(true);
       expect(data.working).toBe(true);
       expect(data.models.length).toBeGreaterThanOrEqual(2);
+      expect(server.getDatabase().queryOne('SELECT id FROM models WHERE id = ?', 'openai/gpt-4o')).toBeUndefined();
 
       // Persist credential as user would after verification
       await fetch(`http://127.0.0.1:${port}/api/settings/credentials`, {
@@ -377,7 +467,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
     }
   });
 
-  it('POST /api/models/verify-key fails cleanly and prunes stale models on invalid key', async () => {
+  it('POST /api/models/verify-key reports an invalid key and keeps the saved model', async () => {
     const origFetch = globalThis.fetch;
     const mockFetch = vi.fn().mockImplementation((url: string, init?: any) => {
       if (String(url).includes('127.0.0.1') || String(url).includes('localhost')) {
@@ -405,6 +495,7 @@ describe('Model Selector API & No Silent Fallback Policy', { timeout: 30000 }, (
       const data: any = await res.json();
       expect(data.working).toBe(false);
       expect(data.message.toLowerCase()).toContain('invalid');
+      expect(server.getDatabase().queryOne('SELECT id FROM models WHERE id = ?', 'openai/gpt-4o')).toMatchObject({ id: 'openai/gpt-4o' });
     } finally {
       (server as any).egressConsent = prevEgress;
       vi.restoreAllMocks();

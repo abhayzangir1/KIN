@@ -7,7 +7,7 @@ pub mod jail;
 pub mod supervisor;
 
 use ipc::{
-    close_window, get_ipc_token, is_window_maximized, minimize_window, pick_folder,
+    close_window, get_ipc_token, is_window_maximized, minimize_window, pick_folder, start_core_daemon,
     toggle_maximize_window,
 };
 use jail::validate_jail_path;
@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WindowState {
@@ -465,6 +465,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_ipc_token,
+            start_core_daemon,
             pick_folder,
             validate_jail_path,
             minimize_window,
@@ -475,10 +476,13 @@ pub fn run() {
         .setup(|app| {
             log_diagnostic(&format!("[KIN SHELL] Tauri 2 desktop shell ready: version {}", app.package_info().version));
 
-            // Restore window state if available
-            if let Some(main_window) = app.get_webview_window("main") {
-                restore_window_state(&main_window.as_ref().window());
-            }
+            let main_config = app.config().app.windows.iter().find(|window| window.label == "main")
+                .ok_or_else(|| std::io::Error::other("Missing main window configuration"))?;
+            let port = ProcessSupervisor::resolve_port();
+            let main_window = tauri::WebviewWindowBuilder::from_config(app, main_config)?
+                .initialization_script(format!("Object.defineProperty(window, '__KIN_PORT__', {{ value: {port} }});"))
+                .build()?;
+            restore_window_state(&main_window.as_ref().window());
 
             // System tray menu
             let show_item = MenuItem::with_id(app, "show", "Show KIN", true, None::<&str>)?;
@@ -537,18 +541,6 @@ pub fn run() {
             }
 
             let _tray = tray_builder.build(app)?;
-
-            let app_handle = app.handle().clone();
-            // Asynchronously spawn daemon so main UI thread does not freeze or delay WebView2 initialization
-            thread::spawn(move || {
-                if let Err(daemon_err) = ProcessSupervisor::spawn_core_daemon_if_needed() {
-                    log_diagnostic(&format!("[KIN WARNING] Daemon auto-spawn notice: {}", daemon_err));
-                    let _ = app_handle.emit("daemon-error", daemon_err.to_string());
-                } else {
-                    log_diagnostic("[KIN CORE] Daemon confirmed running and port active.");
-                    let _ = app_handle.emit("daemon-ready", ());
-                }
-            });
 
             Ok(())
         })

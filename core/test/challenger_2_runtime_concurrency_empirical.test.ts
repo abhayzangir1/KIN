@@ -8,6 +8,7 @@ import { ModelGateway } from '../src/execution/model_gateway.js';
 import { AgentLoopRunner } from '../src/kernel/agent_loop.js';
 import { AgentKernel } from '../src/kernel/agent_kernel.js';
 import { AgentRepository } from '../src/domain/agent_repository.js';
+import { TaskRepository } from '../src/domain/task_repository.js';
 import { MemoryRepository } from '../src/storage/memory_repository.js';
 
 describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, States & Concurrency', () => {
@@ -175,6 +176,57 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
         runId
       );
       expect(runRow!.state).toBe('cancelled');
+    });
+
+    it('counts one retry for a reclaimed lease and preserves a newer run for the same agent', async () => {
+      await server.start();
+      const db = server.getDatabase();
+      const tasks = new TaskRepository(db);
+      const now = Date.now();
+      const agentId = 'agent-boss';
+      tasks.createGoal({
+        id: 'watchdog-goal', projectId: 'proj-kin', title: 'Watchdog recovery', description: '',
+        acceptanceCriteria: [], status: 'active', createdAt: now, updatedAt: now,
+      });
+      const createTask = (taskId: string) => tasks.createTask({
+        id: taskId, goalId: 'watchdog-goal', title: taskId, status: 'ready', createdAt: now, updatedAt: now,
+      });
+      const createRun = (runId: string, taskId: string, heartbeat: number) => db.execute(
+        `INSERT INTO agent_runs (id, agent_id, project_id, task_id, state, heartbeat_at, created_at)
+         VALUES (?, ?, 'proj-kin', ?, 'running', ?, ?)`, runId, agentId, taskId, heartbeat, heartbeat
+      );
+
+      createTask('expired-task');
+      createRun('expired-run', 'expired-task', now - 400_000);
+      expect(tasks.claimTaskWithLease('expired-task', agentId, 'expired-run')).toBe(true);
+      db.execute('UPDATE tasks SET lease_expires_at = ? WHERE id = ?', now - 1000, 'expired-task');
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'expired-run' })]);
+      expect(tasks.getTask('expired-task')).toMatchObject({ status: 'ready', retryCount: 1 });
+      expect(tasks.getTask('expired-task')?.claimedByRunId).toBeUndefined();
+      expect(server.runSupervisorSelfHealing()).toEqual([]);
+      expect(tasks.getTask('expired-task')?.retryCount).toBe(1);
+
+      createTask('review-task');
+      createRun('crashed-owner', 'review-task', now - 400_000);
+      expect(tasks.claimTaskWithLease('review-task', agentId, 'crashed-owner')).toBe(true);
+      db.execute('UPDATE tasks SET retry_count = 4 WHERE id = ?', 'review-task');
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'crashed-owner' })]);
+      expect(tasks.getTask('review-task')).toMatchObject({ status: 'review', assignedAgentId: agentId, retryCount: 5 });
+      expect(tasks.getTask('review-task')?.claimedByRunId).toBeUndefined();
+
+      createTask('reassigned-task');
+      createRun('older-run', 'reassigned-task', now - 400_000);
+      createRun('new-owner', 'reassigned-task', now);
+      expect(tasks.claimTaskWithLease('reassigned-task', agentId, 'new-owner')).toBe(true);
+      server.activeAgentExecutions.set(agentId, {
+        agentId, channelId: 'chan-main', startedAt: now, runId: 'new-owner',
+      });
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'older-run' })]);
+      expect(db.queryOne("SELECT state FROM agent_runs WHERE id = 'older-run'")).toEqual({ state: 'cancelled' });
+      expect(server.activeAgentExecutions.get(agentId)?.runId).toBe('new-owner');
+      expect(tasks.getTask('reassigned-task')).toMatchObject({
+        status: 'running', claimedByRunId: 'new-owner', retryCount: 0,
+      });
     });
   });
 

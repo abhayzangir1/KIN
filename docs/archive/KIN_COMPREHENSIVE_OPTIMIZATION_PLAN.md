@@ -1,8 +1,8 @@
 # KIN Comprehensive Optimization, Enhancement & Architectural Engineering Master Plan
 
+This archived planning document records proposed work and historical observations. See [Project status](../PROJECT_STATUS.md) for the current release acceptance criteria.
+
 **Repository:** `https://github.com/abhayzangir1/KIN`  
-**Working Directory:** `d:\KIN`  
-**Author:** Worker Plan Synthesis (`teamwork_worker`)  
 **Target Milestone:** Full System Modernization, Latency Optimization, Concurrency Hardening & Scalability  
 **Document Classification:** Master Engineering Blueprint & Architectural Plan  
 **Date:** 2026-10-31  

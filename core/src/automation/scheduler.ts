@@ -33,11 +33,23 @@ export interface CreateCronParams {
 }
 
 export type ScheduleFireCallback = (schedule: Schedule) => Promise<void> | void;
+type ScheduleStageCallback = (schedule: Schedule) => (() => void) | void;
+type ScheduleDispatcher =
+  | { type: 'callback'; run: ScheduleFireCallback }
+  | { type: 'transaction'; run: ScheduleStageCallback };
+
+type DispatchMode = 'tick' | 'manual' | 'retry';
+
+interface DispatchClaim {
+  id: string;
+  schedule: Schedule;
+}
 
 export class SchedulerService {
   private db: KinDatabase;
   private timerHandle: NodeJS.Timeout | null = null;
-  private onFireCallback: ScheduleFireCallback | null = null;
+  private dispatcher?: ScheduleDispatcher;
+  private onUpdateCallback?: (schedule: Schedule, fired: boolean) => void;
   private isEvaluating: boolean = false;
 
   constructor(db: KinDatabase) {
@@ -48,7 +60,16 @@ export class SchedulerService {
    * Registers callback invoked when a timer or cron trigger fires.
    */
   public onScheduleFired(cb: ScheduleFireCallback): void {
-    this.onFireCallback = cb;
+    this.dispatcher = { type: 'callback', run: cb };
+  }
+
+  /** Stages DB changes atomically with schedule state and returns post-commit work. */
+  public stageScheduleDispatch(callback: ScheduleStageCallback): void {
+    this.dispatcher = { type: 'transaction', run: callback };
+  }
+
+  public onScheduleUpdated(callback: (schedule: Schedule, fired: boolean) => void): void {
+    this.onUpdateCallback = callback;
   }
 
   /**
@@ -105,11 +126,12 @@ export class SchedulerService {
     };
 
     this.db.execute(
-      `INSERT INTO schedules (id, project_id, channel_id, target_agent_id, type, prompt, duration_seconds, cron_expression, timer_condition, max_iterations, current_iterations, status, next_run_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, 'active', ?, ?, ?)`,
+      `INSERT INTO schedules (id, project_id, channel_id, target_agent_id, requested_target_agent_id, type, prompt, duration_seconds, cron_expression, timer_condition, max_iterations, current_iterations, status, next_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, 'active', ?, ?, ?)`,
       schedule.id,
       schedule.projectId,
       schedule.channelId,
+      schedule.targetAgentId ?? null,
       schedule.targetAgentId ?? null,
       schedule.type,
       schedule.prompt,
@@ -167,11 +189,12 @@ export class SchedulerService {
     };
 
     this.db.execute(
-      `INSERT INTO schedules (id, project_id, channel_id, target_agent_id, type, name, prompt, duration_seconds, cron_expression, timer_condition, exact_timing, jitter_seconds, max_iterations, current_iterations, status, next_run_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 'never', ?, ?, ?, 0, 'active', ?, ?, ?)`,
+      `INSERT INTO schedules (id, project_id, channel_id, target_agent_id, requested_target_agent_id, type, name, prompt, duration_seconds, cron_expression, timer_condition, exact_timing, jitter_seconds, max_iterations, current_iterations, status, next_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'never', ?, ?, ?, 0, 'active', ?, ?, ?)`,
       schedule.id,
       schedule.projectId,
       schedule.channelId,
+      schedule.targetAgentId ?? null,
       schedule.targetAgentId ?? null,
       schedule.type,
       params.name ?? null,
@@ -192,11 +215,12 @@ export class SchedulerService {
    * Cancels an active schedule.
    */
   public cancelSchedule(id: string): boolean {
-    const row = this.db.queryOne<{ id: string }>(`SELECT id FROM schedules WHERE id = ? AND status = 'active'`, id);
-    if (!row) return false;
-
-    this.db.execute(`UPDATE schedules SET status = 'cancelled', updated_at = ? WHERE id = ?`, Date.now(), id);
-    return true;
+    const result = this.db.execute(
+      "UPDATE schedules SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('active', 'paused') AND dispatch_claim_id IS NULL",
+      Date.now(),
+      id
+    );
+    return Number(result.changes) === 1;
   }
 
   /**
@@ -263,122 +287,19 @@ export class SchedulerService {
     if (this.isEvaluating || this.db.closed) return [];
     this.isEvaluating = true;
     try {
-      const queryNow = Date.now();
-      const rows = this.db.query<any>(
-        `SELECT * FROM schedules WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at ASC`,
-        queryNow
+      this.pauseInterruptedDispatches();
+      const dueAt = Date.now();
+      const rows = this.db.query<{ id: string }>(
+        "SELECT id FROM schedules WHERE status = 'active' AND dispatch_claim_id IS NULL AND next_run_at <= ? ORDER BY next_run_at ASC",
+        dueAt
       );
 
       const fired: Schedule[] = [];
-
-      for (const row of rows) {
-        const schedule = this.mapRowToSchedule(row);
-
-        // Check timerCondition for one-shot timers (early cancel if condition was met)
-        if (schedule.type === 'one_shot' && this.shouldCancelTimerCondition(schedule)) {
-          this.db.execute(
-            `UPDATE schedules SET status = 'cancelled', updated_at = ? WHERE id = ?`,
-            queryNow,
-            schedule.id
-          );
-          continue;
-        }
-
-        const attemptNumber = (schedule.currentIterations ?? 0) + 1;
-        let dispatchError: Error | null = null;
-
-        // Await dispatch callback BEFORE marking completed or advancing iterations
-        if (this.onFireCallback) {
-          try {
-            await this.onFireCallback(schedule);
-          } catch (err: any) {
-            dispatchError = err instanceof Error ? err : new Error(String(err));
-            console.error(`[KIN SCHEDULER] Error firing schedule ${schedule.id}:`, err);
-          }
-        }
-
-        const completedAt = Date.now();
-
-        if (dispatchError) {
-          // Record failed attempt in durable audit history
-          this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, completedAt);
-
-          if (schedule.type === 'one_shot') {
-            // Leave one-shot in 'failed' status for explicit failure tracking and retry
-            this.db.execute(
-              `UPDATE schedules SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
-              dispatchError.message,
-              completedAt,
-              schedule.id
-            );
-            schedule.status = 'failed';
-            schedule.lastError = dispatchError.message;
-          } else {
-            // For recurring cron, record failure and error, do not increment iterations, advance next run
-            const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
-            const nextRun = nextRunDate.getTime();
-            this.db.execute(
-              `UPDATE schedules SET next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-              nextRun,
-              dispatchError.message,
-              completedAt,
-              schedule.id
-            );
-            schedule.nextRunAt = nextRun;
-            schedule.lastError = dispatchError.message;
-          }
-          continue;
-        }
-
-        // Dispatch succeeded! Record attempt and advance state
-        this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, completedAt);
-        const newIterations = attemptNumber;
-
-        if (schedule.type === 'one_shot') {
-          this.db.execute(
-            `UPDATE schedules SET status = 'completed', current_iterations = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
-            newIterations,
-            completedAt,
-            completedAt,
-            schedule.id
-          );
-          schedule.status = 'completed';
-          schedule.currentIterations = newIterations;
-          schedule.lastRunAt = completedAt;
-          schedule.lastError = undefined;
-        } else {
-          // Recurring cron
-          const hasReachedLimit = schedule.maxIterations !== undefined && newIterations >= schedule.maxIterations;
-          const newStatus: ScheduleStatus = hasReachedLimit ? 'completed' : 'active';
-          const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
-          let nextRun = hasReachedLimit ? completedAt : nextRunDate.getTime();
-          if (!hasReachedLimit && !schedule.exactTiming) {
-            const maxJitter = typeof schedule.jitterSeconds === 'number' && schedule.jitterSeconds >= 0 ? schedule.jitterSeconds : 3;
-            const jitterMs = maxJitter > 0 ? Math.floor(Math.random() * (maxJitter + 1)) * 1000 : 0;
-            nextRun += jitterMs;
-          }
-
-          if (!this.db.closed) {
-            this.db.execute(
-              `UPDATE schedules SET status = ?, current_iterations = ?, last_run_at = ?, next_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'active'`,
-              newStatus,
-              newIterations,
-              completedAt,
-              nextRun,
-              completedAt,
-              schedule.id
-            );
-          }
-          schedule.status = newStatus;
-          schedule.currentIterations = newIterations;
-          schedule.lastRunAt = completedAt;
-          schedule.nextRunAt = nextRun;
-          schedule.lastError = undefined;
-        }
-
-        fired.push(schedule);
+      for (const { id } of rows) {
+        if (this.db.closed) break;
+        const result = await this.dispatchOccurrence(id, 'tick', dueAt);
+        if (result && !result.error) fired.push(result.schedule);
       }
-
       return fired;
     } finally {
       this.isEvaluating = false;
@@ -448,121 +369,197 @@ export class SchedulerService {
    * Enforces that the schedule is active and has not reached its maxIterations limit.
    */
   public async triggerScheduleNow(id: string): Promise<Schedule | null> {
-    const row = this.db.queryOne<any>(`SELECT * FROM schedules WHERE id = ?`, id);
-    if (!row) return null;
-    const schedule = this.mapRowToSchedule(row);
-
-    // Verify schedule is active
-    if (schedule.status !== 'active') {
-      throw new Error(`Cannot trigger schedule '${id}': status is '${schedule.status}', expected 'active'.`);
-    }
-
-    // Enforce maxIterations limit
-    if (schedule.maxIterations !== undefined && (schedule.currentIterations ?? 0) >= schedule.maxIterations) {
-      throw new Error(`Cannot trigger schedule '${id}': maxIterations limit of ${schedule.maxIterations} reached.`);
-    }
-
-    const attemptNumber = (schedule.currentIterations ?? 0) + 1;
-
-    let dispatchError: Error | null = null;
-    if (this.onFireCallback) {
-      try {
-        await this.onFireCallback(schedule);
-      } catch (err: any) {
-        dispatchError = err instanceof Error ? err : new Error(String(err));
-        console.error(`[KIN SCHEDULER] Error manually triggering schedule ${schedule.id}:`, err);
-      }
-    }
-
-    const completedAt = Date.now();
-
-    if (dispatchError) {
-      this.recordAttempt(schedule.id, attemptNumber, 'failure', dispatchError.message, completedAt);
-      if (schedule.type === 'one_shot') {
-        this.db.execute(
-          `UPDATE schedules SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
-          dispatchError.message,
-          completedAt,
-          schedule.id
-        );
-        schedule.status = 'failed';
-        schedule.lastError = dispatchError.message;
-      } else {
-        this.db.execute(
-          `UPDATE schedules SET last_error = ?, updated_at = ? WHERE id = ?`,
-          dispatchError.message,
-          completedAt,
-          schedule.id
-        );
-        schedule.lastError = dispatchError.message;
-      }
-      throw dispatchError;
-    }
-
-    // Dispatch succeeded!
-    this.recordAttempt(schedule.id, attemptNumber, 'success', undefined, completedAt);
-    const newIterations = attemptNumber;
-
-    if (schedule.type === 'one_shot') {
-      this.db.execute(
-        `UPDATE schedules SET status = 'completed', current_iterations = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
-        newIterations,
-        completedAt,
-        completedAt,
-        schedule.id
-      );
-      schedule.status = 'completed';
-      schedule.currentIterations = newIterations;
-      schedule.lastRunAt = completedAt;
-      schedule.lastError = undefined;
-    } else {
-      const hasReachedLimit = schedule.maxIterations !== undefined && newIterations >= schedule.maxIterations;
-      const newStatus: ScheduleStatus = hasReachedLimit ? 'completed' : 'active';
-      const nextRunDate = getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt);
-      const nextRun = hasReachedLimit ? completedAt : nextRunDate.getTime();
-
-      this.db.execute(
-        `UPDATE schedules SET status = ?, current_iterations = ?, last_run_at = ?, next_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
-        newStatus,
-        newIterations,
-        completedAt,
-        nextRun,
-        completedAt,
-        schedule.id
-      );
-      schedule.status = newStatus;
-      schedule.currentIterations = newIterations;
-      schedule.lastRunAt = completedAt;
-      schedule.nextRunAt = nextRun;
-      schedule.lastError = undefined;
-    }
-
-    return schedule;
+    return this.trigger(id, 'manual');
   }
 
-  /**
-   * Explicitly retries a failed schedule by resetting status to active and triggering it immediately.
-   */
+  /** Retries a failed dispatch without making it eligible for the timer tick. */
   public async retrySchedule(id: string): Promise<Schedule | null> {
-    const row = this.db.queryOne<any>(`SELECT * FROM schedules WHERE id = ?`, id);
-    if (!row) return null;
-    const schedule = this.mapRowToSchedule(row);
-    if (schedule.status !== 'failed') {
-      throw new Error(`Cannot retry schedule '${id}': status is '${schedule.status}', expected 'failed'.`);
-    }
-
-    const now = Date.now();
-    this.db.execute(
-      `UPDATE schedules SET status = 'active', last_error = NULL, updated_at = ? WHERE id = ?`,
-      now,
-      id
-    );
-    return await this.triggerScheduleNow(id);
+    return this.trigger(id, 'retry');
   }
 
-  /**
-   * Records a durable attempt record in SQLite event_journal.
-   */
+  private async trigger(id: string, mode: 'manual' | 'retry'): Promise<Schedule | null> {
+    const result = await this.dispatchOccurrence(id, mode);
+    if (!result) return null;
+    if (result.error) throw result.error;
+    return result.schedule;
+  }
+
+  private claimDispatch(
+    id: string,
+    mode: DispatchMode,
+    dueAt?: number
+  ): DispatchClaim | null {
+    return this.db.transactionSync(() => {
+      const row = this.db.queryOne<Record<string, unknown>>('SELECT * FROM schedules WHERE id = ?', id);
+      if (!row) return null;
+      const schedule = this.mapRowToSchedule(row);
+      const expectedStatus = mode === 'retry' ? 'failed' : 'active';
+      if (schedule.status !== expectedStatus) {
+        if (mode === 'tick') return null;
+        const action = mode === 'retry' ? 'retry' : 'trigger';
+        throw new Error(`Cannot ${action} schedule '${id}': status is '${schedule.status}', expected '${expectedStatus}'.`);
+      }
+      if (schedule.dispatchInProgress) {
+        if (mode === 'tick') return null;
+        throw new Error(`Schedule '${id}' dispatch is already in progress.`);
+      }
+      if (schedule.maxIterations !== undefined && (schedule.currentIterations ?? 0) >= schedule.maxIterations) {
+        if (mode === 'tick') return null;
+        throw new Error(`Cannot trigger schedule '${id}': maxIterations limit of ${schedule.maxIterations} reached.`);
+      }
+      if (dueAt !== undefined) {
+        if (schedule.nextRunAt > dueAt) return null;
+        if (schedule.type === 'one_shot' && this.shouldCancelTimerCondition(schedule)) {
+          this.cancelSchedule(id);
+          return null;
+        }
+      }
+      if (!this.dispatcher) {
+        if (mode === 'tick') return null;
+        throw new Error('No scheduler dispatch handler is registered.');
+      }
+
+      const claimId = uuidv4();
+      this.db.execute(
+        'UPDATE schedules SET dispatch_claim_id = ?, dispatch_owner_pid = ? WHERE id = ?',
+        claimId,
+        process.pid,
+        id
+      );
+      return { id: claimId, schedule };
+    });
+  }
+
+  private async dispatchOccurrence(id: string, mode: DispatchMode, dueAt?: number): Promise<{
+    schedule: Schedule;
+    error?: Error;
+  } | null> {
+    const dispatcher = this.dispatcher;
+    if (dispatcher?.type === 'transaction') {
+      const result = this.db.transactionSync(() => {
+        const claim = this.claimDispatch(id, mode, dueAt);
+        if (!claim) return null;
+        let afterCommit: (() => void) | void = undefined;
+        let error: Error | undefined;
+        try {
+          afterCommit = this.db.transactionSync(() => dispatcher.run(claim.schedule));
+        } catch (err) {
+          error = this.sanitizeDispatchError(err);
+        }
+        return { ...this.finalizeDispatch(claim, mode, error), afterCommit };
+      });
+      if (!result) return null;
+      try {
+        result.afterCommit?.();
+      } catch (err) {
+        console.error('[KIN SCHEDULER] Could not publish a committed dispatch:', this.sanitizeDispatchError(err));
+      }
+      this.notifyUpdate(result.schedule, !result.error);
+      return result;
+    }
+
+    const claim = this.claimDispatch(id, mode, dueAt);
+    if (!claim || !dispatcher) return null;
+    this.notifyUpdate({ ...claim.schedule, dispatchInProgress: true }, false);
+    let error: Error | undefined;
+    try {
+      await dispatcher.run(claim.schedule);
+    } catch (err) {
+      error = this.sanitizeDispatchError(err);
+    }
+    const result = this.finalizeDispatch(claim, mode, error);
+    this.notifyUpdate(result.schedule, !error);
+    return result;
+  }
+
+  private finalizeDispatch(claim: DispatchClaim, mode: DispatchMode, error?: Error): { schedule: Schedule; error?: Error } {
+    const { schedule } = claim;
+    const attemptNumber = (schedule.currentIterations ?? 0) + 1;
+    const completedAt = Date.now();
+    const recurring = schedule.type === 'cron';
+    const reachedLimit = schedule.maxIterations !== undefined && attemptNumber >= schedule.maxIterations;
+    let status: ScheduleStatus;
+    if (error) {
+      status = recurring ? 'active' : 'failed';
+    } else {
+      status = recurring && !reachedLimit ? 'active' : 'completed';
+    }
+
+    let nextRunAt = schedule.nextRunAt;
+    if (recurring && (!error || mode === 'tick')) {
+      nextRunAt = !error && reachedLimit
+        ? completedAt
+        : getNextCronOccurrence(schedule.cronExpression || '*/1 * * * *', completedAt).getTime();
+      if (!error && mode === 'tick' && !reachedLimit && !schedule.exactTiming) {
+        const maxJitter = Math.max(0, schedule.jitterSeconds ?? 3);
+        nextRunAt += Math.floor(Math.random() * (maxJitter + 1)) * 1000;
+      }
+    }
+
+    const finalized = this.db.transactionSync(() => {
+      const update = this.db.execute(
+        `UPDATE schedules SET status = ?, current_iterations = ?, last_run_at = ?, next_run_at = ?,
+         last_error = ?, updated_at = ?, dispatch_claim_id = NULL, dispatch_owner_pid = NULL
+         WHERE id = ? AND dispatch_claim_id = ?`,
+        status,
+        error ? (schedule.currentIterations ?? 0) : attemptNumber,
+        error ? (schedule.lastRunAt ?? null) : completedAt,
+        nextRunAt,
+        error?.message ?? null,
+        completedAt,
+        schedule.id,
+        claim.id
+      );
+      if (Number(update.changes) !== 1) return undefined;
+      this.recordAttempt(schedule.id, attemptNumber, error ? 'failure' : 'success', error?.message, completedAt);
+      return this.getSchedule(schedule.id);
+    });
+    if (!finalized) throw new Error(`Schedule '${schedule.id}' was removed before its dispatch could be recorded.`);
+    return { schedule: finalized, error };
+  }
+
+  private sanitizeDispatchError(err: unknown): Error {
+    return new Error(SecretBroker.getInstance(this.db).redactSecrets(err instanceof Error ? err.message : String(err)));
+  }
+
+  private notifyUpdate(schedule: Schedule, fired: boolean): void {
+    try {
+      this.onUpdateCallback?.(schedule, fired);
+    } catch (err) {
+      console.error('[KIN SCHEDULER] Could not publish a schedule state update:', this.sanitizeDispatchError(err));
+    }
+  }
+
+  private pauseInterruptedDispatches(): void {
+    const dispatches = this.db.query<{ id: string; dispatch_claim_id: string; dispatch_owner_pid: number }>(
+      'SELECT id, dispatch_claim_id, dispatch_owner_pid FROM schedules WHERE dispatch_claim_id IS NOT NULL AND dispatch_owner_pid <> ?',
+      process.pid
+    );
+    for (const dispatch of dispatches) {
+      try {
+        process.kill(dispatch.dispatch_owner_pid, 0);
+        continue;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+      }
+
+      // The callback may have committed a side effect before the process exited.
+      // Pause for operator review instead of replaying an uncertain dispatch.
+      const update = this.db.execute(
+        `UPDATE schedules SET status = 'paused', dispatch_claim_id = NULL, dispatch_owner_pid = NULL,
+         last_error = ?, updated_at = ? WHERE id = ? AND dispatch_claim_id = ?`,
+        'Dispatch was interrupted. Verify the result before creating a replacement schedule.',
+        Date.now(),
+        dispatch.id,
+        dispatch.dispatch_claim_id
+      );
+      if (Number(update.changes) === 1) {
+        const schedule = this.getSchedule(dispatch.id);
+        if (schedule) this.notifyUpdate(schedule, false);
+      }
+    }
+  }
+
   private recordAttempt(
     scheduleId: string,
     attemptNumber: number,
@@ -570,20 +567,12 @@ export class SchedulerService {
     errorMessage: string | undefined,
     executedAt: number
   ): void {
-    try {
-      const broker = SecretBroker.getInstance(this.db);
-      const sanitizedError = errorMessage ? broker.redactSecrets(errorMessage) : undefined;
-      const sanitizedPayload = broker.sanitizePayload({ attemptNumber, status, errorMessage: sanitizedError, executedAt });
-      const ledger = EventLedger.ensureInitialized(this.db);
-      ledger.record({
-        eventType: 'schedule_attempt',
-        entityType: 'schedule',
-        entityId: scheduleId,
-        payload: sanitizedPayload,
-      });
-    } catch (err) {
-      console.warn('[KIN SCHEDULER] Failed to record schedule attempt:', err);
-    }
+    EventLedger.ensureInitialized(this.db).record({
+      eventType: 'schedule_attempt',
+      entityType: 'schedule',
+      entityId: scheduleId,
+      payload: { attemptNumber, status, errorMessage, executedAt },
+    });
   }
 
   /**
@@ -626,7 +615,7 @@ export class SchedulerService {
       id: row.id,
       projectId: row.project_id,
       channelId: row.channel_id,
-      targetAgentId: row.target_agent_id ?? undefined,
+      targetAgentId: row.requested_target_agent_id ?? row.target_agent_id ?? undefined,
       type: row.type as ScheduleType,
       prompt: row.prompt,
       durationSeconds: row.duration_seconds ?? undefined,
@@ -640,6 +629,7 @@ export class SchedulerService {
       nextRunAt: row.next_run_at,
       lastRunAt: row.last_run_at ?? undefined,
       lastError: row.last_error ?? undefined,
+      dispatchInProgress: row.dispatch_claim_id == null ? undefined : true,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

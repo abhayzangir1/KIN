@@ -17,15 +17,14 @@ echo "  |_|\_\___|_| \_|   "
 echo "====================================================================="
 echo ""
 
-# 1. Check Node.js (>= 22.5.0 required for node:sqlite)
+# 1. Check Node.js (see package.json)
 echo "[1/4] Checking Node.js environment..."
 if ! command -v node &> /dev/null; then
     echo "[ERROR] Node.js is not installed."
-    echo "Please install Node.js v22.5+ from https://nodejs.org/ or your package manager (brew, apt, dnf)."
+    echo "Please install Node.js 24.12 or later from https://nodejs.org/ or your package manager (brew, apt, dnf)."
     exit 1
 fi
-if ! node -e "const [maj, min] = process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 5)) process.exit(1);" 2>/dev/null; then
-    echo "[ERROR] Node.js $(node -v) is too old. KIN requires Node.js >= v22.5.0 (for built-in node:sqlite)."
+if ! node scripts/check-node.cjs; then
     exit 1
 fi
 echo "      Found Node.js $(node -v) - OK."
@@ -33,7 +32,7 @@ echo "      Found Node.js $(node -v) - OK."
 # 2. Install dependencies
 echo ""
 echo "[2/4] Installing dependencies via npm..."
-npm install
+npm ci
 echo "      Dependencies installed successfully."
 
 # 3. Build workspaces

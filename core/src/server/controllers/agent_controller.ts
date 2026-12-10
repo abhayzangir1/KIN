@@ -2,6 +2,7 @@ import * as http from 'node:http';
 import * as childProcess from 'node:child_process';
 import { AgentIdentity } from '../../domain/types.js';
 import { DEFAULT_FALLBACK_MODEL_ID } from '../../domain/agent_repository.js';
+import { resolveConfiguredModelId } from '../../domain/model_id.js';
 import { BenchmarkEvaluator } from '../../evaluation/benchmark_evaluator.js';
 import { EventLedger } from '../../security/event_ledger.js';
 import { BaseController } from './base_controller.js';
@@ -97,20 +98,10 @@ export class AgentController extends BaseController {
     return { capabilities: normalized };
   }
 
-  private validateAndApplyCapabilities(
-    req: http.IncomingMessage,
-    agentId: string,
-    definitionId: string,
-    capabilities: string[]
-  ): { status: number; message: string } | null {
-    const check = this.normalizeAndValidateCapabilities(req, capabilities);
-    if (check.error) {
-      return check.error;
-    }
-    const sanitizedCaps = check.capabilities || [];
+  private applyCapabilities(agentId: string, definitionId: string, capabilities: string[]): void {
     this.db.execute(
       `UPDATE agent_definitions SET capabilities_json = ? WHERE id = ?`,
-      JSON.stringify(sanitizedCaps),
+      JSON.stringify(capabilities),
       definitionId
     );
     try {
@@ -118,17 +109,16 @@ export class AgentController extends BaseController {
         eventType: 'agent.capabilities_updated',
         entityType: 'agent',
         entityId: agentId,
-        payload: { capabilities: sanitizedCaps },
+        payload: { capabilities },
       });
     } catch (err) { console.debug("[agent_controller] Suppressed exception in catch block:", err); }
-    return null;
   }
 
   public async handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     pathname: string,
-    _parsedUrl: URL
+    parsedUrl: URL
   ): Promise<boolean> {
       // 7f. POST /api/agents — Hire new agent in project
       if (req.method === 'POST' && pathname === '/api/agents') {
@@ -167,7 +157,7 @@ export class AgentController extends BaseController {
         const defId = `def-${now}`;
         const agentId = `agent-${now}`;
         const boss = this.agentRepo.listIdentitiesByProject(projectId).find((a) => a.isOrchestrator);
-        const inheritedBossModel = boss?.activeModelId || (boss?.definitionId ? this.agentRepo.getDefinition(boss.definitionId)?.defaultModelId : undefined);
+        const inheritedBossModel = boss && this.agentRepo.getConfiguredModelId(boss);
         const activeModelId = body.activeModelId || body.model || body.suggestedModel || inheritedBossModel || DEFAULT_FALLBACK_MODEL_ID;
         const role = body.roleTitle || 'Specialist';
 
@@ -207,7 +197,7 @@ export class AgentController extends BaseController {
             systemPrompt:
               body.systemPrompt ||
               `You are ${normalizedName}, a ${role} specialist in project ${projectId}. Follow the capabilities and project scope provided for this run, and ask when access or authority is unclear.`,
-            defaultModelId: activeModelId,
+            defaultModelId: resolveConfiguredModelId(activeModelId, inheritedBossModel) || DEFAULT_FALLBACK_MODEL_ID,
             domainAuthority: body.domainAuthority || [role],
             capabilities: validatedCaps,
             createdAt: now,
@@ -618,56 +608,15 @@ export class AgentController extends BaseController {
         return this.sendJson(res, 200, { executionDetails });
       }
 
-      // 11. PATCH /api/agents/:agentId/model — Explicit per-agent model update
-      const agentModelMatch = pathname.match(/^\/api\/agents\/([^/]+)\/model$/);
-      if (req.method === 'PATCH' && agentModelMatch) {
-        const rawAgentId = decodeURIComponent(agentModelMatch[1]);
-        const body = await this.parseJsonBody<{ activeModelId?: string; model?: string; fallbackModelId?: string; projectId?: string; channelId?: string }>(req);
-        const activeModelId = body.activeModelId || body.model;
-
-        if (!activeModelId) {
-          return this.sendJson(res, 400, { error: 'activeModelId or model is required' });
-        }
-
-        const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-        const targetProjId = body.projectId || urlObj.searchParams.get('projectId') || this.activeProjectId;
-        let identity = this.agentRepo.getIdentity(rawAgentId);
-        if (!identity || (targetProjId && identity.projectId && identity.projectId !== targetProjId)) {
-          const projAgents = this.agentRepo.listIdentitiesByProject(targetProjId);
-          const found = projAgents.find(
-            (a) => a.id === rawAgentId ||
-                   a.displayName.toLowerCase() === rawAgentId.toLowerCase() ||
-                   a.displayName.toLowerCase() === `@${rawAgentId.toLowerCase()}` ||
-                   (rawAgentId.toLowerCase().includes('boss') && a.isOrchestrator)
-          );
-          if (found) {
-            identity = found;
-          }
-        }
-
-        if (!identity) {
-          return this.sendJson(res, 404, { error: 'Agent not found' });
-        }
-
-        // Concurrency Guard: Block model switching if agent is actively running/thinking
-        if (this.activeAgentExecutions.has(identity.id)) {
-          return this.sendJson(res, 409, { error: `Model switching is blocked while agent @${identity.displayName} is actively working` });
-        }
-
-        this.agentRepo.updateAgentModelConfig(identity.id, activeModelId, body.fallbackModelId);
-
-        this.broadcastEvent('agent:updated', { agentId: identity.id, activeModelId, projectId: identity.projectId, channelId: body.channelId });
-        return this.sendJson(res, 200, { success: true, agentId: identity.id, activeModelId, projectId: identity.projectId, channelId: body.channelId });
-      }
-
-      // 11b. PATCH /api/agents/:agentId — Direct per-agent model & contract update
-      const agentDirectMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
-      if (req.method === 'PATCH' && agentDirectMatch) {
-        const rawAgentId = decodeURIComponent(agentDirectMatch[1]);
+      // Agent model and contract updates share the same checks and commit boundary.
+      const agentUpdate = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(model|contract))?$/);
+      if (req.method === 'PATCH' && agentUpdate) {
+        const requestedId = decodeURIComponent(agentUpdate[1]);
+        const modelOnly = agentUpdate[2] === 'model';
         const body = await this.parseJsonBody<{
           activeModelId?: string;
           model?: string;
-          fallbackModelId?: string;
+          fallbackModelId?: string | null;
           roleTitle?: string;
           role?: string;
           systemPrompt?: string;
@@ -675,113 +624,86 @@ export class AgentController extends BaseController {
           projectId?: string;
           channelId?: string;
         }>(req);
-
-        const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-        const targetProjId = body.projectId || urlObj.searchParams.get('projectId') || this.activeProjectId;
-        let identity = this.agentRepo.getIdentity(rawAgentId);
-        if (!identity || (targetProjId && identity.projectId && identity.projectId !== targetProjId)) {
-          const projAgents = this.agentRepo.listIdentitiesByProject(targetProjId);
-          const found = projAgents.find(
-            (a) => a.id === rawAgentId ||
-                   a.displayName.toLowerCase() === rawAgentId.toLowerCase() ||
-                   a.displayName.toLowerCase() === `@${rawAgentId.toLowerCase()}`
-          );
-          if (found) {
-            identity = found;
-          } else {
-            identity = undefined; // Disallow cross-project identity fallback
-          }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return this.sendJson(res, 400, { error: 'Agent update body must be a JSON object' });
         }
-
-        if (!identity) {
+        const selectedModel = body.activeModelId ?? body.model;
+        if ((modelOnly || selectedModel !== undefined) && (typeof selectedModel !== 'string' || !selectedModel.trim())) {
+          return this.sendJson(res, 400, { error: 'activeModelId or model must be a non-empty string' });
+        }
+        if (body.fallbackModelId != null && typeof body.fallbackModelId !== 'string') {
+          return this.sendJson(res, 400, { error: 'fallbackModelId must be a string or null' });
+        }
+        if (body.projectId !== undefined && (typeof body.projectId !== 'string' || !body.projectId.trim())) {
+          return this.sendJson(res, 400, { error: 'projectId must be a non-empty string' });
+        }
+        const exact = this.agentRepo.getIdentity(requestedId);
+        const contractProject = agentUpdate[2] === 'contract' ? exact?.projectId : undefined;
+        const projectId = body.projectId?.trim() || parsedUrl.searchParams.get('projectId') || contractProject || this.activeProjectId;
+        const displayName = requestedId.toLowerCase().replace(/^@/, '');
+        const identity = exact || this.agentRepo.listIdentitiesByProject(projectId).find(
+          agent => agent.displayName.toLowerCase().replace(/^@/, '') === displayName
+        );
+        if (!identity || (identity.projectId && identity.projectId !== projectId)) {
           return this.sendJson(res, 404, { error: 'Agent not found' });
         }
 
-        const activeModelId = body.activeModelId || body.model;
-        if (activeModelId) {
-          // Concurrency Guard: Block model switching if agent is actively running/thinking
-          if (this.activeAgentExecutions.has(identity.id)) {
-            return this.sendJson(res, 409, { error: `Model switching is blocked while agent @${identity.displayName} is actively working` });
+        const activeModelId = selectedModel?.trim();
+        const fallbackModelId = body.fallbackModelId?.trim() || undefined;
+        const updateModel = activeModelId !== undefined && (activeModelId !== identity.activeModelId ||
+          (body.fallbackModelId !== undefined && fallbackModelId !== identity.fallbackModelId));
+        if (updateModel && this.activeAgentExecutions.has(identity.id)) {
+          return this.sendJson(res, 409, { error: `Model switching is blocked while agent @${identity.displayName} is actively working` });
+        }
+        const role = modelOnly ? undefined : body.roleTitle || body.role;
+        const systemPrompt = modelOnly ? undefined : body.systemPrompt;
+        const capabilityCheck = !modelOnly && body.capabilities !== undefined
+          ? this.normalizeAndValidateCapabilities(req, body.capabilities)
+          : undefined;
+        if (capabilityCheck?.error) {
+          return this.sendJson(res, capabilityCheck.error.status, { error: capabilityCheck.error.message });
+        }
+        const capabilities = capabilityCheck?.capabilities;
+        this.db.transactionSync(() => {
+          if (updateModel) this.agentRepo.updateAgentModelConfig(identity.id, activeModelId, fallbackModelId);
+          if (role || systemPrompt) {
+            const definition = this.agentRepo.getDefinition(identity.definitionId);
+            if (definition) {
+              this.db.execute(
+                'UPDATE agent_definitions SET role = ?, system_prompt = ? WHERE id = ?',
+                role || definition.role, systemPrompt || definition.systemPrompt, identity.definitionId
+              );
+              try {
+                EventLedger.getInstance().record({
+                  eventType: 'agent.prompt_updated',
+                  entityType: 'agent',
+                  entityId: identity.id,
+                  payload: { role: role || definition.role, systemPrompt: systemPrompt ? '[UPDATED]' : undefined },
+                });
+              } catch (error) { console.debug('[agent_controller] Could not record agent prompt update:', error); }
+            }
           }
-          this.agentRepo.updateAgentModelConfig(identity.id, activeModelId, body.fallbackModelId);
-        }
+          if (capabilities) this.applyCapabilities(identity.id, identity.definitionId, capabilities);
+        });
 
-        const role = body.roleTitle || body.role;
-        if (role || body.systemPrompt) {
-          const def = this.agentRepo.getDefinition(identity.definitionId);
-          if (def) {
-            this.db.execute(
-              `UPDATE agent_definitions SET role = ?, system_prompt = ? WHERE id = ?`,
-              role || def.role,
-              body.systemPrompt || def.systemPrompt,
-              identity.definitionId
-            );
-            try {
-              EventLedger.getInstance().record({
-                eventType: 'agent.prompt_updated',
-                entityType: 'agent',
-                entityId: identity.id,
-                payload: { role: role || def.role, systemPrompt: body.systemPrompt ? '[UPDATED]' : undefined },
-              });
-            } catch (err) { console.debug("[agent_controller] Suppressed exception in catch block:", err); }
-          }
-        }
-
-        if (body.capabilities && Array.isArray(body.capabilities)) {
-          const capErr = this.validateAndApplyCapabilities(req, identity.id, identity.definitionId, body.capabilities);
-          if (capErr) {
-            return this.sendJson(res, capErr.status, { error: capErr.message });
-          }
-        }
-
-        this.broadcastEvent('agent:updated', { agentId: identity.id, activeModelId: activeModelId || identity.activeModelId, projectId: identity.projectId, channelId: body.channelId, ...body });
-        return this.sendJson(res, 200, { success: true, agentId: identity.id, activeModelId: activeModelId || identity.activeModelId, projectId: identity.projectId, channelId: body.channelId });
-      }
-
-      // 12. PATCH /api/agents/:agentId/contract — Update agent role title and instructions
-      const agentContractMatch = pathname.match(/^\/api\/agents\/([^/]+)\/contract$/);
-      if (req.method === 'PATCH' && agentContractMatch) {
-        const agentId = agentContractMatch[1];
-        const body = await this.parseJsonBody<{ roleTitle?: string; systemPrompt?: string; activeModelId?: string }>(req);
-
-        const identity = this.agentRepo.getIdentity(agentId);
-        if (!identity) {
-          return this.sendJson(res, 404, { error: 'Agent not found' });
-        }
-
-        if (body.roleTitle || body.systemPrompt) {
-          const def = this.agentRepo.getDefinition(identity.definitionId);
-          if (def) {
-            this.db.execute(
-              `UPDATE agent_definitions SET role = ?, system_prompt = ? WHERE id = ?`,
-              body.roleTitle || def.role,
-              body.systemPrompt || def.systemPrompt,
-              identity.definitionId
-            );
-            try {
-              EventLedger.getInstance().record({
-                eventType: 'agent.prompt_updated',
-                entityType: 'agent',
-                entityId: identity.id,
-                payload: { role: body.roleTitle || def.role, systemPrompt: body.systemPrompt ? '[UPDATED]' : undefined },
-              });
-            } catch (err) { console.debug("[agent_controller] Suppressed exception in catch block:", err); }
-          }
-        }
-
-        if (body.activeModelId) {
-          this.agentRepo.updateAgentModelConfig(agentId, body.activeModelId);
-        }
-
-        if ((body as any).capabilities && Array.isArray((body as any).capabilities)) {
-          const capErr = this.validateAndApplyCapabilities(req, identity.id, identity.definitionId, (body as any).capabilities);
-          if (capErr) {
-            return this.sendJson(res, capErr.status, { error: capErr.message });
-          }
-        }
-
-        this.broadcastEvent('agent:updated', { agentId, ...body });
-        return this.sendJson(res, 200, { success: true });
+        const savedModelId = activeModelId ?? identity.activeModelId;
+        const result = {
+          agentId: identity.id,
+          projectId: identity.projectId,
+          channelId: body.channelId,
+          activeModelId: savedModelId,
+          effectiveModelId: resolveConfiguredModelId(
+            savedModelId, this.agentRepo.getDefinition(identity.definitionId)?.defaultModelId,
+          ) ?? null,
+        };
+        this.broadcastEvent('agent:updated', {
+          ...result,
+          ...(updateModel ? { fallbackModelId: fallbackModelId ?? null } : {}),
+          ...(role ? { role, roleTitle: role } : {}),
+          ...(systemPrompt ? { systemPrompt } : {}),
+          ...(capabilities ? { capabilities } : {}),
+        });
+        return this.sendJson(res, 200, { success: true, ...result });
       }
 
       // 20. GET /api/agents/:id/analytics — Agent-level live analytics

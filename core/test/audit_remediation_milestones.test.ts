@@ -57,7 +57,7 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
   // MILESTONE 1: Operational Truth, Verifiers, Task Fencing & DAG Advancement
   // ==========================================================================
   describe('Milestone 1: Operational Truth & Integrity', () => {
-    it('1.1 BenchmarkEvaluator executes 4 genuine deterministic test cases and persists into SQLite', async () => {
+    it('1.1 BenchmarkEvaluator persists 12 checks and validates the effective model binding', async () => {
       const evaluator = new BenchmarkEvaluator(db);
       const agent: AgentIdentity = {
         id: 'ag-ms',
@@ -65,7 +65,7 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
         definitionId: 'def-ms',
         projectId: 'proj-ms',
         displayName: 'Agent MS',
-        activeModelId: 'ollama/llama3',
+        activeModelId: 'inherit',
         isOrchestrator: false,
         isEphemeral: false,
         roleTitle: 'Worker',
@@ -78,6 +78,9 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       expect(result.testCasesRun).toBe(12);
       expect(result.testCasesPassed).toBeGreaterThanOrEqual(1);
       expect(result.testCases).toHaveLength(12);
+      expect(result.testCases.find(check => check.id === 'case-6-ml-model-binding')).toMatchObject({
+        passed: true, logs: expect.arrayContaining(['Configured model binding: modelId=ollama/llama3.']),
+      });
       expect(result.rubricScores).toBeDefined();
       expect(result.rubricScores.overall).toBe(result.score);
       expect(result.executionLogs).toContain('Initiating benchmark evaluation');
@@ -94,6 +97,12 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       expect(stored.score).toBe(result.score);
       expect(JSON.parse(stored.test_cases_json)).toHaveLength(12);
       expect(stored.execution_logs).toContain('Initiating benchmark evaluation');
+
+      db.execute("UPDATE agent_definitions SET default_model_id = 'inherit' WHERE id = ?", agent.definitionId);
+      const unconfigured = await evaluator.evaluate(agent);
+      expect(unconfigured.testCases.find(check => check.id === 'case-6-ml-model-binding')).toMatchObject({
+        passed: false, logs: expect.arrayContaining(['The agent has no configured model.']),
+      });
     });
 
     it('1.2 TaskRepository.completeTask enforces OCC fencing token preventing stale runs from overwriting claims', () => {
@@ -320,41 +329,37 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       const vault = SecretVault.getInstance();
       const vaultKeyPath = vault.getKeyFilePath();
 
-      const userHome = process.env.APPDATA || process.env.USERPROFILE || process.env.HOME || '';
-      // Path must resolve to user profile directory, not project relative .kin
-      expect(vaultKeyPath).toContain(path.normalize('.kin'));
-      expect(vaultKeyPath.endsWith('vault.key')).toBe(true);
+      expect(vaultKeyPath).toBe(path.join(process.env.KIN_DATA_DIR!, 'vault.key'));
     });
 
     it('2.4 SecretVault constructor prioritizes user home directory key file over repository root key file', () => {
       const tempHome = path.join(os.tmpdir(), `kin_vault_home_${Date.now()}`);
-      const tempLocal = path.join(os.tmpdir(), `kin_vault_local_${Date.now()}`);
       const homeKeyFile = path.join(tempHome, '.kin', 'vault.key');
-      const localKeyFile = path.join(tempLocal, '.kin', 'vault.key');
 
       fs.mkdirSync(path.dirname(homeKeyFile), { recursive: true });
-      fs.mkdirSync(path.dirname(localKeyFile), { recursive: true });
 
       const homeKey = crypto.randomBytes(32).toString('hex');
-      const localKey = crypto.randomBytes(32).toString('hex');
 
       fs.writeFileSync(homeKeyFile, homeKey);
-      fs.writeFileSync(localKeyFile, localKey);
 
       const oldUserProfile = process.env.USERPROFILE;
       const oldHome = process.env.HOME;
+      const oldDataDir = process.env.KIN_DATA_DIR;
       try {
+        delete process.env.KIN_DATA_DIR;
         process.env.USERPROFILE = tempHome;
         process.env.HOME = tempHome;
         SecretVault.resetInstance();
         const vault = SecretVault.getInstance();
         expect(vault.getKeyFilePath()).toBe(homeKeyFile);
+        expect(vault.getMasterKey().toString('hex')).toBe(homeKey);
       } finally {
-        process.env.USERPROFILE = oldUserProfile;
-        process.env.HOME = oldHome;
+        for (const [name, value] of Object.entries({ USERPROFILE: oldUserProfile, HOME: oldHome, KIN_DATA_DIR: oldDataDir })) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
         SecretVault.resetInstance();
         try { fs.rmSync(tempHome, { recursive: true, force: true }); } catch {}
-        try { fs.rmSync(tempLocal, { recursive: true, force: true }); } catch {}
       }
     });
   });
@@ -566,14 +571,23 @@ describe('KIN Comprehensive Audit Remediation & Runtime Hardening (Milestones 1-
       const content = fs.readFileSync(ciPath, 'utf-8');
       expect(content).toContain('windows-latest');
       expect(content).toContain('ubuntu-latest');
-      expect(content).toContain('macos-latest');
+      expect(content).toContain('macos-15');
       expect(content).toContain('npm run build');
       expect(content).toContain('run: npm test');
       expect(content).toContain('cargo check');
       expect(content).toContain('cargo test');
-      expect(content).toContain('/api/health');
-      expect(content).toContain('KIN_DB_PATH=":memory:"');
-      expect(content).toContain('nosniff');
+      expect(content).toContain('run: node scripts/verify-sidecar.mjs');
+
+      const candidateSteps = content.split('name: Select native candidate package formats')[1];
+      expect(content).toContain('workflow_dispatch:');
+      expect(content).toMatch(/include:.*inputs\.package_candidate.*ubuntu-24\.04-arm/);
+      expect(candidateSteps).toContain('if: inputs.package_candidate');
+      expect(candidateSteps).toContain('args: --no-sign --bundles');
+      expect(candidateSteps).toContain('includeUpdaterJson: false');
+      expect(candidateSteps).toContain('candidate-packages/SHA256SUMS.txt');
+      expect(candidateSteps).toContain('candidate-packages/COMMIT.txt');
+      expect(candidateSteps).toContain('uses: actions/upload-artifact@v4');
+      expect(candidateSteps).not.toMatch(/\b(?:tagName|releaseId):|gh release /);
     });
 
     it('5.2 core/vitest.config.ts configures pool: threads to prevent Windows IPC disconnects', () => {

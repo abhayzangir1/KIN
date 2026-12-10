@@ -1,4 +1,3 @@
-import * as crypto from 'node:crypto';
 // ============================================================================
 // KIN AUTHORITATIVE UNIFIED EVENT LEDGER
 // Append-only structured audit recorder capturing end-to-end lifecycle provenance
@@ -8,6 +7,7 @@ import * as crypto from 'node:crypto';
 import { KinDatabase } from '../storage/db.js';
 import { SecretBroker } from './secret_broker.js';
 import { SecretVault } from './secret_vault.js';
+import { hashLedgerRecord } from './ledger_hash.js';
 
 export type LedgerEventType =
   | 'USER_REQUEST'
@@ -42,7 +42,6 @@ export class EventLedger {
   private static instance: EventLedger;
   private db: KinDatabase;
   private secretBroker: SecretBroker;
-  private lastRecordHash: string | null = null;
   private unkeyedFallbackWarned: boolean = false;
 
   private constructor(db: KinDatabase) {
@@ -52,7 +51,6 @@ export class EventLedger {
 
   public static initialize(db: KinDatabase): EventLedger {
     EventLedger.instance = new EventLedger(db);
-    EventLedger.instance.lastRecordHash = null;
     return EventLedger.instance;
   }
 
@@ -65,7 +63,6 @@ export class EventLedger {
       EventLedger.instance = new EventLedger(db);
     } else if (db && (EventLedger.instance.db !== db || (EventLedger.instance.db as any).isClosed)) {
       EventLedger.instance.db = db;
-      EventLedger.instance.lastRecordHash = null;
     }
     return EventLedger.instance;
   }
@@ -90,12 +87,11 @@ export class EventLedger {
     payloadJson: string,
     createdAt: number
   ): string {
-    const rawData = `${prevHash}:${eventType}:${entityType}:${entityId}:${runId || ''}:${payloadJson}:${createdAt}`;
     try {
       const vault = SecretVault.getInstance();
       const masterKey = vault.getMasterKey();
       if (masterKey && masterKey.length > 0) {
-        return crypto.createHmac('sha256', masterKey).update(rawData).digest('hex');
+        return hashLedgerRecord(prevHash, eventType, entityType, entityId, runId, payloadJson, createdAt, masterKey);
       }
     } catch (err) {
       console.warn('[event_ledger] SecretVault unavailable; falling back to unkeyed SHA-256:', err);
@@ -104,7 +100,7 @@ export class EventLedger {
       this.unkeyedFallbackWarned = true;
       console.warn('[event_ledger] Vault master key missing or empty; using unkeyed SHA-256 fallback for event hash.');
     }
-    return crypto.createHash('sha256').update(rawData).digest('hex');
+    return hashLedgerRecord(prevHash, eventType, entityType, entityId, runId, payloadJson, createdAt);
   }
 
   /**
@@ -118,18 +114,11 @@ export class EventLedger {
     const entityId = params.entityId || 'kin-core';
 
     return this.db.transactionSync(() => {
-      let prevHash = this.lastRecordHash;
-      if (!prevHash) {
-        prevHash = 'GENESIS_HASH_0000000000000000';
-        try {
-          const lastRow = this.db.queryOne<{
-            record_hash?: string;
-          }>('SELECT record_hash FROM event_journal WHERE record_hash IS NOT NULL ORDER BY id DESC LIMIT 1');
-          if (lastRow?.record_hash) {
-            prevHash = lastRow.record_hash;
-          }
-        } catch (err) { console.debug("[event_ledger] Suppressed exception in catch block:", err); }
-      }
+      // SQLite rolls back an enclosing transaction's events as well as the mutation.
+      const tail = this.db.queryOne<{ record_hash: string }>(
+        'SELECT record_hash FROM event_journal WHERE record_hash IS NOT NULL ORDER BY id DESC LIMIT 1'
+      );
+      const prevHash = tail?.record_hash ?? 'GENESIS_HASH_0000000000000000';
 
       const recordHash = this.computeEventHash(
         prevHash,
@@ -154,7 +143,6 @@ export class EventLedger {
         now
       );
 
-      this.lastRecordHash = recordHash;
       return Number(result.lastInsertRowid);
     });
   }
@@ -253,8 +241,7 @@ export class EventLedger {
       let matches = (row.record_hash === expectedHash);
       if (!matches && (!masterKey || masterKey.length === 0)) {
         // Fallback: check unkeyed sha256 only for backwards compatibility when no vault master key is active
-        const rawData = `${row.prev_hash}:${row.event_type}:${row.entity_type}:${row.entity_id}:${row.run_id || ''}:${row.payload_json}:${row.created_at}`;
-        const fallbackHash = crypto.createHash('sha256').update(rawData).digest('hex');
+        const fallbackHash = hashLedgerRecord(row.prev_hash, row.event_type, row.entity_type, row.entity_id, row.run_id, row.payload_json, row.created_at);
         if (row.record_hash === fallbackHash) {
           matches = true;
         }

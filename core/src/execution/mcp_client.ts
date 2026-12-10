@@ -4,16 +4,30 @@
 // Dynamically discovers tools and registers them into ToolGateway.
 // ============================================================================
 
-import { spawn, exec, ChildProcess } from 'node:child_process';
+import { spawn, execFile, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { isSea } from 'node:sea';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Client as McpSdkClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
+import { createParser, type EventSourceMessage } from 'eventsource-parser';
 import { SecretBroker } from '../security/secret_broker.js';
+import {
+  loadMcpOAuthCredential, mcpOAuthCredentialId, removeMcpOAuthCredential, saveMcpOAuthCredential,
+  type McpOAuthBinding, type McpOAuthCredential,
+} from '../security/mcp_oauth_credential.js';
+import { OAuthHandler } from '../api/oauth_handler.js';
+import type { KinDatabase } from '../storage/db.js';
 import { WorkspaceTrustManager } from '../policy/workspace_trust.js';
 import { assertEgressAllowed, type EgressConsentSettings } from '../security/egress_policy.js';
+import { getDataDirectory } from '../storage/data_directory.js';
+import { STANDARD_CONNECTOR_FILE, STANDARD_CONNECTOR_FLAG, STANDARD_CONNECTOR_SOURCE } from './standard_connector_source.js';
 
 export interface WindowsSpawnResolution {
   command: string;
@@ -22,6 +36,33 @@ export interface WindowsSpawnResolution {
 }
 
 const CMD_META_RE = /[&|><%\^!\r\n\x00]/;
+const MAX_STDIO_FRAME_CHARS = 10 * 1024 * 1024;
+const LEGACY_STANDARD_CONNECTOR_HASHES = new Set([
+  // Before staged restore and vault key path protection.
+  '75075e53d944b894bcd4d2cd17b98e0b7146f729047d9dc6b36e68b3c56fb9d3',
+  // Before using prepared statement metadata to return SQLite rows.
+  'b46429b611aa4249b3981b3f29cc2e522809a722a256815085707e3c27ae165c',
+]);
+
+async function terminateStdioProcess(proc: ChildProcess): Promise<void> {
+  const pid = proc.pid;
+  if (pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    await new Promise<void>(resolve => {
+      execFile(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => {
+        if (error && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+        resolve();
+      });
+    });
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    proc.kill('SIGKILL');
+  }
+}
 
 function tryUnwrapNpmCmdShim(cmdFilePath: string): string | null {
   try {
@@ -138,7 +179,6 @@ export function resolveWindowsSpawnSpec(command: string, args: string[]): Window
   };
 }
 
-const INITIAL_SYSTEM_HOMEDIR = path.resolve(os.homedir());
 
 export interface McpServerConfig {
   name: string;
@@ -155,6 +195,7 @@ export interface McpServerConfig {
 export interface McpConnectorItem {
   name: string;
   scope: 'global' | 'project';
+  hasHttpHeaders?: boolean;
   configPath: string;
   command?: string;
   args?: string[];
@@ -191,8 +232,53 @@ export interface ActiveMcpServerEntry {
   postUrl?: string;
   sseController?: AbortController;
   sseConnected?: boolean;
+  httpCredentialName?: string;
+  httpSessionId?: string;
+  httpProtocolVersion?: string;
+  httpLifecycle?: AbortController;
+  httpOAuthBinding?: McpOAuthBinding;
+  httpReady?: boolean;
   transport: 'stdio' | 'http';
   tools: McpToolDefinition[];
+}
+
+class McpHttpStatusError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+async function readMcpEvents(
+  response: Response,
+  onEvent: (event: EventSourceMessage) => void,
+  isDone: () => boolean,
+  onRetry?: (milliseconds: number) => void,
+): Promise<void> {
+  if (!response.body) throw new Error('MCP SSE response has no body.');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const maxBufferSize = 4 * 1024 * 1024;
+  const parser = createParser({
+    maxBufferSize,
+    onRetry,
+    onEvent: event => {
+      if (event.data.length > maxBufferSize) throw new Error('MCP SSE event exceeds 4 MiB.');
+      if (!isDone()) onEvent(event);
+    },
+    onError: error => {
+      if (error.type === 'max-buffer-size-exceeded') throw new Error('MCP SSE buffer exceeds 4 MiB.');
+    },
+  });
+  try {
+    while (!isDone()) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parser.feed(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 interface PendingRequestEntry {
@@ -208,21 +294,25 @@ export class McpClientManager {
   private pendingRequests: Map<string | number, PendingRequestEntry> = new Map();
   private inFlightHandshakes: Map<string, Promise<McpToolDefinition[]>> = new Map();
   private lastServerErrors: Map<string, string> = new Map();
+  private readonly closingTransports = new Set<Promise<void>>();
+  private readonly oauthRefreshes = new Map<string, Promise<McpOAuthCredential | undefined>>();
   private requestIdCounter = 1;
   private projectRoot: string;
   private egressConsentResolver?: () => EgressConsentSettings | undefined;
+  private readonly credentialDb?: KinDatabase;
 
   constructor(
     projectRootOrOptions:
       | string
-      | { projectRoot?: string; egressConsentResolver?: () => EgressConsentSettings | undefined } = process.cwd()
+      | { projectRoot?: string; egressConsentResolver?: () => EgressConsentSettings | undefined; credentialDb?: KinDatabase } = process.cwd()
   ) {
     const root = typeof projectRootOrOptions === 'string'
       ? projectRootOrOptions
       : (projectRootOrOptions?.projectRoot || process.cwd());
     this.projectRoot = path.resolve(root);
-    if (typeof projectRootOrOptions === 'object' && projectRootOrOptions?.egressConsentResolver) {
+    if (typeof projectRootOrOptions === 'object') {
       this.egressConsentResolver = projectRootOrOptions.egressConsentResolver;
+      this.credentialDb = projectRootOrOptions.credentialDb;
     }
   }
 
@@ -241,7 +331,7 @@ export class McpClientManager {
   /**
    * Constructs a sanitized environment for MCP subprocesses, stripping host secrets.
    */
-  public static sanitizeMcpEnv(configEnv?: Record<string, string>): Record<string, string> {
+  public static sanitizeMcpEnv(configEnv?: Record<string, string>, credentialDb?: KinDatabase): Record<string, string> {
     const safeSystemKeys = [
       'PATH', 'Path', 'path',
       'HOME', 'USERPROFILE',
@@ -274,7 +364,7 @@ export class McpClientManager {
     }
     const resolvedConfigEnv: Record<string, string> = {};
     if (configEnv) {
-      const resolved = SecretBroker.getInstance().resolvePlaceholders(configEnv, 'mcp');
+      const resolved = SecretBroker.getInstance().resolvePlaceholders(configEnv, 'mcp', credentialDb);
       for (const [k, v] of Object.entries(resolved)) {
         if (typeof v === 'string') resolvedConfigEnv[k] = v;
       }
@@ -324,25 +414,64 @@ export class McpClientManager {
     }
   }
 
-  /**
-   * Atomically writes JSON content using a temporary file and rename.
-   */
-  public static atomicWriteJson(filePath: string, data: any): void {
+  private static stageConfig(filePath: string, data: unknown): string {
     const serialized = JSON.stringify(data, null, 2);
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    const fd = fs.openSync(tempPath, 'wx', 0o600);
     try {
-      fs.writeFileSync(tempPath, serialized, 'utf-8');
-      fs.renameSync(tempPath, filePath);
-    } catch {
-      // Fallback if atomic rename is locked or fails on Windows
-      fs.writeFileSync(filePath, serialized, 'utf-8');
       try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-      } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
+        fs.writeFileSync(fd, serialized, 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return tempPath;
+    } catch (error) {
+      fs.rmSync(tempPath, { force: true });
+      throw error;
+    }
+  }
+
+  private static publishInitialConfig(filePath: string, data: unknown, preserveExisting: boolean): void {
+    const tempPath = McpClientManager.stageConfig(filePath, data);
+    try {
+      if (preserveExisting) {
+        try {
+          fs.linkSync(tempPath, filePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+      } else {
+        fs.renameSync(tempPath, filePath);
+      }
+    } finally {
+      fs.rmSync(tempPath, { force: true });
+    }
+  }
+
+  private static async replaceConfig(filePath: string, data: unknown): Promise<void> {
+    const tempPath = McpClientManager.stageConfig(filePath, data);
+    const retryDelays = process.platform === 'win32'
+      ? [25, 50, 100, 200, 400, 750, 1000, 1000, 1000, 1000, 1000, 1000]
+      : [25, 50, 100, 200, 400, 500, 500];
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await fs.promises.rename(tempPath, filePath);
+          return;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          // Windows scanners can briefly hold either file open without delete sharing.
+          const retryable = code === 'EBUSY' || (process.platform === 'win32' && code === 'EPERM');
+          if (!retryable || attempt >= retryDelays.length) throw error;
+          await delay(retryDelays[attempt]);
+        }
+      }
+    } finally {
+      await fs.promises.rm(tempPath, { force: true });
     }
   }
 
@@ -371,8 +500,10 @@ export class McpClientManager {
         }
         return { format: 'mcpServers', data: parsed };
       }
-    } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
-    return { format: 'mcpServers', data: { mcpServers: {} } };
+    } catch {
+      throw new Error(`Cannot read MCP configuration at '${configPath}'. Fix its JSON before saving connectors.`);
+    }
+    throw new Error(`MCP configuration at '${configPath}' must be an object or an array of connections.`);
   }
 
   /**
@@ -389,7 +520,7 @@ export class McpClientManager {
   }
 
   /**
-   * Resolves paths with ~, ${projectRoot}, ${workspaceFolder}, and ${userHome} placeholders.
+   * Expands workspace, home and MCP configuration directory references.
    */
   public resolveConfigPath(val: string, customRoot?: string): string {
     if (!val || typeof val !== 'string') return val;
@@ -403,6 +534,7 @@ export class McpClientManager {
     }
     res = res.replace(/\$\{projectRoot\}|\$\{workspaceFolder\}/g, () => targetRoot);
     res = res.replace(/\$\{userHome\}/g, () => userHome);
+    res = res.replace(/\$\{mcpConfigDir\}/g, () => McpClientManager.getGlobalConfigDirectory());
     res = res.replace(/~(?=[/\\])/g, () => userHome);
     return res;
   }
@@ -425,34 +557,16 @@ export class McpClientManager {
 
   /**
    * Loads configured MCP servers from user-level global and project-level configs.
-   * Global connectors (~/.kin/mcp.json) persist across all projects.
+   * Profile connectors persist across projects opened in the same profile.
    * Project-level configs (.kin/mcp.json) can add project-specific connectors or override globals.
    */
   public async loadConfiguredServers(customRoot?: string): Promise<McpToolDefinition[]> {
     McpClientManager.ensureStandardConnectorsServer();
     const root = customRoot ? path.resolve(customRoot) : this.projectRoot;
-    const userHome = process.env.KIN_GLOBAL_CONFIG_DIR || process.env.USERPROFILE || process.env.HOME || os.homedir();
-    // Candidate paths listed in priority order from lowest to highest:
-    // Global user configs are loaded first; project-level configs override later.
-    const isIsolatedInTest = process.env.KIN_ISOLATE_GLOBAL_MCP === 'true' &&
-      !process.env.KIN_GLOBAL_CONFIG_DIR &&
-      path.resolve(userHome) === INITIAL_SYSTEM_HOMEDIR;
-
-    const rawCandidatePaths = [
-      ...(isIsolatedInTest ? [] : [
-        // 1. Global user-level MCP configuration (persists across all projects, like Claude Code & Cursor)
-        path.join(userHome, '.kin', 'mcp_servers.json'),
-        path.join(userHome, '.kin', 'mcp.json'),
-      ]),
-      // 2. Project-level MCP configuration
-      path.join(root, 'mcp.json'),
-      path.join(root, '.kin', 'mcp_servers.json'),
-      path.join(root, '.kin', 'mcp.json'),
-    ];
-
-    // Deduplicate paths in case projectRoot is the user home directory
-    const candidatePaths = Array.from(new Set(rawCandidatePaths.map(p => path.resolve(p))));
-    const serverMap = new Map<string, McpServerConfig>();
+    const globalPaths = McpClientManager.getGlobalConfigPaths();
+    const projectPaths = [path.join(root, 'mcp.json'), path.join(root, '.kin', 'mcp_servers.json'), path.join(root, '.kin', 'mcp.json')];
+    const candidatePaths = new Set([...globalPaths, ...projectPaths]);
+    const serverMap = new Map<string, { config: McpServerConfig; configPath: string }>();
 
     const deleteCaseInsensitive = (name: string) => {
       const lower = name.toLowerCase();
@@ -463,19 +577,16 @@ export class McpClientManager {
       }
     };
 
-    const setCaseInsensitive = (conf: McpServerConfig) => {
+    const setCaseInsensitive = (conf: McpServerConfig, configPath: string) => {
       deleteCaseInsensitive(conf.name);
-      serverMap.set(conf.name, conf);
+      serverMap.set(conf.name, { config: conf, configPath });
     };
 
     for (const configPath of candidatePaths) {
       if (!fs.existsSync(configPath)) continue;
 
       // Quarantine project-level MCP configs unless workspace is trusted via SHA-256 Workspace Trust
-      const isProjectConfig =
-        configPath === path.resolve(path.join(root, 'mcp.json')) ||
-        configPath === path.resolve(path.join(root, '.kin', 'mcp_servers.json')) ||
-        configPath === path.resolve(path.join(root, '.kin', 'mcp.json'));
+      const isProjectConfig = !globalPaths.includes(configPath);
       if (isProjectConfig && !WorkspaceTrustManager.getInstance().isTrusted(root)) {
         console.warn(`[KIN MCP] Quarantined untrusted workspace MCP config '${configPath}'. Approve Workspace Trust first.`);
         continue;
@@ -502,7 +613,7 @@ export class McpClientManager {
                 env: s.env || {},
                 ...(s.headers && typeof s.headers === 'object' ? { headers: s.headers } : {}),
                 ...(s.allowSampling === true ? { allowSampling: true } : {}),
-              });
+              }, configPath);
             }
           }
         } else if (typeof serverSources === 'object' && serverSources !== null) {
@@ -522,7 +633,7 @@ export class McpClientManager {
                 env: serverConfig.env || {},
                 ...(serverConfig.headers && typeof serverConfig.headers === 'object' ? { headers: serverConfig.headers } : {}),
                 ...(serverConfig.allowSampling === true ? { allowSampling: true } : {}),
-              });
+              }, configPath);
             }
           }
         }
@@ -551,9 +662,9 @@ export class McpClientManager {
     const workers = Array.from({ length: Math.min(concurrency, entries.length) }, async () => {
       while (cursor < entries.length) {
         const idx = cursor++;
-        const s = entries[idx];
+        const { config: s, configPath } = entries[idx];
         try {
-          const tools = await this.startServer(s, root);
+          const tools = await this.startServer(s, root, configPath);
           allTools.push(...tools);
         } catch (err) {
           console.error(`[KIN MCP] Failed to start server ${s.name}:`, err);
@@ -587,20 +698,17 @@ export class McpClientManager {
     return await this.loadConfiguredServers();
   }
 
-  /**
-   * Spawns an MCP server, handles supervision lifecycle, and queries tools/list.
-   */
-  /**
-   * Spawns an MCP server, handles supervision lifecycle, and queries tools/list.
-   */
   private async queryAllTools(serverName: string): Promise<McpToolDefinition[]> {
     const tools: McpToolDefinition[] = [];
+    const seenCursors = new Set<string>();
     let nextCursor: string | undefined = undefined;
     do {
       const params = nextCursor ? { cursor: nextCursor } : {};
       const listRes = await this.sendRequest(serverName, 'tools/list', params, 30000);
-      const rawTools = listRes?.tools || [];
-      for (const t of rawTools) {
+      if (!Array.isArray(listRes?.tools)) {
+        throw new Error('MCP tools/list response must contain a tools array.');
+      }
+      for (const t of listRes.tools) {
         tools.push({
           name: t.name,
           description: t.description,
@@ -609,6 +717,12 @@ export class McpClientManager {
         });
       }
       nextCursor = listRes?.nextCursor;
+      if (nextCursor) {
+        if (typeof nextCursor !== 'string' || seenCursors.has(nextCursor) || seenCursors.size >= 99) {
+          throw new Error('MCP tools/list pagination did not finish within 100 pages with distinct cursors.');
+        }
+        seenCursors.add(nextCursor);
+      }
     } while (nextCursor);
     return tools;
   }
@@ -616,12 +730,138 @@ export class McpClientManager {
   private getResolvedHttpHeaders(serverName: string): Record<string, string> {
     const conf = this.serverConfigsByName.get(serverName);
     if (!conf?.headers) return {};
-    const resolved = SecretBroker.getInstance().resolvePlaceholders(conf.headers, `mcp:${serverName}`);
+    const credentialName = this.activeServers.get(serverName)?.httpCredentialName ?? serverName;
+    const resolved = SecretBroker.getInstance().resolvePlaceholders(conf.headers, `mcp:${credentialName}`, this.credentialDb);
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(resolved)) {
       if (typeof v === 'string') out[k] = v;
     }
     return out;
+  }
+
+  private async protocolHeaders(name: string, entry: ActiveMcpServerEntry, method: 'POST' | 'GET' | 'DELETE', url: string): Promise<Headers> {
+    const headers = new Headers(this.getResolvedHttpHeaders(name));
+    headers.delete('mcp-session-id');
+    headers.delete('mcp-protocol-version');
+    headers.set('accept', method === 'GET' ? 'text/event-stream' : 'application/json, text/event-stream');
+    if (method === 'POST') headers.set('content-type', 'application/json');
+    if (entry.httpSessionId) headers.set('mcp-session-id', entry.httpSessionId);
+    if (entry.httpProtocolVersion) headers.set('mcp-protocol-version', entry.httpProtocolVersion);
+    if (entry.httpOAuthBinding?.resource === url && this.credentialDb && !headers.has('authorization')) {
+      const credential = await this.getMcpOAuthCredential(this.credentialDb, entry.httpOAuthBinding, method !== 'DELETE');
+      if (credential && (credential.expiresAt === undefined || credential.expiresAt > Date.now())) {
+        SecretBroker.getInstance().registerSecretForRedaction(credential.accessToken);
+        headers.set('authorization', `Bearer ${credential.accessToken}`);
+      }
+    }
+    return headers;
+  }
+
+  private async getMcpOAuthCredential(db: KinDatabase, binding: McpOAuthBinding, allowRefresh: boolean): Promise<McpOAuthCredential | undefined> {
+    const credential = loadMcpOAuthCredential(db, binding);
+    if (!credential || !allowRefresh || !credential.refreshToken ||
+        credential.expiresAt === undefined || credential.expiresAt > Date.now() + 15_000) return credential;
+    const id = mcpOAuthCredentialId(binding);
+    const pending = this.oauthRefreshes.get(id);
+    if (pending) return pending;
+    const refresh = (async () => {
+      const updated = await OAuthHandler.exchangeMcpToken(binding, credential.clientId, credential.tokenEndpoint, {
+        grant_type: 'refresh_token', refresh_token: credential.refreshToken!,
+      }, this.egressConsentResolver);
+      assertEgressAllowed(binding.resource, 'oauth', this.egressConsentResolver);
+      if (db.closed) return undefined;
+      return db.transactionSync(() => {
+        const current = loadMcpOAuthCredential(db, binding);
+        if (!current || JSON.stringify(current) !== JSON.stringify(credential)) return current;
+        const replacement = { ...updated, refreshToken: updated.refreshToken ?? credential.refreshToken };
+        saveMcpOAuthCredential(db, binding, replacement);
+        return replacement;
+      });
+    })();
+    this.oauthRefreshes.set(id, refresh);
+    try {
+      return await refresh;
+    } finally {
+      this.oauthRefreshes.delete(id);
+    }
+  }
+
+  private async sendHttpMessage(name: string, entry: ActiveMcpServerEntry, body: string): Promise<void> {
+    const url = entry.postUrl ?? entry.url!;
+    assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+    const signal = entry.httpLifecycle
+      ? AbortSignal.any([entry.httpLifecycle.signal, AbortSignal.timeout(10_000)])
+      : AbortSignal.timeout(10_000);
+    const headers = await this.protocolHeaders(name, entry, 'POST', url);
+    assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+    const response = await fetch(url, { method: 'POST', redirect: 'error', headers, body, signal });
+    await response.body?.cancel();
+    if (!response.ok) throw new McpHttpStatusError(response.status, `MCP message failed (HTTP ${response.status}).`);
+  }
+
+  private closeHttpSession(name: string, entry: ActiveMcpServerEntry): void {
+    entry.httpLifecycle?.abort();
+    if (!entry.url || !entry.httpSessionId) return;
+    const url = entry.postUrl ?? entry.url;
+    const closing = (async () => {
+      assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+      const headers = await this.protocolHeaders(name, entry, 'DELETE', url);
+      assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+      const response = await fetch(url, {
+        method: 'DELETE', redirect: 'error', headers,
+        signal: AbortSignal.timeout(2000),
+      });
+      await response.body?.cancel();
+    })().catch(() => {});
+    this.trackTransportClose(closing);
+  }
+
+  private trackTransportClose(closing: Promise<void>): void {
+    this.closingTransports.add(closing);
+    void closing.catch(error => console.warn('[KIN MCP] Transport cleanup failed:', error))
+      .finally(() => this.closingTransports.delete(closing));
+  }
+
+  private reconnectExpiredHttpSession(name: string, entry: ActiveMcpServerEntry): void {
+    const config = this.serverConfigsByName.get(name);
+    if (!config || !entry.httpReady || !entry.httpSessionId || this.activeServers.get(name) !== entry) return;
+    entry.httpSessionId = undefined;
+    this.stopServer(name);
+    void this.startServer(config, undefined, entry.httpOAuthBinding?.configPath).catch(error => {
+      const detail = SecretBroker.getInstance().redactSecrets(error instanceof Error ? error.message : String(error));
+      this.lastServerErrors.set(name, detail);
+    });
+  }
+
+  private async readHttpResponseStream(
+    name: string, entry: ActiveMcpServerEntry, url: string, firstResponse: Response,
+    id: number, signal: AbortSignal,
+  ): Promise<void> {
+    let response = firstResponse;
+    let cursor: string | undefined;
+    let retryMs = 1000;
+    const completed = () => !this.pendingRequests.has(id);
+    while (!completed()) {
+      if (!response.ok || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'text/event-stream') {
+        await response.body?.cancel();
+        throw new McpHttpStatusError(response.status, `MCP SSE resume failed (HTTP ${response.status}).`);
+      }
+      await readMcpEvents(response, event => {
+        if (event.id !== undefined) cursor = event.id;
+        if (event.data && this.activeServers.get(name) === entry) this.handleIncomingJsonRpcMessage(name, event.data);
+      }, completed, retry => { retryMs = Math.max(10, retry); });
+      if (completed()) return;
+      if (!cursor) throw new Error('MCP event stream ended without a response or a resume cursor.');
+
+      await delay(Math.min(retryMs, 2_147_483_647), undefined, { signal });
+      if (completed()) return;
+      assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+      const headers = await this.protocolHeaders(name, entry, 'GET', url);
+      assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+      headers.set('last-event-id', cursor);
+      response = await fetch(url, { method: 'GET', headers, redirect: 'error', signal });
+    }
+    await response.body?.cancel();
   }
 
   private sendJsonRpcError(serverName: string, id: string | number, code: number, message: string): void {
@@ -630,18 +870,7 @@ export class McpClientManager {
     const { entry, actualName } = found;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      const targetUrl = entry.postUrl || entry.url!;
-      try {
-        assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
-      } catch (err) {
-        console.warn(`[KIN MCP] Blocked JSON-RPC error egress to '${actualName}':`, err);
-        return;
-      }
-      fetch(targetUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...this.getResolvedHttpHeaders(actualName) },
-        body: payload,
-      }).catch((err) => {
+      void this.sendHttpMessage(actualName, entry, payload).catch((err) => {
         console.warn(`[KIN MCP] Failed to send JSON-RPC error to '${actualName}':`, err);
       });
       return;
@@ -661,21 +890,7 @@ export class McpClientManager {
     const { entry, actualName } = found;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, result });
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      const targetUrl = entry.postUrl || entry.url!;
-      try {
-        assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
-      } catch (err) {
-        console.warn(`[KIN MCP] Blocked JSON-RPC response egress to '${actualName}':`, err);
-        return;
-      }
-      fetch(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this.getResolvedHttpHeaders(actualName),
-        },
-        body: payload,
-      }).catch((err) => {
+      void this.sendHttpMessage(actualName, entry, payload).catch((err) => {
         console.warn(`[KIN MCP] Failed to send JSON-RPC response to '${actualName}':`, err);
       });
       return;
@@ -727,10 +942,10 @@ export class McpClientManager {
   public async connectStreamableHttpSdk(serverName: string, url: string, headers?: Record<string, string>): Promise<McpSdkClient> {
     assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
     const resolvedHeaders = headers
-      ? SecretBroker.getInstance().resolvePlaceholders(headers, `mcp:${serverName}`)
+      ? SecretBroker.getInstance().resolvePlaceholders(headers, `mcp:${serverName}`, this.credentialDb)
       : undefined;
     const transport = new StreamableHTTPClientTransport(new URL(url), {
-      requestInit: resolvedHeaders ? { headers: resolvedHeaders } : undefined,
+      requestInit: { headers: resolvedHeaders, redirect: 'error' },
     });
     const client = new McpSdkClient(
       { name: 'kin-core', version: '1.0.0' },
@@ -740,17 +955,18 @@ export class McpClientManager {
     return client;
   }
 
-  private handleIncomingJsonRpcMessage(serverName: string, rawJson: string): void {
+  private handleIncomingJsonRpcMessage(serverName: string, rawJson: string, proc?: ChildProcess, workspaceRoot = this.projectRoot): void {
     try {
       const json = JSON.parse(rawJson);
+      if (json?.jsonrpc !== '2.0' || (proc && this.activeServers.get(serverName)?.process !== proc)) return;
       // 1. Server-initiated request (ping, roots/list, elicitation/create, sampling/createMessage)
       if (json.method) {
         if (json.method === 'ping' && json.id !== undefined && json.id !== null) {
           this.sendJsonRpcResponse(serverName, json.id, {});
         } else if (json.method === 'roots/list' && json.id !== undefined && json.id !== null) {
-          const rootUri = pathToFileURL(this.projectRoot).toString();
+          const rootUri = pathToFileURL(workspaceRoot).toString();
           this.sendJsonRpcResponse(serverName, json.id, {
-            roots: [{ uri: rootUri, name: path.basename(this.projectRoot) }],
+            roots: [{ uri: rootUri, name: path.basename(workspaceRoot) }],
           });
         } else if (json.method === 'elicitation/create' && json.id !== undefined && json.id !== null) {
           const elicitId = `elicit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -791,21 +1007,13 @@ export class McpClientManager {
       }
 
       // 2. Response to pending client request
-      if (json.id !== undefined && json.id !== null) {
-        const req = this.pendingRequests.get(json.id) ??
-          this.pendingRequests.get(Number(json.id)) ??
-          this.pendingRequests.get(String(json.id));
-        if (req) {
-          clearTimeout(req.timeout);
-          this.pendingRequests.delete(json.id);
-          this.pendingRequests.delete(Number(json.id));
-          this.pendingRequests.delete(String(json.id));
-          if (json.error) {
-            req.reject(new Error(json.error.message || 'JSON-RPC Error'));
-          } else {
-            req.resolve(json.result);
-          }
-        }
+      if (Object.hasOwn(json, 'method') || Object.hasOwn(json, 'result') === Object.hasOwn(json, 'error')) return;
+      const id = typeof json.id === 'string' ? Number(json.id) : json.id;
+      if (!Number.isSafeInteger(id) || (typeof json.id === 'string' && json.id !== String(id))) return;
+      const req = this.pendingRequests.get(id);
+      if (req?.serverName === serverName && req.proc === proc) {
+        if (Object.hasOwn(json, 'error')) req.reject(new Error(json.error?.message || 'JSON-RPC Error'));
+        else req.resolve(json.result);
       }
     } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
   }
@@ -813,142 +1021,69 @@ export class McpClientManager {
   private async connectSseIfSupported(serverName: string, url: string): Promise<boolean> {
     const entry = this.activeServers.get(serverName);
     if (!entry) return false;
-
     assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
 
-    const sseController = new AbortController();
-    const probeTimeout = AbortSignal.timeout(1500);
-    const probeSignal = (AbortSignal as any).any ? (AbortSignal as any).any([sseController.signal, probeTimeout]) : sseController.signal;
+    const controller = new AbortController();
+    entry.sseController = controller;
+    const readinessTimeout = setTimeout(() => controller.abort(), 4500);
     try {
-      const sseProbe = await fetch(url, {
-        method: 'GET',
-        headers: {
-          'Accept': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          ...this.getResolvedHttpHeaders(serverName),
-        },
-        signal: probeSignal,
+      const headers = await this.protocolHeaders(serverName, entry, 'GET', url);
+      assertEgressAllowed(url, 'mcp', this.egressConsentResolver);
+      const response = await fetch(url, {
+        method: 'GET', redirect: 'error', headers,
+        signal: controller.signal,
       });
-
-      const contentType = sseProbe.headers.get('content-type') || '';
-      if (!sseProbe.ok || !contentType.includes('text/event-stream') || !sseProbe.body) {
-        sseController.abort();
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!response.ok || !contentType.toLowerCase().startsWith('text/event-stream') ||
+          this.activeServers.get(serverName) !== entry) {
+        controller.abort();
         return false;
       }
 
-      entry.sseController = sseController;
-      const reader = sseProbe.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      const MAX_SSE_BUFFER_CHARS = 10 * 1024 * 1024;
-      const MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024;
-      let sseBuffer = '';
-      let isEndpointDispatched = false;
-      let resolveEndpoint: (postUrl: string) => void = () => {};
-      const endpointPromise = new Promise<string>((resolve) => {
-        resolveEndpoint = resolve;
-      });
-
-      (async () => {
-        let currentEventType = 'message';
-        let currentData = '';
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            sseBuffer += decoder.decode(value, { stream: true });
-            if (sseBuffer.length > MAX_SSE_BUFFER_CHARS) {
-              console.warn(`[KIN MCP] SSE buffer exceeded ${MAX_SSE_BUFFER_CHARS} chars for '${serverName}'; closing stream.`);
-              sseController.abort();
-              break;
-            }
-            const lines = sseBuffer.split('\n');
-            sseBuffer = lines.pop() || '';
-
-            let overflowed = false;
-            for (const rawLine of lines) {
-              const line = rawLine.trim();
-              if (!line) {
-                if (currentEventType === 'endpoint' && currentData) {
-                  try {
-                    const baseOrigin = new URL(url).origin;
-                    const resolvedUrlObj = new URL(currentData.trim(), url);
-                    if (resolvedUrlObj.origin !== baseOrigin) {
-                      console.warn(`[KIN MCP] Blocked cross-origin SSE endpoint redirect from '${serverName}': ${resolvedUrlObj.origin}`);
-                    } else {
-                      const resolvedPostUrl = resolvedUrlObj.toString();
-                      assertEgressAllowed(resolvedPostUrl, 'mcp', this.egressConsentResolver);
-                      entry.postUrl = resolvedPostUrl;
-                      if (!isEndpointDispatched) {
-                        isEndpointDispatched = true;
-                        resolveEndpoint(resolvedPostUrl);
-                      }
-                    }
-                  } catch (epErr) {
-                    console.warn(`[KIN MCP] Ignored or blocked SSE endpoint URL from '${serverName}':`, epErr);
-                  }
-                } else if (currentEventType === 'message' && currentData) {
-                  this.handleIncomingJsonRpcMessage(serverName, currentData);
-                }
-                currentEventType = 'message';
-                currentData = '';
-                continue;
-              }
-
-              if (line.startsWith(':')) {
-                // Keep-alive heartbeat comment
-                continue;
-              }
-
-              if (line.startsWith('event:')) {
-                currentEventType = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                const chunk = line.slice(5).trim();
-                const nextLen = currentData.length + (currentData ? 1 : 0) + chunk.length;
-                if (nextLen > MAX_SSE_EVENT_CHARS) {
-                  console.warn(`[KIN MCP] SSE event payload exceeded ${MAX_SSE_EVENT_CHARS} chars for '${serverName}'; closing stream.`);
-                  overflowed = true;
-                  sseController.abort();
-                  break;
-                }
-                currentData = currentData ? currentData + '\n' + chunk : chunk;
-              }
-            }
-            if (overflowed) break;
+      let settleEndpoint: (ready: boolean) => void = () => {};
+      const ready = new Promise<boolean>(resolve => { settleEndpoint = resolve; });
+      let foundEndpoint = false;
+      void readMcpEvents(response, event => {
+        if (!foundEndpoint && event.event === 'endpoint') {
+          const base = new URL(url);
+          const postUrl = new URL(event.data, base);
+          if (postUrl.origin !== base.origin || postUrl.username || postUrl.password || postUrl.hash) {
+            throw new Error('MCP SSE endpoint must use the same origin without credentials or fragments.');
           }
-        } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); } finally {
+          assertEgressAllowed(postUrl.href, 'mcp', this.egressConsentResolver);
+          entry.postUrl = postUrl.href;
+          foundEndpoint = true;
+          settleEndpoint(true);
+        } else if (foundEndpoint && (!event.event || event.event === 'message') && event.data &&
+                   this.activeServers.get(serverName) === entry) {
+          this.handleIncomingJsonRpcMessage(serverName, event.data);
+        }
+      }, () => this.activeServers.get(serverName) !== entry)
+        .catch(() => controller.abort())
+        .finally(() => {
           entry.sseController = undefined;
           entry.sseConnected = false;
-          if (!isEndpointDispatched) {
-            isEndpointDispatched = true;
-            resolveEndpoint(url);
-          }
-          // Fast Rejection on SSE Disconnection
-          for (const [id, req] of this.pendingRequests.entries()) {
-            if (req.serverName === serverName) {
-              clearTimeout(req.timeout);
-              req.reject(new Error(`MCP SSE connection closed unexpectedly for server '${serverName}'.`));
-              this.pendingRequests.delete(id);
+          settleEndpoint(false);
+          if (this.activeServers.get(serverName) === entry) {
+            for (const request of this.pendingRequests.values()) {
+              if (request.serverName === serverName) request.reject(new Error('MCP legacy SSE connection closed.'));
             }
           }
-        }
-      })();
+        });
 
-      const postUrl = await Promise.race([
-        endpointPromise,
-        new Promise<string>((resolve) => setTimeout(() => resolve(url), 3000)),
-      ]);
-      entry.postUrl = postUrl;
-      return true;
+      return await ready && !controller.signal.aborted && entry.sseController === controller;
     } catch {
-      sseController.abort();
+      controller.abort();
       return false;
+    } finally {
+      clearTimeout(readinessTimeout);
     }
   }
 
   /**
    * Spawns an MCP server, handles supervision lifecycle, and queries tools/list.
    */
-  public async startServer(config: McpServerConfig, customRoot?: string): Promise<McpToolDefinition[]> {
+  public async startServer(config: McpServerConfig, customRoot?: string, configPath?: string): Promise<McpToolDefinition[]> {
     if (this.inFlightHandshakes.has(config.name)) {
       return await this.inFlightHandshakes.get(config.name)!;
     }
@@ -961,7 +1096,7 @@ export class McpClientManager {
     this.serverConfigsByName.set(config.name, config);
 
     const handshakePromise = config.url
-      ? this.performStartHttpServer(config)
+      ? this.performStartHttpServer(config, config.name, configPath ? { name: config.name, configPath, resource: config.url } : undefined)
       : this.performStartServer(config, customRoot);
     this.inFlightHandshakes.set(config.name, handshakePromise);
     try {
@@ -1105,7 +1240,9 @@ export class McpClientManager {
     return null;
   }
 
-  private async performStartHttpServer(config: McpServerConfig): Promise<McpToolDefinition[]> {
+  private async performStartHttpServer(
+    config: McpServerConfig, credentialName = config.name, oauthBinding?: McpOAuthBinding,
+  ): Promise<McpToolDefinition[]> {
     const serverUrl = config.url!;
     try {
       assertEgressAllowed(serverUrl, 'mcp', this.egressConsentResolver);
@@ -1118,17 +1255,16 @@ export class McpClientManager {
       url: serverUrl,
       postUrl: serverUrl,
       transport: 'http',
+      httpCredentialName: credentialName,
+      httpOAuthBinding: oauthBinding,
+      httpLifecycle: new AbortController(),
       tools: [],
     };
     this.activeServers.set(config.name, entry);
 
-    // Try connecting via SSE first
-    entry.sseConnected = await this.connectSseIfSupported(config.name, serverUrl);
-
     try {
-      // 1. Initialize (MCP 2026-07-28)
-      await this.sendRequest(config.name, 'initialize', {
-        protocolVersion: '2026-07-28',
+      const initialize = () => this.sendRequest(config.name, 'initialize', {
+        protocolVersion: LATEST_PROTOCOL_VERSION,
         capabilities: {
           roots: { listChanged: false },
           elicitation: { form: {}, url: {} },
@@ -1136,19 +1272,42 @@ export class McpClientManager {
         },
         clientInfo: { name: 'kin-core', version: '1.0.0' },
       }, 30000);
-
-      // Complete initialization notification
-      this.sendNotification(config.name, 'notifications/initialized');
+      let initialized;
+      try {
+        initialized = await initialize();
+      } catch (error) {
+        if (!(error instanceof McpHttpStatusError) || ![400, 404, 405].includes(error.status) ||
+            this.activeServers.get(config.name) !== entry) throw error;
+        entry.sseConnected = await this.connectSseIfSupported(config.name, serverUrl);
+        if (!entry.sseConnected || this.activeServers.get(config.name) !== entry) throw error;
+        initialized = await initialize();
+      }
+      if (this.activeServers.get(config.name) !== entry) return [];
+      const negotiatedVersion = initialized?.protocolVersion;
+      if (entry.httpSessionId || negotiatedVersion !== undefined) {
+        if (!SUPPORTED_PROTOCOL_VERSIONS.includes(negotiatedVersion)) {
+          throw new Error('MCP server returned a missing or unsupported protocol version.');
+        }
+        entry.httpProtocolVersion = negotiatedVersion;
+      }
+      await this.sendHttpMessage(config.name, entry, JSON.stringify({
+        jsonrpc: '2.0', method: 'notifications/initialized',
+      }));
 
       // 2. Query tools/list with pagination
       const tools = await this.queryAllTools(config.name);
+      if (this.activeServers.get(config.name) !== entry) return [];
       entry.tools = tools;
+      entry.httpReady = true;
       this.activeServers.set(config.name, entry);
       this.lastServerErrors.delete(config.name);
       return tools;
     } catch (err: any) {
-      this.lastServerErrors.set(config.name, err?.message || String(err));
-      console.warn(`[KIN MCP] HTTP Handshake with '${config.name}' failed:`, err);
+      if (this.activeServers.get(config.name) !== entry) return [];
+      const detail = SecretBroker.getInstance().redactSecrets(err?.message || String(err));
+      this.lastServerErrors.set(config.name, detail);
+      console.warn(`[KIN MCP] HTTP Handshake with '${config.name}' failed:`, detail);
+      this.closeHttpSession(config.name, entry);
       if (entry.sseController) {
         entry.sseController.abort();
       }
@@ -1230,12 +1389,16 @@ export class McpClientManager {
       }
     }
 
-    const cleanEnv = McpClientManager.sanitizeMcpEnv(config.env);
+    const cleanEnv = McpClientManager.sanitizeMcpEnv(config.env, this.credentialDb);
 
     const isWindows = process.platform === 'win32';
     let spawnSpec: WindowsSpawnResolution;
     try {
-      spawnSpec = resolveWindowsSpawnSpec(resolvedCommand, resolvedArgs);
+      const builtIn = isSea() && resolvedCommand === 'node' && resolvedArgs.length === 1 &&
+        McpClientManager.isUnmodifiedStandardConnector(resolvedArgs[0]);
+      spawnSpec = builtIn
+        ? { command: process.execPath, args: [STANDARD_CONNECTOR_FLAG], usedShell: false }
+        : resolveWindowsSpawnSpec(resolvedCommand, resolvedArgs);
     } catch (spawnErr: any) {
       this.lastServerErrors.set(config.name, spawnErr?.message || String(spawnErr));
       console.warn(`[KIN MCP] Refusing to spawn MCP server '${config.name}':`, spawnErr?.message || spawnErr);
@@ -1250,72 +1413,8 @@ export class McpClientManager {
       detached: !isWindows,
     });
 
-    const MAX_STDOUT_BUFFER_CHARS = 10 * 1024 * 1024;
-    let buffer = '';
-    proc.stdout?.on('data', (data) => {
-      buffer += data.toString();
-      if (buffer.length > MAX_STDOUT_BUFFER_CHARS) {
-        console.warn(`[KIN MCP] Stdout buffer exceeded ${MAX_STDOUT_BUFFER_CHARS} chars for '${config.name}'; clearing buffer.`);
-        buffer = '';
-        return;
-      }
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const json = JSON.parse(trimmed);
-
-          // Server-to-client JSON-RPC requests (ping, roots/list, elicitation/create, sampling/createMessage)
-          if (json.method) {
-            if (json.method === 'roots/list' && json.id !== undefined && json.id !== null) {
-              const rootUri = pathToFileURL(targetRoot).toString();
-              proc.stdin?.write(JSON.stringify({
-                jsonrpc: '2.0',
-                id: json.id,
-                result: {
-                  roots: [{ uri: rootUri, name: path.basename(targetRoot) }],
-                },
-              }) + '\n');
-            } else {
-              this.handleIncomingJsonRpcMessage(config.name, trimmed);
-            }
-          }
-
-          if (json.id !== undefined && json.id !== null) {
-            const req = this.pendingRequests.get(json.id) ??
-              this.pendingRequests.get(Number(json.id)) ??
-              this.pendingRequests.get(String(json.id));
-            if (req) {
-              clearTimeout(req.timeout);
-              this.pendingRequests.delete(json.id);
-              this.pendingRequests.delete(Number(json.id));
-              this.pendingRequests.delete(String(json.id));
-              if (json.error) {
-                req.reject(new Error(json.error.message || 'JSON-RPC Error'));
-              } else {
-                req.resolve(json.result);
-              }
-            }
-          }
-        } catch (e) { console.debug("[mcp_client] Suppressed exception in catch block:", e); }
-      }
-    });
-
-    let stderrBuffer = '';
-    proc.stderr?.on('data', (data) => {
-      const text = data.toString();
-      stderrBuffer += text;
-      if (stderrBuffer.length > 4096) {
-        stderrBuffer = stderrBuffer.slice(-4096);
-      }
-      const errText = text.trim();
-      if (errText) {
-        console.warn(`[KIN MCP ${config.name} STDERR]`, errText);
-      }
-    });
+    // Connector stderr is unstructured and may include environment credentials.
+    proc.stderr?.resume();
 
     const cleanupServer = (reason: string) => {
       const active = this.activeServers.get(config.name);
@@ -1323,7 +1422,7 @@ export class McpClientManager {
         this.activeServers.delete(config.name);
       }
       for (const [id, req] of Array.from(this.pendingRequests.entries())) {
-        if (req.serverName === config.name && (!req.proc || req.proc === proc)) {
+        if (req.serverName === config.name && req.proc === proc) {
           clearTimeout(req.timeout);
           this.pendingRequests.delete(id);
           req.reject(new Error(`MCP server '${config.name}' terminated: ${reason}`));
@@ -1331,9 +1430,34 @@ export class McpClientManager {
       }
     };
 
+    let buffer = '';
+    proc.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (this.activeServers.get(config.name)?.process !== proc) return;
+      let offset = 0;
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf('\n', offset);
+        const end = newline === -1 ? chunk.length : newline;
+        if (buffer.length + end - offset > MAX_STDIO_FRAME_CHARS) {
+          buffer = '';
+          const reason = `stdio response exceeded the ${MAX_STDIO_FRAME_CHARS}-character frame limit`;
+          this.lastServerErrors.set(config.name, reason);
+          cleanupServer(reason);
+          proc.stdout?.pause();
+          this.trackTransportClose(terminateStdioProcess(proc));
+          return;
+        }
+        buffer += chunk.slice(offset, end);
+        if (newline === -1) return;
+        const line = buffer.trim();
+        buffer = '';
+        if (line) this.handleIncomingJsonRpcMessage(config.name, line, proc, targetRoot);
+        offset = newline + 1;
+      }
+    });
+
     proc.on('error', (err) => {
       const detail = `Process error: ${err.message}`;
-      this.lastServerErrors.set(config.name, detail);
+      if (this.activeServers.get(config.name)?.process === proc) this.lastServerErrors.set(config.name, detail);
       console.error(`[KIN MCP] Server '${config.name}' error:`, err);
       cleanupServer(detail);
     });
@@ -1343,25 +1467,20 @@ export class McpClientManager {
     });
 
     proc.on('exit', (code, signal) => {
-      if (code !== 0 && code !== null) {
-        const stderrLines = stderrBuffer.trim().split('\n').map((l) => l.trim()).filter(Boolean);
-        const detail = stderrLines.length > 0 ? stderrLines[stderrLines.length - 1] : `Process exited with code ${code}`;
-        this.lastServerErrors.set(config.name, detail);
+      if (code !== 0 && code !== null && this.activeServers.get(config.name)?.process === proc) {
+        this.lastServerErrors.set(config.name, `Process exited with code ${code}`);
       }
       console.warn(`[KIN MCP] Server '${config.name}' exited (code ${code}, signal ${signal})`);
-      const exitReason = stderrBuffer.trim()
-        ? stderrBuffer.trim().split('\n').map((l) => l.trim()).filter(Boolean).pop() || `Process exited with code ${code}`
-        : `Process exited (code ${code}, signal ${signal})`;
-      cleanupServer(exitReason);
+      cleanupServer(`Process exited (code ${code}, signal ${signal})`);
     });
 
     // Temporarily record proc so sendRequest can communicate with it during handshake
     this.activeServers.set(config.name, { process: proc, transport: 'stdio', tools: [] });
 
-    // 1. Initialize (MCP 2026-07-28 parity with HTTP)
+    // 1. Initialize using the SDK's supported protocol version.
     try {
       await this.sendRequest(config.name, 'initialize', {
-        protocolVersion: '2026-07-28',
+        protocolVersion: LATEST_PROTOCOL_VERSION,
         capabilities: {
           roots: { listChanged: false },
           elicitation: { form: {}, url: {} },
@@ -1376,27 +1495,18 @@ export class McpClientManager {
       // 2. Query tools/list with pagination
       const tools = await this.queryAllTools(config.name);
 
+      if (this.activeServers.get(config.name)?.process !== proc) return [];
       this.activeServers.set(config.name, { process: proc, transport: 'stdio', tools });
       this.lastServerErrors.delete(config.name);
       return tools;
     } catch (err: any) {
+      if (this.activeServers.get(config.name)?.process !== proc) return [];
       if (!this.lastServerErrors.has(config.name)) {
-        this.lastServerErrors.set(config.name, err?.message || String(err));
+        this.lastServerErrors.set(config.name, SecretBroker.getInstance().redactSecrets(err?.message || String(err)));
       }
       console.warn(`[KIN MCP] Handshake with '${config.name}' failed or timed out:`, err);
-      try {
-        if (process.platform === 'win32' && proc.pid) {
-          exec(`taskkill /pid ${proc.pid} /T /F`, () => {});
-        } else if (proc.pid) {
-          try {
-            process.kill(-proc.pid, 'SIGKILL');
-          } catch {
-            proc.kill('SIGKILL');
-          }
-        }
-        proc.kill();
-      } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
       cleanupServer(err?.message || 'Handshake failed');
+      this.trackTransportClose(terminateStdioProcess(proc));
       return [];
     }
   }
@@ -1405,6 +1515,25 @@ export class McpClientManager {
    * Invokes an MCP tool on the given server.
    */
   public async callTool(serverName: string, toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<McpToolCallResult> {
+    const abortError = () => new Error(`MCP tool call to '${serverName}' aborted: ${signal?.reason}`);
+    if (signal?.aborted) throw abortError();
+    const starting = this.getServerEntry(serverName);
+    if (starting?.entry.httpLifecycle) {
+      const handshake = this.inFlightHandshakes.get(starting.actualName);
+      if (handshake && signal) {
+        let subscription: ReturnType<typeof addAbortListener> | undefined;
+        const aborted = new Promise<never>((_resolve, reject) => {
+          subscription = addAbortListener(signal, () => reject(abortError()));
+        });
+        try {
+          await Promise.race([handshake, aborted]);
+        } finally {
+          subscription?.[Symbol.dispose]();
+        }
+      } else if (handshake) {
+        await handshake;
+      }
+    }
     const found = this.getServerEntry(serverName);
     if (!found) {
       throw new Error(`MCP server '${serverName}' is not running.`);
@@ -1448,16 +1577,7 @@ export class McpClientManager {
     }
 
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
-      const targetUrl = entry.postUrl || entry.url!;
-      assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
-      fetch(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this.getResolvedHttpHeaders(actualName),
-        },
-        body: JSON.stringify(payload),
-      }).catch((err) => {
+      void this.sendHttpMessage(actualName, entry, JSON.stringify(payload)).catch((err) => {
         console.warn(`[KIN MCP] Failed to send HTTP notification '${method}' to '${actualName}':`, err);
       });
       return;
@@ -1475,7 +1595,7 @@ export class McpClientManager {
   /**
    * Sends a JSON-RPC request over stdio or HTTP.
    */
-  private sendRequest(
+  private async sendRequest(
     serverName: string,
     method: string,
     params: Record<string, any>,
@@ -1493,6 +1613,11 @@ export class McpClientManager {
     }
 
     const id = this.requestIdCounter++;
+    const notifyCancellation = (reason: string) => {
+      if (method !== 'initialize' && this.activeServers.get(actualName) === entry) {
+        this.sendNotification(actualName, 'notifications/cancelled', { requestId: id, reason });
+      }
+    };
 
     if (entry.transport === 'http' && (entry.postUrl || entry.url)) {
       const targetUrl = entry.postUrl || entry.url!;
@@ -1504,8 +1629,15 @@ export class McpClientManager {
         params,
       });
 
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
-      const combinedSignal = signal ? (AbortSignal as any).any([timeoutSignal, signal]) : timeoutSignal;
+      const requestController = new AbortController();
+      const combinedSignal = entry.httpLifecycle
+        ? AbortSignal.any([requestController.signal, entry.httpLifecycle.signal])
+        : requestController.signal;
+      const headers = await this.protocolHeaders(actualName, entry, 'POST', targetUrl);
+      if (signal?.aborted || combinedSignal.aborted || this.activeServers.get(actualName) !== entry) {
+        throw new Error(`MCP request '${method}' to '${actualName}' aborted before dispatch.`);
+      }
+      assertEgressAllowed(targetUrl, 'mcp', this.egressConsentResolver);
 
       return new Promise((resolve, reject) => {
         let onAbort: (() => void) | undefined;
@@ -1517,16 +1649,23 @@ export class McpClientManager {
           }
         };
 
-        const timeout = setTimeout(() => {
+        const cancel = (error: Error, reason: string) => {
+          if (!this.pendingRequests.has(id)) return;
           cleanup();
-          reject(new Error(`MCP request '${method}' to '${actualName}' timed out (${Math.round(timeoutMs / 1000)}s).`));
-        }, timeoutMs);
+          notifyCancellation(reason);
+          requestController.abort();
+          reject(error);
+        };
+        const timeout = setTimeout(() => cancel(
+          new Error(`MCP request '${method}' to '${actualName}' timed out (${Math.round(timeoutMs / 1000)}s).`),
+          'Request timed out',
+        ), timeoutMs);
 
         if (signal) {
-          onAbort = () => {
-            cleanup();
-            reject(new Error(`MCP request '${method}' to '${actualName}' aborted: ${signal.reason}`));
-          };
+          onAbort = () => cancel(
+            new Error(`MCP request '${method}' to '${actualName}' aborted: ${signal.reason}`),
+            'Caller cancelled the request',
+          );
           signal.addEventListener('abort', onAbort, { once: true });
         }
 
@@ -1546,18 +1685,34 @@ export class McpClientManager {
 
         fetch(targetUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json, text/plain, */*',
-            ...this.getResolvedHttpHeaders(actualName),
-          },
+          redirect: 'error',
+          headers,
           body: payload,
           signal: combinedSignal,
         })
           .then(async (res) => {
+            if (!this.pendingRequests.has(id)) {
+              await res.body?.cancel();
+              return;
+            }
             if (!res.ok) {
-              const errText = await res.text().catch(() => res.statusText);
-              throw new Error(`HTTP MCP request '${method}' to '${actualName}' failed (${res.status}): ${errText}`);
+              const errText = SecretBroker.getInstance().redactSecrets(await res.text().catch(() => res.statusText));
+              throw new McpHttpStatusError(res.status, `HTTP MCP request '${method}' to '${actualName}' failed (${res.status}): ${errText}`);
+            }
+            if (method === 'initialize') {
+              const session = res.headers.get('mcp-session-id');
+              if (session !== null) {
+                if (!/^[!-~]{1,4096}$/.test(session)) {
+                  await res.body?.cancel();
+                  throw new Error('MCP server returned an invalid session ID.');
+                }
+                entry.httpSessionId = session;
+                SecretBroker.getInstance().registerSecretForRedaction(session);
+              }
+            }
+            if (res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream') {
+              await this.readHttpResponseStream(actualName, entry, targetUrl, res, id, combinedSignal);
+              return;
             }
             if (res.status === 202) {
               if (!entry.sseConnected || !entry.sseController) {
@@ -1580,6 +1735,10 @@ export class McpClientManager {
             }
             try {
               const json = JSON.parse(text);
+              if (json?.jsonrpc !== '2.0' || (json.id !== id && json.id !== String(id)) ||
+                  (Object.hasOwn(json, 'result') === Object.hasOwn(json, 'error'))) {
+                throw new Error('Response did not match the JSON-RPC request.');
+              }
               cleanup();
               if (json.error) {
                 reject(new Error(json.error.message || `JSON-RPC Error on '${method}'`));
@@ -1592,8 +1751,12 @@ export class McpClientManager {
             }
           })
           .catch((err) => {
+            if (!this.pendingRequests.has(id)) return;
             cleanup();
             reject(err);
+            if (err instanceof McpHttpStatusError && err.status === 404) {
+              this.reconnectExpiredHttpSession(actualName, entry);
+            }
           });
       });
     }
@@ -1619,16 +1782,22 @@ export class McpClientManager {
         }
       };
 
-      const timeout = setTimeout(() => {
+      const cancel = (error: Error, reason: string) => {
+        if (!this.pendingRequests.has(id)) return;
         cleanup();
-        reject(new Error(`MCP request '${method}' to '${actualName}' timed out (${Math.round(timeoutMs / 1000)}s).`));
-      }, timeoutMs);
+        notifyCancellation(reason);
+        reject(error);
+      };
+      const timeout = setTimeout(() => cancel(
+        new Error(`MCP request '${method}' to '${actualName}' timed out (${Math.round(timeoutMs / 1000)}s).`),
+        'Request timed out',
+      ), timeoutMs);
 
       if (signal) {
-        onAbort = () => {
-          cleanup();
-          reject(new Error(`MCP request '${method}' to '${actualName}' aborted: ${signal.reason}`));
-        };
+        onAbort = () => cancel(
+          new Error(`MCP request '${method}' to '${actualName}' aborted: ${signal.reason}`),
+          'Caller cancelled the request',
+        );
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
@@ -1691,26 +1860,10 @@ export class McpClientManager {
     const found = this.getServerEntry(name);
     if (found) {
       const { entry, actualName } = found;
+      this.closeHttpSession(actualName, entry);
       if (entry.sseController) {
         try {
           entry.sseController.abort();
-        } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
-      }
-      if (entry.process) {
-        try {
-          entry.process.removeAllListeners('exit');
-          entry.process.removeAllListeners('error');
-          entry.process.removeAllListeners('close');
-          if (process.platform === 'win32' && entry.process.pid) {
-            exec(`taskkill /pid ${entry.process.pid} /T /F`, () => {});
-          } else if (entry.process.pid) {
-            try {
-              process.kill(-entry.process.pid, 'SIGKILL');
-            } catch {
-              entry.process.kill('SIGKILL');
-            }
-          }
-          entry.process.kill();
         } catch (err) { console.debug("[mcp_client] Suppressed exception in catch block:", err); }
       }
       this.activeServers.delete(actualName);
@@ -1723,37 +1876,93 @@ export class McpClientManager {
           req.reject(new Error(`MCP server '${actualName}' stopped`));
         }
       }
+      if (entry.process) this.trackTransportClose(terminateStdioProcess(entry.process));
     } else {
       this.lastServerErrors.delete(name);
     }
   }
 
-  /**
-   * Returns the canonical global configuration path (~/.kin/mcp.json).
-   */
+  private static getGlobalConfigDirectory(): string {
+    const legacyOverride = process.env.KIN_GLOBAL_CONFIG_DIR?.trim();
+    return legacyOverride ? path.resolve(legacyOverride, '.kin') : path.resolve(getDataDirectory());
+  }
+
+  /** Returns the global configuration path for the selected profile. */
   public static getGlobalConfigPath(): string {
-    const userHome = process.env.KIN_GLOBAL_CONFIG_DIR || process.env.USERPROFILE || process.env.HOME || os.homedir();
-    return path.resolve(path.join(userHome, '.kin', 'mcp.json'));
+    return path.join(McpClientManager.getGlobalConfigDirectory(), 'mcp.json');
+  }
+
+  private static getGlobalConfigPaths(): string[] {
+    const target = McpClientManager.prepareGlobalConfig();
+    return [path.join(path.dirname(target), 'mcp_servers.json'), target];
+  }
+
+  private static prepareGlobalConfig(): string {
+    const target = McpClientManager.getGlobalConfigPath();
+    if (process.env.KIN_GLOBAL_CONFIG_DIR?.trim() || process.env.KIN_DATA_DIR?.trim() ||
+        process.env.KIN_ISOLATE_GLOBAL_MCP === 'true' || fs.existsSync(target) ||
+        fs.existsSync(path.join(path.dirname(target), 'mcp_servers.json'))) {
+      return target;
+    }
+
+    const oldDir = path.join(process.env.USERPROFILE || process.env.HOME || os.homedir(), '.kin');
+    const oldStandardScript = path.join(oldDir, 'servers', 'kin_standard_connectors.js');
+    const servers = new Map<string, [string, Record<string, unknown>]>();
+    let found = false;
+    for (const filename of ['mcp_servers.json', 'mcp.json']) {
+      const legacy = path.join(oldDir, filename);
+      if (!fs.existsSync(legacy)) continue;
+      found = true;
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(legacy, 'utf8'));
+      } catch {
+        throw new Error(`Cannot import legacy MCP configuration at '${legacy}'. Fix its JSON before saving connectors.`);
+      }
+      const entries: Array<[string, Record<string, unknown>]> = Array.isArray(data)
+        ? data.filter(entry => typeof entry?.name === 'string').map(entry => [entry.name, entry])
+        : Object.entries(data?.mcpServers ?? data?.servers ?? {});
+      for (const [name, entry] of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const { name: _legacyName, ...config } = entry;
+        if (name.toLowerCase() === 'system' && config.command === 'node' &&
+            Array.isArray(config.args) && config.args.length === 1 &&
+            (config.args[0] === oldStandardScript || config.args[0] === '~/.kin/servers/kin_standard_connectors.js')) {
+          config.args = ['${mcpConfigDir}/servers/kin_standard_connectors.js'];
+        }
+        servers.set(name.toLowerCase(), [name, config]);
+      }
+    }
+    if (found) McpClientManager.publishInitialConfig(target, { mcpServers: Object.fromEntries(servers.values()) }, true);
+    return target;
   }
 
   /**
-   * Ensures that the zero-dependency standard connectors MCP server script and configuration exist in ~/.kin.
+   * Provisions the standard connectors script in the selected MCP configuration directory.
    */
+  private static isUnmodifiedStandardConnector(scriptPath: string): boolean {
+    const provisionedScript = path.join(McpClientManager.getGlobalConfigDirectory(), 'servers', STANDARD_CONNECTOR_FILE);
+    if (path.relative(provisionedScript, scriptPath) !== '') return false;
+    const source = fs.readFileSync(provisionedScript, 'utf-8');
+    return source.replace(/\r\n/g, '\n') === STANDARD_CONNECTOR_SOURCE.replace(/\r\n/g, '\n');
+  }
+
   public static ensureStandardConnectorsServer(): string | undefined {
     if (process.env.KIN_ISOLATE_GLOBAL_MCP === 'true') {
       return undefined;
     }
     try {
-      const userHome = process.env.KIN_GLOBAL_CONFIG_DIR || process.env.USERPROFILE || process.env.HOME || os.homedir();
-      const kinDir = path.resolve(path.join(userHome, '.kin'));
+      const globalConfigPath = McpClientManager.prepareGlobalConfig();
+      const kinDir = path.dirname(globalConfigPath);
       const serversDir = path.join(kinDir, 'servers');
-      const scriptPath = path.join(serversDir, 'kin_standard_connectors.js');
+      const scriptPath = path.join(serversDir, STANDARD_CONNECTOR_FILE);
 
       const needsWrite = !fs.existsSync(scriptPath) ||
         (() => {
           try {
             const existing = fs.readFileSync(scriptPath, 'utf-8');
             return (
+              LEGACY_STANDARD_CONNECTOR_HASHES.has(createHash('sha256').update(existing.replace(/\r\n/g, '\n')).digest('hex')) ||
               existing.includes('Math.sqrtoePIabsroundfloorceil') ||
               !existing.includes('kin_storage.sqlite') ||
               !existing.includes('realpathSync') ||
@@ -1769,528 +1978,20 @@ export class McpClientManager {
         if (!fs.existsSync(serversDir)) {
           fs.mkdirSync(serversDir, { recursive: true });
         }
-        const scriptSource = `#!/usr/bin/env node
-// KIN STANDARD CONNECTORS MCP SERVER (Zero-dependency stdio server)
-import * as fs from 'node:fs';
-import * as readline from 'node:readline';
-import * as os from 'node:os';
-import * as path from 'node:path';
-import * as sqlite from 'node:sqlite';
-const { DatabaseSync, constants: sqliteConstants = {} } = sqlite;
-const SQLITE_OK = sqliteConstants.SQLITE_OK ?? 0;
-const SQLITE_DENY = sqliteConstants.SQLITE_DENY ?? 1;
-const SQLITE_PRAGMA = sqliteConstants.SQLITE_PRAGMA ?? 19;
-const SQLITE_ATTACH = sqliteConstants.SQLITE_ATTACH ?? 24;
-const SQLITE_DETACH = sqliteConstants.SQLITE_DETACH ?? 25;
-const SQLITE_FUNCTION = sqliteConstants.SQLITE_FUNCTION ?? 31;
-const BLOCKED_SQLITE_PRAGMAS = new Set([
-  'writable_schema',
-  'temp_store_directory',
-  'data_store_directory',
-  'legacy_file_format',
-  'trusted_schema',
-  'fts3_tokenizer',
-  'enable_load_extension',
-]);
-
-const TOOLS = [
-  {
-    name: 'get_system_info',
-    description: 'Retrieves host environment details, CPU count, memory usage, and runtime environment.',
-    inputSchema: { type: 'object', properties: {}, required: [] }
-  },
-  {
-    name: 'calculate',
-    description: 'Safely evaluates an arithmetic math expression (e.g. "(125 * 8) + 450 / 5", "Math.min(10, 20)", "2^8").',
-    inputSchema: {
-      type: 'object',
-      properties: { expression: { type: 'string', description: 'The mathematical expression to evaluate.' } },
-      required: ['expression']
-    }
-  },
-  {
-    name: 'get_time',
-    description: 'Returns the current timestamp in ISO format, local formatted string, and epoch milliseconds for a given timezone.',
-    inputSchema: {
-      type: 'object',
-      properties: { timezone: { type: 'string', description: 'Optional IANA timezone (e.g., "UTC", "Asia/Kolkata", "America/New_York"). Defaults to local.' } }
-    }
-  },
-  {
-    name: 'query_sqlite',
-    description: 'Executes a SQL query or statement on a SQLite database using the native Node.js SQLite engine.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        sql: { type: 'string', description: 'The SQL statement or query to execute.' },
-        dbPath: { type: 'string', description: 'Optional file path to SQLite DB file (supports "~"). Defaults to ":memory:".' },
-        params: { type: 'array', description: 'Optional parameters array for prepared statement binding.' }
-      },
-      required: ['sql']
-    }
-  }
-];
-
-function resolvePath(p) {
-  if (!p || typeof p !== 'string') return p;
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/') || p.startsWith('~\\\\')) {
-    return path.join(os.homedir(), p.slice(2));
-  }
-  return p;
-}
-
-const MATH_CONSTANTS = {
-  PI: Math.PI,
-  E: Math.E,
-  'Math.PI': Math.PI,
-  'Math.E': Math.E,
-};
-
-const MATH_FUNCTIONS = {
-  abs: Math.abs,
-  ceil: Math.ceil,
-  floor: Math.floor,
-  round: Math.round,
-  trunc: Math.trunc,
-  sqrt: Math.sqrt,
-  cbrt: Math.cbrt,
-  pow: Math.pow,
-  min: Math.min,
-  max: Math.max,
-  sin: Math.sin,
-  cos: Math.cos,
-  tan: Math.tan,
-  asin: Math.asin,
-  acos: Math.acos,
-  atan: Math.atan,
-  log: Math.log,
-  log10: Math.log10,
-  log2: Math.log2,
-  exp: Math.exp,
-};
-
-function tokenizeMath(expr) {
-  if (typeof expr !== 'string' || expr.length === 0 || expr.length > 4096) {
-    throw new Error('Invalid or oversized mathematical expression.');
-  }
-  const tokens = [];
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (/\\s/.test(ch)) {
-      i++;
-      continue;
-    }
-    if ((ch >= '0' && ch <= '9') || ch === '.') {
-      const rest = expr.slice(i);
-      const m = rest.match(/^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?/);
-      if (!m) {
-        throw new Error('Invalid numeric literal in mathematical expression.');
-      }
-      const num = Number(m[0]);
-      if (!Number.isFinite(num)) {
-        throw new Error('Numeric literal overflow in mathematical expression.');
-      }
-      tokens.push({ type: 'num', value: num });
-      i += m[0].length;
-      continue;
-    }
-    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
-      const rest = expr.slice(i);
-      const m = rest.match(/^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?/);
-      if (!m) {
-        throw new Error('Invalid identifier in mathematical expression.');
-      }
-      tokens.push({ type: 'ident', value: m[0] });
-      i += m[0].length;
-      continue;
-    }
-    if (ch === '*' && expr[i + 1] === '*') {
-      tokens.push({ type: 'op', value: '^' });
-      i += 2;
-      continue;
-    }
-    if ('+-*/%^(),'.includes(ch)) {
-      tokens.push({ type: ch === '(' || ch === ')' || ch === ',' ? ch : 'op', value: ch });
-      i++;
-      continue;
-    }
-    throw new Error('Invalid or unsafe characters in mathematical expression.');
-  }
-  return tokens;
-}
-
-function safeEvalMath(expr) {
-  const tokens = tokenizeMath(expr);
-  let pos = 0;
-  const MAX_DEPTH = 64;
-
-  function peek() {
-    return tokens[pos];
-  }
-  function consume() {
-    return tokens[pos++];
-  }
-
-  function parseExpr(depth) {
-    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
-    let left = parseTerm(depth + 1);
-    while (peek()?.type === 'op' && (peek().value === '+' || peek().value === '-')) {
-      const op = consume().value;
-      const right = parseTerm(depth + 1);
-      left = op === '+' ? left + right : left - right;
-    }
-    return left;
-  }
-
-  function parseTerm(depth) {
-    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
-    let left = parseUnary(depth + 1);
-    while (peek()?.type === 'op' && (peek().value === '*' || peek().value === '/' || peek().value === '%')) {
-      const op = consume().value;
-      const right = parseUnary(depth + 1);
-      if (op === '*') left = left * right;
-      else if (op === '/') left = left / right;
-      else left = left % right;
-    }
-    return left;
-  }
-
-  function parseUnary(depth) {
-    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
-    if (peek()?.type === 'op' && (peek().value === '+' || peek().value === '-')) {
-      const op = consume().value;
-      const val = parseUnary(depth + 1);
-      return op === '-' ? -val : val;
-    }
-    return parsePower(depth + 1);
-  }
-
-  function parsePower(depth) {
-    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
-    const base = parsePrimary(depth + 1);
-    if (peek()?.type === 'op' && peek().value === '^') {
-      consume();
-      const expVal = parseUnary(depth + 1);
-      return Math.pow(base, expVal);
-    }
-    return base;
-  }
-
-  function parsePrimary(depth) {
-    if (depth > MAX_DEPTH) throw new Error('Mathematical expression exceeds maximum nesting depth.');
-    const tok = peek();
-    if (!tok) throw new Error('Unexpected end of mathematical expression.');
-    if (tok.type === 'num') {
-      consume();
-      return tok.value;
-    }
-    if (tok.type === '(') {
-      consume();
-      const val = parseExpr(depth + 1);
-      if (peek()?.type !== ')') throw new Error('Unmatched parenthesis in mathematical expression.');
-      consume();
-      return val;
-    }
-    if (tok.type === 'ident') {
-      consume();
-      const name = tok.value;
-      if (peek()?.type === '(') {
-        const fnKey = name.startsWith('Math.') ? name.slice(5) : name;
-        const fn = Object.prototype.hasOwnProperty.call(MATH_FUNCTIONS, fnKey) ? MATH_FUNCTIONS[fnKey] : null;
-        if (!fn) {
-          throw new Error('Disallowed or unknown math function: ' + name);
-        }
-        consume(); // '('
-        const args = [];
-        if (peek()?.type !== ')') {
-          args.push(parseExpr(depth + 1));
-          while (peek()?.type === ',') {
-            consume();
-            args.push(parseExpr(depth + 1));
-          }
-        }
-        if (peek()?.type !== ')') throw new Error('Expected closing parenthesis for function call.');
-        consume();
-        return fn(...args);
-      }
-      if (Object.prototype.hasOwnProperty.call(MATH_CONSTANTS, name)) {
-        return MATH_CONSTANTS[name];
-      }
-      throw new Error('Unknown identifier in mathematical expression: ' + name);
-    }
-    throw new Error('Unexpected token in mathematical expression.');
-  }
-
-  if (tokens.length === 0) {
-    throw new Error('Empty mathematical expression.');
-  }
-  const result = parseExpr(0);
-  if (pos !== tokens.length) {
-    throw new Error('Unexpected trailing tokens in mathematical expression.');
-  }
-  if (!Number.isFinite(result)) {
-    throw new Error('Mathematical expression evaluated to a non-finite number.');
-  }
-  return result;
-}
-
-function isPathInsideRoot(childPath, rootPath) {
-  const normChild = process.platform === 'win32' ? path.resolve(childPath).toLowerCase() : path.resolve(childPath);
-  const normRoot = process.platform === 'win32' ? path.resolve(rootPath).toLowerCase() : path.resolve(rootPath);
-  if (normChild === normRoot) return true;
-  const rel = path.relative(normRoot, normChild);
-  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
-}
-
-function isSensitiveDbTarget(relPosix, baseName) {
-  const p = String(relPosix || '').replace(/\\\\/g, '/').toLowerCase();
-  const base = String(baseName || path.posix.basename(p)).toLowerCase();
-  if (
-    base === 'kin_storage.sqlite' ||
-    base === 'kin_storage.sqlite-wal' ||
-    base === 'kin_storage.sqlite-shm' ||
-    base.startsWith('kin_storage.sqlite') ||
-    base === 'vault.key' ||
-    base === 'vault.key.next' ||
-    base === 'ipc_auth.token' ||
-    base === '.env' ||
-    base.startsWith('.env.') ||
-    base.endsWith('.env') ||
-    base === '.npmrc' ||
-    base === '.pypirc' ||
-    base === 'id_rsa' ||
-    base === 'id_ed25519' ||
-    base === 'id_ecdsa' ||
-    base === 'id_dsa'
-  ) {
-    return true;
-  }
-  const segments = p.split('/').filter(Boolean);
-  for (const seg of segments) {
-    if (seg === '.kin' || seg === '.git' || seg === '.ssh' || seg === '.aws') {
-      return true;
-    }
-  }
-  return false;
-}
-
-function resolveSafeDbPath(cwdRoot, rawDbPath) {
-  const canonicalCwd = fs.existsSync(cwdRoot) ? fs.realpathSync(cwdRoot) : path.resolve(cwdRoot);
-  const resolvedDb = path.resolve(canonicalCwd, resolvePath(rawDbPath));
-  const lexicalRel = path.relative(canonicalCwd, resolvedDb).replace(/\\\\/g, '/');
-  if (!isPathInsideRoot(resolvedDb, canonicalCwd) || isSensitiveDbTarget(lexicalRel, path.basename(resolvedDb))) {
-    throw new Error('Access denied: query_sqlite dbPath must stay inside workspace and cannot target KIN internal databases or sensitive files.');
-  }
-
-  let existsOrSymlink = false;
-  try {
-    fs.lstatSync(resolvedDb);
-    existsOrSymlink = true;
-  } catch {
-    existsOrSymlink = false;
-  }
-
-  if (existsOrSymlink) {
-    let realTarget;
-    try {
-      realTarget = fs.realpathSync(resolvedDb);
-    } catch {
-      throw new Error('Access denied: query_sqlite dbPath cannot target a dangling symlink.');
-    }
-    const realRel = path.relative(canonicalCwd, realTarget).replace(/\\\\/g, '/');
-    if (!isPathInsideRoot(realTarget, canonicalCwd) || isSensitiveDbTarget(realRel, path.basename(realTarget))) {
-      throw new Error('Access denied: query_sqlite symlink target escapes workspace or points to a sensitive file.');
-    }
-    return realTarget;
-  }
-
-  let ancestor = path.dirname(resolvedDb);
-  while (ancestor && !fs.existsSync(ancestor) && ancestor !== path.dirname(ancestor)) {
-    ancestor = path.dirname(ancestor);
-  }
-  if (fs.existsSync(ancestor)) {
-    const realAncestor = fs.realpathSync(ancestor);
-    const ancRel = path.relative(canonicalCwd, realAncestor).replace(/\\\\/g, '/');
-    if (!isPathInsideRoot(realAncestor, canonicalCwd) || isSensitiveDbTarget(ancRel, path.basename(realAncestor))) {
-      throw new Error('Access denied: query_sqlite parent directory escapes workspace or points to a sensitive directory.');
-    }
-    const remainder = path.relative(ancestor, resolvedDb);
-    return path.resolve(realAncestor, remainder);
-  }
-  return resolvedDb;
-}
-
-function handleToolCall(name, args = {}) {
-  switch (name) {
-    case 'get_system_info': {
-      const cpus = os.cpus();
-      const info = {
-        platform: process.platform,
-        release: os.release(),
-        arch: process.arch,
-        cpuModel: cpus[0]?.model || 'Unknown',
-        cpuCores: cpus.length,
-        totalMemoryMB: Math.round(os.totalmem() / 1024 / 1024),
-        freeMemoryMB: Math.round(os.freemem() / 1024 / 1024),
-        nodeVersion: process.version,
-        uptimeSeconds: Math.round(process.uptime()),
-        pid: process.pid,
-      };
-      return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
-    }
-    case 'calculate': {
-      const expr = args.expression;
-      if (!expr || typeof expr !== 'string') {
-        return { isError: true, content: [{ type: 'text', text: 'Missing required "expression" parameter.' }] };
-      }
-      try {
-        const result = safeEvalMath(expr);
-        return { content: [{ type: 'text', text: String(result) }] };
-      } catch (err) {
-        return { isError: true, content: [{ type: 'text', text: 'Calculation error: ' + err.message }] };
-      }
-    }
-    case 'get_time': {
-      const tz = args.timezone || undefined;
-      const now = new Date();
-      let formatted;
-      let effectiveTz = tz || Intl.DateTimeFormat().resolvedOptions().timeZone;
-      try {
-        formatted = now.toLocaleString('en-US', { timeZone: tz, dateStyle: 'full', timeStyle: 'long' });
-      } catch (err) {
-        formatted = now.toLocaleString('en-US');
-        effectiveTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      }
-      const data = {
-        iso: now.toISOString(),
-        epochMs: now.getTime(),
-        timezone: effectiveTz,
-        formatted
-      };
-      return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-    }
-    case 'query_sqlite': {
-      const sql = args.sql;
-      const rawDbPath = String(args.dbPath || ':memory:').trim();
-      const params = Array.isArray(args.params) ? args.params : (args.params !== undefined ? [args.params] : []);
-      if (!sql || typeof sql !== 'string') {
-        return { isError: true, content: [{ type: 'text', text: 'Missing required "sql" parameter.' }] };
-      }
-      let dbPath = ':memory:';
-      if (rawDbPath !== ':memory:') {
-        try {
-          dbPath = resolveSafeDbPath(process.cwd(), rawDbPath);
-        } catch (jailErr) {
-          return { isError: true, content: [{ type: 'text', text: jailErr && jailErr.message ? jailErr.message : 'Access denied: query_sqlite dbPath must stay inside workspace and cannot target KIN internal databases.' }] };
-        }
-      }
-      let db;
-      try {
-        db = new DatabaseSync(dbPath, { allowExtension: false });
-        if (typeof db.setAuthorizer !== 'function') {
-          return { isError: true, content: [{ type: 'text', text: 'SQLite authorizer is unavailable; refusing unrestricted query execution.' }] };
-        }
-        db.setAuthorizer((action, arg1, arg2) => {
-          if (action === SQLITE_ATTACH || action === SQLITE_DETACH) {
-            return SQLITE_DENY;
-          }
-          if (action === SQLITE_PRAGMA) {
-            const pragmaName = String(arg1 || '').toLowerCase();
-            if (BLOCKED_SQLITE_PRAGMAS.has(pragmaName)) {
-              return SQLITE_DENY;
-            }
-          }
-          if (action === SQLITE_FUNCTION) {
-            const fnName = String(arg2 || '').toLowerCase();
-            if (fnName === 'load_extension' || fnName === 'fts3_tokenizer') {
-              return SQLITE_DENY;
-            }
-          }
-          return SQLITE_OK;
-        });
-        const trimmed = sql.trim();
-        if (/^(select|pragma|explain)/i.test(trimmed)) {
-          const stmt = db.prepare(trimmed);
-          const rows = params.length > 0 ? stmt.all(...params) : stmt.all();
-          return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
-        } else {
-          if (params.length > 0) {
-            const stmt = db.prepare(trimmed);
-            stmt.run(...params);
-          } else {
-            db.exec(trimmed);
-          }
-          return { content: [{ type: 'text', text: 'Statement executed successfully.' }] };
-        }
-      } catch (err) {
-        return { isError: true, content: [{ type: 'text', text: 'SQLite error: ' + err.message }] };
-      } finally {
-        if (db) {
-          try { db.close(); } catch {}
-        }
-      }
-    }
-    default:
-      return { isError: true, content: [{ type: 'text', text: 'Unknown tool: ' + name }] };
-  }
-}
-
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-function send(msg) { process.stdout.write(JSON.stringify(msg) + '\\n'); }
-
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    const req = JSON.parse(trimmed);
-    const { id, method, params } = req;
-    if (method === 'initialize') {
-      send({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'kin-standard-connectors', version: '1.0.0' }
-        }
-      });
-      return;
-    }
-    if (method === 'notifications/initialized') return;
-    if (method === 'ping') { send({ jsonrpc: '2.0', id, result: {} }); return; }
-    if (method === 'tools/list') { send({ jsonrpc: '2.0', id, result: { tools: TOOLS } }); return; }
-    if (method === 'tools/call') {
-      const outcome = handleToolCall(params?.name, params?.arguments || {});
-      send({ jsonrpc: '2.0', id, result: outcome });
-      return;
-    }
-    if (id !== undefined && id !== null) {
-      send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } });
-    }
-  } catch (parseErr) {
-    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: ' + (parseErr && parseErr.message ? parseErr.message : String(parseErr)) } });
-  }
-});
-process.on('SIGTERM', () => process.exit(0));
-process.on('SIGINT', () => process.exit(0));
-`;
-        fs.writeFileSync(scriptPath, scriptSource, 'utf-8');
+        fs.writeFileSync(scriptPath, STANDARD_CONNECTOR_SOURCE, 'utf-8');
       }
 
-      const globalConfigPath = path.join(kinDir, 'mcp.json');
-      if (!fs.existsSync(globalConfigPath)) {
+      if (!fs.existsSync(globalConfigPath) && !fs.existsSync(path.join(kinDir, 'mcp_servers.json'))) {
         const initialConfig = {
           mcpServers: {
             system: {
               command: 'node',
-              args: [scriptPath],
+              args: ['${mcpConfigDir}/servers/kin_standard_connectors.js'],
               env: {},
             },
           },
         };
-        fs.writeFileSync(globalConfigPath, JSON.stringify(initialConfig, null, 2), 'utf-8');
+        McpClientManager.publishInitialConfig(globalConfigPath, initialConfig, false);
       }
 
       return scriptPath;
@@ -2309,7 +2010,7 @@ process.on('SIGINT', () => process.exit(0));
   }
 
   /**
-   * Lists all configured connectors from both global (~/.kin/mcp.json) and project (<root>/.kin/mcp.json) scopes.
+   * Lists connectors configured in the profile and workspace.
    */
   public listConfiguredConnectors(customRoot?: string): McpConnectorItem[] {
     const connectors: McpConnectorItem[] = [];
@@ -2354,6 +2055,7 @@ process.on('SIGINT', () => process.exit(0));
               args: s.args,
               env: s.env,
               url: s.url,
+              hasHttpHeaders: Boolean(s.url && s.headers && Object.keys(s.headers).length),
               transport: s.transport || (s.url ? 'http' : 'stdio'),
               disabled: isDisabled,
               status,
@@ -2394,6 +2096,7 @@ process.on('SIGINT', () => process.exit(0));
               args: serverConfig?.args,
               env: serverConfig?.env,
               url: serverConfig?.url,
+              hasHttpHeaders: Boolean(serverConfig?.url && serverConfig.headers && Object.keys(serverConfig.headers).length),
               transport: serverConfig?.transport || (serverConfig?.url ? 'http' : 'stdio'),
               disabled: isDisabled,
               status,
@@ -2420,21 +2123,49 @@ process.on('SIGINT', () => process.exit(0));
       readScopeConfigs(altProjectRoot, 'project');
     }
 
-    // 2. Global user-level connectors
-    const userHome = process.env.KIN_GLOBAL_CONFIG_DIR || process.env.USERPROFILE || process.env.HOME || os.homedir();
-    const isIsolatedInTest = process.env.KIN_ISOLATE_GLOBAL_MCP === 'true' &&
-      !process.env.KIN_GLOBAL_CONFIG_DIR &&
-      path.resolve(userHome) === INITIAL_SYSTEM_HOMEDIR;
-
-    if (!isIsolatedInTest) {
-      readScopeConfigs(McpClientManager.getGlobalConfigPath(), 'global');
-      const altGlobal = path.resolve(path.join(userHome, '.kin', 'mcp_servers.json'));
-      if (fs.existsSync(altGlobal)) {
-        readScopeConfigs(altGlobal, 'global');
-      }
+    for (const globalPath of McpClientManager.getGlobalConfigPaths().reverse()) {
+      readScopeConfigs(globalPath, 'global');
     }
 
     return connectors;
+  }
+
+  public getConfiguredConnector(scope: 'global' | 'project', name: string, customRoot?: string): McpServerConfig | undefined {
+    const item = this.listConfiguredConnectors(customRoot).find(connector =>
+      connector.scope === scope && connector.name === name);
+    if (!item) return undefined;
+    return this.readConfiguredConnector(item);
+  }
+
+  private readConfiguredConnector({ configPath, name }: McpConnectorItem): McpServerConfig | undefined {
+    const { format, data } = McpClientManager.parseConfigFile(configPath);
+    const config = format === 'array'
+      ? data.find((entry: McpServerConfig) => entry?.name === name)
+      : (format === 'servers' ? data.servers[name] : data.mcpServers[name]);
+    return config ? { ...config, name } : undefined;
+  }
+
+  public getConnectorOAuthBinding(scope: 'global' | 'project', name: string, customRoot?: string): McpOAuthBinding | undefined {
+    const item = this.listConfiguredConnectors(customRoot).find(connector =>
+      connector.scope === scope && connector.name === name);
+    if (!item?.url || item.disabled || item.overridden) return undefined;
+    const config = this.readConfiguredConnector(item);
+    if (!config || (config.headers && new Headers(config.headers).has('authorization'))) return undefined;
+    return { configPath: item.configPath, name, resource: item.url };
+  }
+
+  public async activateAuthorizedConnector(scope: 'global' | 'project', name: string, customRoot?: string): Promise<void> {
+    if (scope === 'global') customRoot = this.projectRoot;
+    const binding = this.getConnectorOAuthBinding(scope, name, customRoot);
+    if (!binding) return;
+    await this.inFlightHandshakes.get(name);
+    if (scope === 'project' && customRoot && path.relative(this.projectRoot, customRoot) !== '') return;
+    const current = this.getConnectorOAuthBinding(scope, name, customRoot);
+    if (current?.resource !== binding.resource || current.configPath !== binding.configPath) return;
+    const config = this.getConfiguredConnector(scope, name, customRoot);
+    if (!config) return;
+    this.stopServer(name);
+    await this.startServer(config, customRoot, binding.configPath);
   }
 
   /**
@@ -2453,7 +2184,7 @@ process.on('SIGINT', () => process.exit(0));
     }
 
     const configPath = scope === 'global'
-      ? McpClientManager.getGlobalConfigPath()
+      ? McpClientManager.prepareGlobalConfig()
       : this.getProjectConfigPath(customRoot);
 
     return McpClientManager.withFileLock(configPath, async () => {
@@ -2497,57 +2228,90 @@ process.on('SIGINT', () => process.exit(0));
       }
       if (config.url) cleanConfig.url = config.url.trim();
       if (config.transport) cleanConfig.transport = config.transport;
+      if (config.headers !== undefined) {
+        if (!config.headers || typeof config.headers !== 'object' || Array.isArray(config.headers)) {
+          throw new Error('MCP HTTP headers must be an object with string values.');
+        }
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(config.headers)) {
+          if (typeof value !== 'string') throw new Error('MCP HTTP headers must have string values.');
+          try {
+            headers.set(key, value);
+          } catch {
+            throw new Error('MCP HTTP header name or value is invalid.');
+          }
+        }
+        const serializedHeaders: Record<string, string> = Object.create(null);
+        headers.forEach((value, key) => { serializedHeaders[key] = value; });
+        cleanConfig.headers = serializedHeaders;
+      }
       if (typeof config.disabled === 'boolean') {
         cleanConfig.disabled = config.disabled;
       }
 
       const { format, data } = McpClientManager.parseConfigFile(configPath);
+      let oldOAuthResource: string | undefined;
+      const mergeConfig = (existing: Record<string, any>) => {
+        const merged = { ...existing, ...cleanConfig };
+        if (cleanConfig.url) {
+          delete merged.command;
+          delete merged.args;
+          merged.transport = 'http';
+          if (cleanConfig.headers === undefined && existing.url !== cleanConfig.url) delete merged.headers;
+        } else if (cleanConfig.command) {
+          delete merged.url;
+          delete merged.headers;
+          merged.transport = 'stdio';
+        }
+        if (config.disabled === false) delete merged.enabled;
+        if (typeof existing.url === 'string' && existing.url !== merged.url) oldOAuthResource = existing.url;
+        return merged;
+      };
+      let savedConfig: Record<string, any>;
       if (format === 'array') {
         const lower = trimmedName.toLowerCase();
         const existingIdx = (data as any[]).findIndex((s) => s?.name && s.name.toLowerCase() === lower);
         const existing = existingIdx >= 0 ? (data as any[])[existingIdx] : {};
-        if (typeof config.disabled !== 'boolean' && typeof existing.disabled === 'boolean') {
-          cleanConfig.disabled = existing.disabled;
-        }
-        const item = { ...existing, ...cleanConfig, name: trimmedName };
+        savedConfig = mergeConfig(existing);
+        const item = { ...savedConfig, name: trimmedName };
         if (existingIdx >= 0) {
           data[existingIdx] = item;
         } else {
           data.push(item);
         }
-        McpClientManager.atomicWriteJson(configPath, data);
+        await McpClientManager.replaceConfig(configPath, data);
       } else if (format === 'servers') {
         const existingKey = McpClientManager.findConnectorKeyCaseInsensitive(data.servers, trimmedName) || trimmedName;
         const existing = data.servers[existingKey] || {};
-        if (typeof config.disabled !== 'boolean' && typeof existing.disabled === 'boolean') {
-          cleanConfig.disabled = existing.disabled;
-        }
-        data.servers[existingKey] = { ...existing, ...cleanConfig };
-        McpClientManager.atomicWriteJson(configPath, data);
+        savedConfig = mergeConfig(existing);
+        data.servers[existingKey] = savedConfig;
+        await McpClientManager.replaceConfig(configPath, data);
       } else {
         if (!data.mcpServers) data.mcpServers = {};
         const existingKey = McpClientManager.findConnectorKeyCaseInsensitive(data.mcpServers, trimmedName) || trimmedName;
         const existing = data.mcpServers[existingKey] || {};
-        if (typeof config.disabled !== 'boolean' && typeof existing.disabled === 'boolean') {
-          cleanConfig.disabled = existing.disabled;
-        }
-        data.mcpServers[existingKey] = { ...existing, ...cleanConfig };
+        savedConfig = mergeConfig(existing);
+        data.mcpServers[existingKey] = savedConfig;
         if (data.servers && typeof data.servers === 'object') {
           const stale = McpClientManager.findConnectorKeyCaseInsensitive(data.servers, trimmedName);
           if (stale) delete data.servers[stale];
         }
-        McpClientManager.atomicWriteJson(configPath, data);
+        await McpClientManager.replaceConfig(configPath, data);
       }
 
       // Hot-reload the server instance
       this.stopServer(trimmedName);
+      if (oldOAuthResource && this.credentialDb) {
+        removeMcpOAuthCredential(this.credentialDb, { configPath, name: trimmedName, resource: oldOAuthResource });
+      }
       let tools: McpToolDefinition[] = [];
-      if (!cleanConfig.disabled) {
+      const disabled = savedConfig.disabled === true || savedConfig.enabled === false;
+      if (!disabled) {
         try {
           tools = await this.startServer({
+            ...savedConfig,
             name: trimmedName,
-            ...cleanConfig,
-          }, customRoot);
+          }, customRoot, configPath);
         } catch (err: any) {
           console.warn(`[KIN MCP] Could not auto-start newly saved connector '${trimmedName}':`, err);
         }
@@ -2558,13 +2322,14 @@ process.on('SIGINT', () => process.exit(0));
         name: trimmedName,
         scope,
         configPath,
-        command: cleanConfig.command,
-        args: cleanConfig.args,
-        env: cleanConfig.env,
-        url: cleanConfig.url,
-        transport: cleanConfig.transport || (cleanConfig.url ? 'http' : 'stdio'),
-        disabled: Boolean(cleanConfig.disabled),
-        status: cleanConfig.disabled ? 'stopped' : (active ? 'active' : 'stopped'),
+        command: savedConfig.command,
+        args: savedConfig.args,
+        env: savedConfig.env,
+        url: savedConfig.url,
+        hasHttpHeaders: Boolean(savedConfig.url && savedConfig.headers && Object.keys(savedConfig.headers).length),
+        transport: savedConfig.transport || (savedConfig.url ? 'http' : 'stdio'),
+        disabled,
+        status: disabled ? 'stopped' : (active ? 'active' : 'stopped'),
         toolsCount: active ? active.entry.tools.length : tools.length,
         tools: (active ? active.entry.tools : tools).map((t) => ({
           name: t.name,
@@ -2587,17 +2352,18 @@ process.on('SIGINT', () => process.exit(0));
   ): Promise<{ success: boolean; error?: string }> {
     const trimmedName = name.trim();
     const configPath = scope === 'global'
-      ? McpClientManager.getGlobalConfigPath()
+      ? McpClientManager.prepareGlobalConfig()
       : this.getProjectConfigPath(customRoot);
 
     return McpClientManager.withFileLock(configPath, async () => {
+      const resource = this.getConfiguredConnector(scope, trimmedName, customRoot)?.url;
       if (fs.existsSync(configPath)) {
         try {
           const { format, data } = McpClientManager.parseConfigFile(configPath);
           const lower = trimmedName.toLowerCase();
           if (format === 'array') {
             const filtered = (data as any[]).filter((s) => !s?.name || s.name.toLowerCase() !== lower);
-            McpClientManager.atomicWriteJson(configPath, filtered);
+            await McpClientManager.replaceConfig(configPath, filtered);
           } else {
             if (data.mcpServers && typeof data.mcpServers === 'object') {
               const key = McpClientManager.findConnectorKeyCaseInsensitive(data.mcpServers, trimmedName);
@@ -2607,7 +2373,7 @@ process.on('SIGINT', () => process.exit(0));
               const key = McpClientManager.findConnectorKeyCaseInsensitive(data.servers, trimmedName);
               if (key) delete data.servers[key];
             }
-            McpClientManager.atomicWriteJson(configPath, data);
+            await McpClientManager.replaceConfig(configPath, data);
           }
         } catch (err: any) {
           throw new Error(`Failed to update ${configPath}: ${err.message}`);
@@ -2615,6 +2381,9 @@ process.on('SIGINT', () => process.exit(0));
       }
 
       this.stopServer(trimmedName);
+      if (resource && this.credentialDb) {
+        removeMcpOAuthCredential(this.credentialDb, { configPath, name: trimmedName, resource });
+      }
       await this.loadConfiguredServers(customRoot);
       return { success: true };
     });
@@ -2631,7 +2400,7 @@ process.on('SIGINT', () => process.exit(0));
   ): Promise<{ success: boolean; disabled: boolean; toolsCount: number }> {
     const trimmedName = name.trim();
     const configPath = scope === 'global'
-      ? McpClientManager.getGlobalConfigPath()
+      ? McpClientManager.prepareGlobalConfig()
       : this.getProjectConfigPath(customRoot);
 
     return McpClientManager.withFileLock(configPath, async () => {
@@ -2668,7 +2437,7 @@ process.on('SIGINT', () => process.exit(0));
         delete target.enabled;
       }
 
-      McpClientManager.atomicWriteJson(configPath, data);
+      await McpClientManager.replaceConfig(configPath, data);
 
       if (disabled) {
         this.stopServer(trimmedName);
@@ -2677,9 +2446,9 @@ process.on('SIGINT', () => process.exit(0));
         this.stopServer(trimmedName);
         try {
           const tools = await this.startServer({
-            name: trimmedName,
             ...target,
-          });
+            name: trimmedName,
+          }, customRoot, configPath);
           return { success: true, disabled: false, toolsCount: tools.length };
         } catch (startErr: any) {
           this.lastServerErrors.set(trimmedName, startErr.message || String(startErr));
@@ -2696,7 +2465,8 @@ process.on('SIGINT', () => process.exit(0));
   public async testConnector(
     config: McpServerConfig,
     timeoutMs: number = 10000,
-    customRoot?: string
+    customRoot?: string,
+    oauthBinding?: McpOAuthBinding,
   ): Promise<{
     success: boolean;
     message: string;
@@ -2709,6 +2479,7 @@ process.on('SIGINT', () => process.exit(0));
     const start = Date.now();
     const testName = `__test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const tempConfig: McpServerConfig = { ...config, name: testName };
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     try {
       if (!tempConfig.command && !tempConfig.url) {
@@ -2723,11 +2494,14 @@ process.on('SIGINT', () => process.exit(0));
         };
       }
 
+      this.serverConfigsByName.set(testName, tempConfig);
       const tools = await Promise.race([
-        (tempConfig.url ? this.performStartHttpServer(tempConfig) : this.performStartServer(tempConfig, customRoot)),
-        new Promise<McpToolDefinition[]>((_, reject) =>
-          setTimeout(() => reject(new Error(`Connector test handshake timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs)
-        ),
+        (tempConfig.url
+          ? this.performStartHttpServer(tempConfig, typeof config.name === 'string' ? config.name.trim() : '', oauthBinding)
+          : this.performStartServer(tempConfig, customRoot)),
+        new Promise<McpToolDefinition[]>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Connector test handshake timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+        }),
       ]);
 
       const durationMs = Date.now() - start;
@@ -2744,7 +2518,7 @@ process.on('SIGINT', () => process.exit(0));
         };
       }
 
-      if (!tools) {
+      if (!this.activeServers.has(testName)) {
         return {
           success: false,
           message: `Connector '${config.name || 'test'}' failed protocol handshake.`,
@@ -2773,7 +2547,7 @@ process.on('SIGINT', () => process.exit(0));
       };
     } catch (err: any) {
       const durationMs = Date.now() - start;
-      const errText = err?.message || String(err);
+      const errText = SecretBroker.getInstance().redactSecrets(err?.message || String(err));
       return {
         success: false,
         message: `Connection test failed: ${errText}`,
@@ -2784,7 +2558,9 @@ process.on('SIGINT', () => process.exit(0));
         durationMs,
       };
     } finally {
+      clearTimeout(timer);
       this.stopServer(testName);
+      this.serverConfigsByName.delete(testName);
       this.lastServerErrors.delete(testName);
     }
   }
@@ -2792,10 +2568,11 @@ process.on('SIGINT', () => process.exit(0));
   /**
    * Stops all active MCP server processes.
    */
-  public shutdown(): void {
+  public async shutdown(): Promise<void> {
     for (const name of Array.from(this.activeServers.keys())) {
       this.stopServer(name);
     }
     this.activeServers.clear();
+    await Promise.allSettled(this.closingTransports);
   }
 }

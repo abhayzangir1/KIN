@@ -29,7 +29,6 @@ export const AddAgentModal: React.FC = () => {
     hireAgent,
     availableModels,
     ollamaStatus,
-    credentials,
     addCustomModel,
     openAddProviderModal,
     addToast,
@@ -81,7 +80,7 @@ export const AddAgentModal: React.FC = () => {
   // Verified/configured models for the modal browser
   const verifiedModels = useMemo(() => {
     return availableModels.filter((m) => {
-      if (m.configured === false || m.validated === false) return false;
+      if (m.configured === false || (!m.isCustom && m.validated === false)) return false;
       if (m.provider === 'ollama' && !ollamaStatus.online && (!ollamaStatus.models || ollamaStatus.models.length === 0)) {
         return false;
       }
@@ -168,7 +167,7 @@ export const AddAgentModal: React.FC = () => {
 
   // Available project agents with ready models not already in this channel
   const availableToAssign = unassignedAgents.filter(
-    (ag) => isAgentAvailable(ag, ollamaStatus, credentials, availableModels)
+    (ag) => isAgentAvailable(ag, ollamaStatus)
   );
 
   const handleAssign = async (e: React.FormEvent) => {
@@ -293,7 +292,7 @@ export const AddAgentModal: React.FC = () => {
                 <div className="p-3 rounded bg-kin-card/50 border border-kin-border text-kin-muted italic text-center space-y-1">
                   <div>
                     {unassignedAgents.length > 0
-                      ? 'Unassigned agents exist in this project, but their assigned models are currently offline or missing API credentials.'
+                      ? 'The unassigned agents have no available model. Check their model selection, credentials, and egress settings.'
                       : `All agents in this project are already members of #${activeChannel?.name || 'this channel'}.`}
                   </div>
                   {unassignedAgents.length > 0 && (

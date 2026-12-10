@@ -106,8 +106,14 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
   runtime.setMemoryLimit(maxMemoryBytes);
   runtime.setMaxStackSize(1024 * 1024);
 
-  const deadline = Date.now() + timeoutMs;
-  runtime.setInterruptHandler(() => Date.now() > deadline);
+  const deadline = performance.now() + timeoutMs;
+  const hasExpired = () => performance.now() >= deadline;
+  const timeoutResult = (): QuickJSRunResult => ({
+    success: false,
+    logs,
+    error: `Execution timed out after ${timeoutMs}ms in QuickJS sandbox`,
+  });
+  runtime.setInterruptHandler(hasExpired);
 
   const ctx = runtime.newContext();
   const pendingPromises: Array<Promise<void>> = [];
@@ -386,6 +392,10 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
 
     const evalRes = ctx.evalCode(bootstrap, 'kin-sandbox.js');
     if (evalRes.error) {
+      if (hasExpired()) {
+        evalRes.error.dispose();
+        return timeoutResult();
+      }
       const errObj = ctx.dump(evalRes.error);
       evalRes.error.dispose();
       return {
@@ -397,8 +407,12 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
     evalRes.value.dispose();
 
     // Pump microtasks and pending host PTC tool calls until completion or deadline
-    while (true) {
+    while (!hasExpired()) {
       const jobRes = runtime.executePendingJobs();
+      if (hasExpired()) {
+        jobRes.error?.dispose();
+        return timeoutResult();
+      }
       if (jobRes.error) {
         const errObj = ctx.dump(jobRes.error);
         jobRes.error.dispose();
@@ -410,10 +424,6 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
       doneHandle.dispose();
       if (isDone) break;
 
-      if (Date.now() > deadline) {
-        return { success: false, logs, error: `Execution timed out after ${timeoutMs}ms in QuickJS sandbox` };
-      }
-
       if (pendingPromises.length > 0) {
         const current = pendingPromises.splice(0, pendingPromises.length);
         await Promise.race([
@@ -424,6 +434,7 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
         await new Promise((r) => setTimeout(r, 5));
       }
     }
+    if (hasExpired()) return timeoutResult();
 
     const okHandle = ctx.getProp(ctx.global, '__kin_ok');
     const ok = Boolean(ctx.dump(okHandle));
@@ -433,18 +444,16 @@ export async function runInQuickJS(options: QuickJSRunOptions): Promise<QuickJSR
       const errHandle = ctx.getProp(ctx.global, '__kin_error');
       const rawErrMsg = String(ctx.dump(errHandle) || 'Unknown sandbox error');
       errHandle.dispose();
-      const errMsg = rawErrMsg === 'interrupted' || Date.now() >= deadline
-        ? `Execution timed out after ${timeoutMs}ms`
-        : rawErrMsg;
-      return { success: false, logs, error: errMsg };
+      return hasExpired() ? timeoutResult() : { success: false, logs, error: rawErrMsg };
     }
 
     const resHandle = ctx.getProp(ctx.global, '__kin_result');
     const output = ctx.dump(resHandle);
     resHandle.dispose();
 
-    return { success: true, output, logs };
+    return hasExpired() ? timeoutResult() : { success: true, output, logs };
   } catch (err: any) {
+    if (hasExpired()) return timeoutResult();
     return {
       success: false,
       logs,
@@ -523,9 +532,9 @@ function resolveWorkerScriptPath(): string | null {
     return null;
   }
 
-  const baseDir =
-    typeof import.meta !== 'undefined' && (import.meta as any)?.url
-      ? path.dirname(fileURLToPath((import.meta as any).url))
+  const moduleUrl = import.meta.url;
+  const baseDir = moduleUrl
+      ? path.dirname(fileURLToPath(moduleUrl))
       : typeof __dirname !== 'undefined'
       ? __dirname
       : process.cwd();

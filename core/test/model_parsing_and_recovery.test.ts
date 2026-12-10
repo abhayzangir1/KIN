@@ -144,14 +144,36 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
 
       await expect(invocationPromise).rejects.toMatchObject({ name: 'AbortError' });
     });
+
+    it.each(['openai', 'anthropic', 'ollama'])('stops emitting buffered %s records when the first token cancels', async provider => {
+      const controller = new AbortController();
+      const frames = ['first', 'second'].map(text => {
+        if (provider === 'ollama') return JSON.stringify({ message: { content: text }, done: false }) + '\n';
+        const delta = provider === 'anthropic'
+          ? { type: 'content_block_delta', delta: { type: 'text_delta', text } }
+          : { choices: [{ delta: { content: text } }] };
+        return `data: ${JSON.stringify(delta)}\n\n`;
+      }).join('');
+      const upstream = vi.fn(async (url: string) => {
+        if (url.endsWith('/api/tags')) return Response.json({ models: [{ name: 'fixture:latest' }] });
+        return new Response(frames);
+      });
+      vi.stubGlobal('fetch', upstream);
+      const gateway = new ModelGateway({ openaiApiKey: 'sk-test', anthropicApiKey: 'sk-test', egressConsentResolver: allowEgress });
+      const onToken = vi.fn(() => controller.abort());
+
+      await expect(gateway.invokeModel({
+        modelId: `${provider}/fixture`, messages: [{ role: 'user', content: 'Synthetic streaming fixture' }],
+        onToken, signal: controller.signal,
+      })).rejects.toMatchObject({ name: 'AbortError' });
+      expect(onToken.mock.calls).toEqual([['first']]);
+    });
   });
 
   describe('Model Failover with switchedModelId', () => {
     it('falls back to secondary model and sets switchedModelId upon primary error', async () => {
-      let callCount = 0;
       const mockFetch = vi.fn().mockImplementation((url: string) => {
-        callCount++;
-        if (callCount === 1) {
+        if (url === 'https://api.openai.com/v1/chat/completions') {
           // Primary cloud call fails
           return Promise.resolve({
             ok: false,
@@ -159,32 +181,23 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
             text: async () => 'Rate limit exceeded',
           });
         }
+        if (url === 'http://127.0.0.1:11434/api/tags') {
+          return Promise.resolve(Response.json({ models: [{ name: 'llama3:latest' }] }));
+        }
+        expect(url).toBe('http://127.0.0.1:11434/api/chat');
         // Fallback Ollama call succeeds
-        return Promise.resolve({
-          ok: true,
-          body: {
-            getReader: () => {
-              const encoder = new TextEncoder();
-              let readDone = false;
-              return {
-                read: async () => {
-                  if (readDone) return { done: true, value: undefined };
-                  readDone = true;
-                  return {
-                    done: false,
-                    value: encoder.encode(
-                      JSON.stringify({ message: { content: 'Fallback answer from Ollama' } }) + '\n'
-                    ),
-                  };
-                },
-              };
-            },
-          },
-        });
+        return Promise.resolve(new Response([
+          JSON.stringify({ message: { content: 'Fallback answer from Ollama' }, done: false }),
+          JSON.stringify({ done: true, prompt_eval_count: 8, eval_count: 5 }),
+        ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } }));
       });
       vi.stubGlobal('fetch', mockFetch);
 
-      const gateway = new ModelGateway({ openaiApiKey: 'sk-test', egressConsentResolver: allowEgress });
+      const gateway = new ModelGateway({
+        ollamaHost: 'http://127.0.0.1:11434',
+        openaiApiKey: 'sk-test',
+        egressConsentResolver: allowEgress,
+      });
       const result = await gateway.invokeModel({
         modelId: 'openai/gpt-4o',
         fallbackModelId: 'ollama/llama3',
@@ -193,6 +206,7 @@ describe('Model Gateway: Parsing, Provider Routing, and Failover Recovery', () =
 
       expect(result.isError).toBeFalsy();
       expect(result.content).toBe('Fallback answer from Ollama');
+      expect(result.tokensUsed).toEqual({ promptTokens: 8, completionTokens: 5, totalTokens: 13 });
       expect(result.switchedModelId).toBe('ollama/llama3');
     });
   });

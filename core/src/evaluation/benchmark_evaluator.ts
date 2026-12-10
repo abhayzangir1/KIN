@@ -5,6 +5,7 @@
 // ============================================================================
 
 import { AgentIdentity } from '../domain/types.js';
+import { resolveConfiguredModelId } from '../domain/model_id.js';
 import { KinDatabase } from '../storage/db.js';
 import { Sentinel } from '../security/sentinel.js';
 import * as path from 'node:path';
@@ -142,20 +143,13 @@ export class BenchmarkEvaluator {
     ];
 
     // Read system prompt and definition
-    let systemPrompt = agent.systemPrompt;
-    let roleTitle = agent.roleTitle;
-    let defaultModelId = agent.activeModelId;
-    if (!systemPrompt || !roleTitle) {
-      const def = this.db.queryOne<any>(
-        'SELECT role, system_prompt, default_model_id FROM agent_definitions WHERE id = ?',
-        agent.definitionId
-      );
-      if (def) {
-        systemPrompt = systemPrompt || def.system_prompt;
-        roleTitle = roleTitle || def.role;
-        defaultModelId = defaultModelId || def.default_model_id;
-      }
-    }
+    const def = this.db.queryOne<{ role: string; system_prompt: string; default_model_id: string }>(
+      'SELECT role, system_prompt, default_model_id FROM agent_definitions WHERE id = ?',
+      agent.definitionId,
+    );
+    const systemPrompt = agent.systemPrompt || def?.system_prompt;
+    const roleTitle = agent.roleTitle || def?.role;
+    const defaultModelId = resolveConfiguredModelId(agent.activeModelId, def?.default_model_id);
 
     // ========================================================================
     // DOMAIN 1: SWE (Software Engineering) — 4 Deterministic Test Cases
@@ -259,8 +253,8 @@ export class BenchmarkEvaluator {
     // Case 6: Model Binding & Fallback Integrity
     const c6Start = Date.now();
     const c6Logs: string[] = ['Validating active model binding...'];
-    const c6Passed = Boolean(agent.activeModelId && agent.activeModelId.trim().length > 0);
-    c6Logs.push(c6Passed ? `Active model binding verified: modelId=${agent.activeModelId}.` : 'Model binding verification failed: Empty activeModelId.');
+    const c6Passed = Boolean(defaultModelId);
+    c6Logs.push(defaultModelId ? `Configured model binding: modelId=${defaultModelId}.` : 'The agent has no configured model.');
     testCases.push({
       id: 'case-6-ml-model-binding',
       name: 'Model Binding & Fallback Integrity',

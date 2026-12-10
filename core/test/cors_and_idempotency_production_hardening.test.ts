@@ -52,6 +52,7 @@ describe('CORS Clobbering Fix & Project Creation Idempotency', () => {
         }
       );
       req.on('error', reject);
+      req.setTimeout(3000, () => req.destroy(new Error(`Timed out waiting for ${method} ${u.pathname}`)));
       if (body) {
         req.write(JSON.stringify(body));
       }
@@ -92,6 +93,26 @@ describe('CORS Clobbering Fix & Project Creation Idempotency', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers['access-control-allow-origin']).toBe('null');
+  });
+
+  it('exchanges header authentication for one origin-bound event stream connection', async () => {
+    const token = server.getIpcAuthToken();
+    expect((await makeRequest('POST', '/api/events/ticket')).status).toBe(401);
+    expect((await makeRequest('GET', `/api/events?token=${token}`)).status).toBe(401);
+    expect((await makeRequest('OPTIONS', '/api/events/ticket', { Origin: 'http://localhost:65432' })).status).toBe(403);
+
+    const issued = await makeRequest('POST', '/api/events/ticket', { Origin: baseUrl, 'X-IPC-Token': token });
+    expect(issued.status).toBe(201);
+    expect(issued.headers['cache-control']).toBe('no-store');
+    expect(issued.data.ticket).toMatch(/^[\w-]{43}$/);
+    const stream = `/api/events?ticket=${issued.data.ticket}`;
+    expect((await makeRequest('GET', stream, { Origin: 'http://tauri.localhost' })).status).toBe(401);
+
+    const connected = await fetch(`${baseUrl}${stream}`);
+    expect(connected.status).toBe(200);
+    expect(connected.headers.get('content-type')).toContain('text/event-stream');
+    await connected.body?.cancel();
+    expect((await makeRequest('GET', stream)).status).toBe(401);
   });
 
   it('4. Project creation idempotency: repeated POST with same name returns 200 and existing project', async () => {

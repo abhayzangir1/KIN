@@ -156,13 +156,13 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     expect(csvHtml).toContain('alpha');
     expect(csvHtml).toContain('98');
 
-    // HTML sandbox preview (must have sandbox="allow-scripts" and NOT allow-same-origin)
+    // Static HTML previews get an iframe without any sandbox permissions.
     setSsrStoreState(useKinStore, {
       previewFile: { filename: 'report.html', content: '<h1>Report</h1>' },
     });
     const htmlSandbox = renderToStaticMarkup(React.createElement(FilePreviewModal));
-    expect(htmlSandbox).toContain('sandbox="allow-scripts"');
-    expect(htmlSandbox).not.toContain('allow-same-origin');
+    expect(htmlSandbox).toContain('sandbox=""');
+    expect(htmlSandbox).toContain('Static HTML only');
 
     // PDF, Office, Archive, Code
     setSsrStoreState(useKinStore, {

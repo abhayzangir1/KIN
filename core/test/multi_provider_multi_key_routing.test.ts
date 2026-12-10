@@ -6,12 +6,61 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as http from 'node:http';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 
 describe('KIN Multi-Key & Multi-Provider Architecture Test Suite', { timeout: 30000 }, () => {
   let tempDir: string;
   let tempDbPath: string;
   let server: CoreServer;
   let port: number;
+
+  it.each([
+    { provider: 'anthropic', suffix: 'messages', keyHeader: 'x-api-key', keyValue: 'fixture-key' },
+    { provider: 'gemini', suffix: 'chat/completions', keyHeader: 'authorization', keyValue: 'Bearer fixture-key' },
+  ])('uses the configured $provider endpoint for discovery, verification, and inference', async ({ provider, suffix, keyHeader, keyValue }) => {
+    const seen: string[] = [];
+    const credentials: Array<string | string[] | undefined> = [];
+    const fixture = http.createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      credentials.push(req.headers[keyHeader]);
+      const alternate = req.url === '/temporary/v1/models';
+      const probe = req.url === '/proxy/v1/models' || alternate;
+      const invoke = req.url === `/proxy/v1/${suffix}`;
+      const expectedKey = alternate ? keyValue.replace('fixture-key', 'temporary-key') : keyValue;
+      if ((!probe && !invoke) || req.headers[keyHeader] !== expectedKey
+          || (provider === 'anthropic' && req.headers['anthropic-version'] !== '2023-06-01')) {
+        res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Unexpected request' }));
+        return;
+      }
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (probe) res.end(JSON.stringify({ data: [{ id: 'fixture-model' }] }));
+      else if (provider === 'anthropic') res.end(JSON.stringify({ content: [{ type: 'text', text: 'Fixture reply' }] }));
+      else res.end(JSON.stringify({ choices: [{ message: { content: 'Fixture reply' } }] }));
+    });
+    await once(fixture.listen(0, '127.0.0.1'), 'listening');
+    try {
+      const gateway = new ModelGateway();
+      const baseUrl = `http://127.0.0.1:${(fixture.address() as AddressInfo).port}/proxy/v1/${suffix}`;
+      gateway.registerCustomProvider(provider, baseUrl, 'fixture-key');
+      const modelId = `${provider}/fixture-model`;
+      const models = [{ id: modelId, validated: true }];
+      const temporaryBase = baseUrl.replace('/proxy/', '/temporary/');
+      expect(await gateway.verifyProviderConnection(provider, undefined, temporaryBase)).toMatchObject({ working: false });
+      expect(await gateway.verifyProviderConnection(provider, 'temporary-key', temporaryBase)).toMatchObject({ working: true });
+      expect(gateway.getProviderReadiness(provider)).toMatchObject({ validated: false });
+      expect(await gateway.fetchProviderModels(provider)).toMatchObject(models);
+      expect(await gateway.verifyProviderConnection(provider)).toMatchObject({ valid: true, working: true, models });
+      expect(await gateway.verifyProviderConnection(provider, 'fixture-key', baseUrl)).toMatchObject({ working: true });
+      expect(await gateway.invoke({ modelId, messages: [{ role: 'user', content: 'Fixture request' }] })).toMatchObject({ content: 'Fixture reply' });
+      expect(seen).toEqual(['GET /temporary/v1/models', 'GET /temporary/v1/models', 'GET /proxy/v1/models',
+        'GET /proxy/v1/models', 'GET /proxy/v1/models', `POST /proxy/v1/${suffix}`]);
+      expect(credentials).toEqual([undefined, keyValue.replace('fixture-key', 'temporary-key'), keyValue, keyValue, keyValue, keyValue]);
+    } finally {
+      await once(fixture.close(), 'close');
+    }
+  });
 
   beforeAll(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-multi-provider-test-'));
@@ -129,8 +178,8 @@ describe('KIN Multi-Key & Multi-Provider Architecture Test Suite', { timeout: 30
         gateway.setAllKeysResolver((p) => {
           if (p === 'openai') {
             return [
-              { id: 'cred-1', key: 'key-primary-429', keyAlias: 'Primary Key' },
-              { id: 'cred-2', key: 'key-backup-success', keyAlias: 'Secondary Backup Key' },
+              { id: 'cred-1', key: 'key-primary-429', keyAlias: 'Primary Key', baseUrl: customUrl },
+              { id: 'cred-2', key: 'key-backup-success', keyAlias: 'Secondary Backup Key', baseUrl: customUrl },
             ];
           }
           return [];
@@ -215,9 +264,9 @@ describe('KIN Multi-Key & Multi-Provider Architecture Test Suite', { timeout: 30
     });
 
     it('terminates cleanly when all available keys are rate limited without infinite ping-pong', async () => {
-      let attemptCount = 0;
+      const attemptedKeys: string[] = [];
       const mockServer = http.createServer((req, res) => {
-        attemptCount++;
+        attemptedKeys.push(req.headers.authorization ?? '');
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'All keys exhausted rate limit' } }));
       });
@@ -226,11 +275,13 @@ describe('KIN Multi-Key & Multi-Provider Architecture Test Suite', { timeout: 30
 
       try {
         const gateway = new ModelGateway();
-        gateway.registerCustomProvider('vllm', `http://127.0.0.1:${srvPort}/v1`);
+        const baseUrl = `http://127.0.0.1:${srvPort}/v1`;
+        gateway.registerCustomProvider('vllm', baseUrl);
         gateway.setApiKeyResolver(() => 'key-1');
         gateway.setAllKeysResolver(() => [
-          { id: 'k1', key: 'key-1' },
-          { id: 'k2', key: 'key-2' },
+          { id: 'k1', key: 'key-1', baseUrl },
+          { id: 'k3', key: 'unbound-key' },
+          { id: 'k2', key: 'key-2', baseUrl },
         ]);
 
         const result = await gateway.invoke({
@@ -240,7 +291,7 @@ describe('KIN Multi-Key & Multi-Provider Architecture Test Suite', { timeout: 30
 
         expect(result.isError).toBe(true);
         expect(result.content).toMatch(/Rate Limit/i);
-        expect(attemptCount).toBe(4);
+        expect(attemptedKeys).toEqual(['Bearer key-1', 'Bearer key-2', 'Bearer key-2', 'Bearer key-2']);
       } finally {
         mockServer.close();
       }

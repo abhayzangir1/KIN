@@ -1,22 +1,21 @@
 # KIN Project Status & Verification Audit
 
-**Updated:** 2026-11-29  
-**Scope:** Source-level inventory and live runtime verification report of this repository.
+**Release status:** Production acceptance remains open. The current requirements include native desktop parity on Windows, macOS, GNOME Wayland, KDE Plasma Wayland, and X11.
 
 ---
 
 ## 🏗️ Architecture & Component Inventory
 
-KIN is organized into three production workspaces backed by 36 authoritative SQLite tables (34 base tables + 2 FTS5 virtual tables):
+KIN has a TypeScript core, a web interface, and a Rust desktop shell. The core schema declares 34 SQLite tables and two FTS5 virtual tables.
 
-- `core/`: TypeScript daemon on Node.js 22, SQLite WAL engine (36 tables), multi-agent loop runner, multi-provider model gateway (Ollama, NVIDIA NIM, OpenRouter, OpenAI, Anthropic, Gemini, Groq), tool gateway, dedicated `ToolEngine` QuickJS-WASM sandbox, `SkillEngine` procedural + QuickJS-WASM sandbox, scheduler, and integration clients.
-- `ui/`: React 18, Tailwind CSS, and Zustand desktop interface with embedded static asset serving, offline resilience banners, WCAG AAA semantic tokens, and dynamic custom tool management.
+- `core/`: TypeScript daemon with Node's built-in SQLite in WAL mode, multi-agent execution, model and tool gateways, QuickJS-WASM execution for tools and skills, scheduling, and integration clients. The supported Node versions are declared in the root `package.json`.
+- `ui/`: React 18, Tailwind CSS, and Zustand desktop interface with embedded static assets, connection status, and custom tool management.
 - `src-tauri/`: Tauri v2 and Rust desktop shell providing native windowing, system tray, loopback IPC supervision, and Node SEA sidecar binary execution.
 - `docs/`: Developer guides, tutorials, API specifications, and example bot packages.
 
 ---
 
-## ✅ Verified Subsystems & Capabilities
+## Subsystem inventory
 
 ### 1. Multi-Agent Workforce & Channels
 - **Organizational Isolation**: Every project maintains an independent boundary with dedicated channels, agents, task DAGs, and memories.
@@ -29,24 +28,24 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 - **Harness² Recursive Upgrades & Worktree Probing**: Grounded in Google Research Harness², cross-task adaptations and domain fixes are cataloged in `harness_improvements` (`recordImprovement`, `findImprovements`), and prospective tooling patches can be safely verified inside isolated Git worktrees via `WorktreeManager.probeWorktree<T>()`.
 
 ### 2. Hybrid Model Gateway & Instant Switching
-- **Local Ollama Integration**: Auto-detects local Ollama on port `11434` (`gemma4:e2b`, `qwen2.5-coder:3b`, `nomic-embed-text`) with zero API costs.
-- **NVIDIA NIM Enterprise Cloud**: Full environment key support for `NVIDIA_NIM_API_KEY`, supporting Nemotron, Llama 3.1/3.3 (70B & 8B), and DeepSeek R1 models with reasoning token streaming and automated 429 exponential backoff (`core/test/nvidia_nim_provider.test.ts`, 9/9 passed).
-- **OpenRouter & Cloud BYOK**: Live model catalog discovery with dedicated **Free Tier** filtering (`nvidia/nemotron-3.5-lightning:free`, `liquid/lfm-2.5-2.6b:free`, `dots-studio/dots-3-note-preview:free`).
+- **Local Ollama**: Discovers installed models from a running Ollama instance, using port `11434` by default.
+- **NVIDIA NIM**: Accepts `NVIDIA_NIM_API_KEY` and handles streamed responses and HTTP 429 retries. Confirm account access and model availability against the provider during acceptance.
+- **OpenRouter and cloud credentials**: Supports cloud credentials and model discovery subject to the egress policy. The OpenRouter catalog can filter entries marked as free.
 - **Instant Auto-Persistence**: Selecting any model in Agent Inspector or Swarm Map updates `agent_identities.active_model_id` in SQLite immediately with visual Saved feedback.
 
 ### 3. Autonomous Quota Guard & Recovery
 - **Upstream Rate Limit Interception**: Intercepts 429 rate limit exceptions and token exhaustion gracefully without process crashes.
 - **Turn Checkpointing**: Turn memories and execution states are persisted to SQLite.
-- **1-Click Dynamic Model Switching & Failover**: Allows instant switching to any configured LLM (NVIDIA NIM, OpenRouter, Gemini, Anthropic, OpenAI, DeepSeek, Groq, Ollama) on interrupted or quota-paused runs (`POST /api/system/recovery/switch-model/:runId`), seamlessly continuing from SQLite checkpoints.
+- **Operator-selected model recovery**: `POST /api/system/recovery/switch-model/:runId` accepts an explicit replacement for an interrupted run. The selected model still has to pass credential and egress checks.
 
 ### 4. Native Desktop & Browser Control
 - **Application Discovery**: Enumerates installed executables from registry and Start Menu shortcuts (`GET /api/system/apps`).
 - **GUI Window Inspection**: Enumerate top-level Windows handles, process IDs, and titles (`GET /api/system/windows`).
-- **Screen Capture**: Native GDI display capture (`POST /api/system/desktop/screenshot`).
+- **Screen Capture**: KIN captures interactive Windows displays through GDI. If the display or capture backend is unavailable, the API reports an error and the app clears any previous preview. Native macOS and Linux capture remain open release requirements.
 - **Browser Automation**: Full Puppeteer Chromium controller (`GET /api/browser/status`, `POST /api/browser/navigate`, `POST /api/browser/act`, `POST /api/browser/inspect`, `POST /api/browser/screenshot`, `POST /api/browser/close`) with SSRF metadata blocking.
 
 ### 5. Production Packaging & Embedded Web Serving
-- **Node SEA Desktop Sidecar**: Single-executable binary packaging via Node Single Executable Applications (`core/scripts/package_binary.js`), embedding current SQLite schemas, `worker_quickjs.cjs`, and `ui/dist/**` into `src-tauri/binaries/kin-core-<target-triple><ext>` (and `kin-core<ext>`) as well as `core/binaries/`.
+- **Node SEA Desktop Sidecar**: `core/scripts/package_binary.js` embeds the SQLite schema, QuickJS worker, standard MCP connector, and built web UI in the sidecar. `scripts/verify-sidecar.mjs` boots a copied executable in a temporary profile with an empty PATH, checks IPC and the embedded UI, and exercises all four standard connector tools.
 - **Embedded Web Serving**: `CoreServer` directly serves pre-compiled `ui/dist` assets on `http://127.0.0.1:54321` with SPA routing and cache headers, allowing zero-dependency production web deployment without Vite dev server.
 - **Frontend Connection Resilience**: Live connection health banner and automatic exponential backoff retry in `App.tsx` and `kinStore.ts` gracefully recover UI state whenever backend restarts.
 
@@ -58,9 +57,9 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 
 ### 8. Modernized UI/UX & Swarm Map Hierarchy
 - **2-Tier Workforce Swarm Map**: Visual tree topology clearly separating Tier 1 (Workforce Orchestrator `@Boss`) from Tier 2 (Domain Specialists) with real distribution connectors and collapsible execution telemetry drawer.
-- **WCAG AAA Contrast Standard**: Purged 268 lines of `!important` hex color overrides in favor of semantic `kin-*` tokens meeting WCAG AAA contrast ratios across dark and light themes.
+- **Theme tokens**: Dark and light themes use semantic `kin-*` tokens. The release checklist calls for contrast and assistive-technology checks on actual screens.
 - **Unified Navigation Chrome**: Single authoritative navigation bar in `HeaderBar.tsx` and horizontal collapsible status dock (<40px) eliminating vertical banner clutter.
-- **Simplified Agent Model Badges**: 1-click `<AgentModelBadge>` selection with catalog dialog integration and zero SQLite shadow-state race conditions.
+- **Agent model badges**: `AgentModelBadge` opens the model picker and lets the operator update the agent's assigned model.
 
 ---
 
@@ -68,9 +67,9 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
 
 ### Automated Test Suite
 - **Monorepo Vitest Suite (`npm test`)**:
-  - **94 Core Test Files (`1,355` core tests passed)** and **5 UI Test Files (`32` UI tests passed)** = **`1,387` JS/TS tests passed** (0 failed, 0 skipped).
-  - Full regression coverage spans all production layers: cold boot, health telemetry, static asset serving (`X-Content-Type-Options: nosniff` + `Vary: Origin`), default-deny cloud egress (`masterEgressEnabled: false`), task lease contention, message ingestion fencing, atomic CAS approval gates, SHA-256 EventLedger cryptographic integrity, NVIDIA NIM streaming backoff, Workspace Trust quarantine, QuickJS-WASM sandboxing, and MCP runtime validation.
-  - Zero mock data or synthetic score facades: dynamic rubric evaluation from database records, authentic credential-gated model discovery, and centralized fallback model configuration (`DEFAULT_FALLBACK_MODEL_ID`).
+  - Use the core and UI results from the checkout under review.
+  - Automated scenarios exercise cold boot, health telemetry, static asset serving (`X-Content-Type-Options: nosniff` + `Vary: Origin`), default-deny cloud egress (`masterEgressEnabled: false`), task lease contention, message ingestion fencing, atomic CAS approval gates, SHA-256 EventLedger cryptographic integrity, NVIDIA NIM streaming backoff, Workspace Trust quarantine, QuickJS-WASM sandboxing, and MCP runtime validation.
+  - Provider and UI tests can use fixtures or mocks. Validate live account flows separately. Custom MCP OAuth supports public-client sign-in with well-known metadata, S256 PKCE, and refresh when the issuer supplies refresh and expiry values. Live authorization and compatibility across providers remain open.
   - Cross-project DAG isolation: child task advancement strictly queries parent goal project identity and origin channel.
   - `tool_engine_adversarial.test.ts` explicitly verifies:
     1. Infinite loop and CPU starvation timeouts (`executionContext.timeoutMs`).
@@ -84,19 +83,35 @@ KIN is organized into three production workspaces backed by 36 authoritative SQL
     9. Cross-task domain improvement cataloging and retrievability.
   - Test suites utilize isolated temporary directories in the system temp directory to prevent any dirty git working tree artifacts.
 
-### Native Desktop & Production Builds
-- `cargo test --manifest-path src-tauri/Cargo.toml`: Succeeded (`60/60` tests passed across `src/lib.rs`, `src/main.rs`, `ipc_adversarial.rs`, `jail_adversarial.rs`, `supervisor_adversarial.rs`, and `window_state_adversarial.rs`).
-- `cargo check --manifest-path src-tauri/Cargo.toml`: Succeeded with 0 warnings/errors.
-- `npm run typecheck`: Succeeded with zero diagnostic errors across `@kin/core` and `@kin/ui`.
-- `npm run build`: Succeeded with zero errors (Vite production bundle + TypeScript core compilation).
-- `npm run build:binary` (`node core/scripts/package_binary.js`): Succeeded, producing `src-tauri/binaries/kin-core-<target-triple><ext>`, `src-tauri/binaries/kin-core<ext>`, and matching `core/binaries/` artifacts plus `schema.sql`.
+### Runtime Recovery
+
+- Supervisor recovery updates the task and retry count only while the stale run still owns the claim. Reclaiming an expired lease counts one retry, and recovering an older run preserves any newer execution for the same agent.
 
 ### Multi-Platform CI/CD & Packaging
-- `.github/workflows/ci.yml`: Automated 6-gate quality pipeline across Windows, Ubuntu, and macOS (running `npm test` for both `@kin/core` and `@kin/ui`, `cargo test`, and isolated Gate 6 SEA binary health + `/` `nosniff` verification).
-- `.github/workflows/release.yml`: Automated packaging via `tauri-apps/tauri-action@v0` producing Windows NSIS `.exe` / WiX `.msi`, macOS Apple Silicon `aarch64.dmg`, and Linux `amd64` / `arm64` `.AppImage` / `.deb` bundles with cryptographic `SHA256SUMS.txt`.
+- `.github/workflows/ci.yml` audits the npm lockfile and runs type checks, builds, Vitest, the explicit E2E suite, Rust checks and tests, and the isolated sidecar smoke on Windows, Ubuntu, and macOS. Use the workflow run for the candidate revision as evidence.
+- Push a candidate revision to a `codex/release-candidate/` branch or run **KIN CI / CD Quality Gates** in GitHub Actions with **Build unsigned native packages for acceptance testing** selected. The workflow stages Windows x64, macOS Apple Silicon, Linux x64, and Linux ARM64 packages as Actions artifacts with `COMMIT.txt` and `SHA256SUMS.txt`. Use these for build and packaging evidence. Signed installation and native desktop acceptance require their own results.
+- `.github/workflows/release.yml` stages Windows NSIS and WiX packages, a macOS Apple Silicon DMG, and Linux x64 and ARM64 AppImages and Debian packages. It checks Windows signatures and timestamps, macOS notarization and signing team, and Linux package architecture before draft creation. It then compares uploaded bytes against `SHA256SUMS.txt`.
+- Acceptance still requires a runner build with the project's release credentials and signed installation tests. In-app signed update and rollback remain open. The workflow leaves updater metadata disabled.
+- Linux release acceptance includes resolving the GLib Rust binding advisory. The Linux Tauri/GTK dependency graph still selects `glib` 0.18.5. [RustSec advisory RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html)
 - Native one-click installers: `scripts/install.ps1` (Windows), `scripts/install.sh` (Linux), `scripts/install-mac.sh` (macOS).
 
-### Live Runtime Verification (Isolated External Workspace)
-- Deployed and executed live agent turns in an isolated temporary workspace outside the KIN monorepo, plus isolated `%TEMP%` Node SEA smoke checks (`KIN_DB_PATH=:memory:`, `KIN_PORT=54399`) verifying `GET /api/health` (`200`) and `GET /` (`200` + `X-Content-Type-Options: nosniff`).
-- Verified `@Boss` intake, model assignment, and structured plan/task generation.
-- Real-time DOM inspection and high-DPI screenshot verification across Workbench, Swarm Map, Settings Modal, Agent Inspector, ADR Register, and Desktop Control.
+## Release acceptance checklist
+
+For each row, record the commit, package SHA-256, platform and version, architecture, desktop session, exact operator steps, expected and observed outcomes, and redacted evidence. Keep a row open for each required environment or integration with missing evidence.
+
+| Workflow | Manual acceptance |
+| --- | --- |
+| GitHub and getting started | Start from the public repository as a new user. Follow the README and platform links to the release, confirm version, architecture, checksum and signature, then follow the install and first-launch instructions using a fresh profile. Check source setup separately. Record the public tag and the candidate revision independently. |
+| Installation and lifecycle | Install and launch as a standard user. Upgrade from v0.1.4, verify a signed update, exercise rollback, and uninstall while retaining a selected profile. Launch from a separate working directory and confirm the packaged shell resolves its own sidecar. Check daemon exit and absence of leftover child processes. |
+| Desktop IPC and browser pairing | Verify profile-specific pairing, unauthenticated and disallowed-origin requests, authenticated SSE reconnect, ticket expiration and reuse, and upload response headers. Start the source workbench with port `5173` occupied and pair on the URL it prints. Reload and confirm that the browser asks to pair again. Launch the packaged webview on a nondefault `KIN_PORT` and verify state hydration. Confirm the native shell establishes the identity of the daemon listening on its configured port before delivering the IPC token. |
+| Projects and collaboration | Create and switch projects. Run ordered single- and multi-agent turns. Verify project, channel, DM, and memory isolation. Inspect Swarm Map history, decisions, tasks, and evidence. Exercise dynamic hiring, task handoff, cancellation, and run recovery after a restart. |
+| Model routing | Confirm model downloads require consent. With external network access and KIN egress disabled, open Team, assign an installed Ollama model, and send a message to that agent. Check that a text-only model can complete the run, and that an unavailable model leaves a failed run and keeps the selected model. Exercise each advertised hosted provider with a test account, including streaming, model selection, cancellation, rate limits, an unavailable model, and consent revocation during activity. |
+| Connectors and OAuth | Exercise local stdio and remote transports, tool discovery and cancellation, credential scope, OAuth redirect and device flows, token refresh, disconnection, and default-deny external access. Record a separate outcome for each connector and authentication flow. |
+| Credential storage | Upgrade a disposable profile with an encrypted credential and a signed audit ledger. Restart twice, verify credential decryption and ledger integrity, and confirm that the API masks the credential. Remove the fixture key and verify startup requires the original key. On Windows, verify that an account without the original protection credentials cannot open the migrated key. |
+| Tools, skills, and approvals | Exercise file, terminal, web search, browser, MCP, skill, and custom tool workflows on disposable projects. Verify workspace trust, sandbox limits, approval, denial, cancellation, handoff, policy changes, and blocked cross-project access. |
+| Worktrees and artifacts | Run a real change in a worktree and shadow workspace. Verify an operator edit survives rejected integration. Test review, apply, recovery from conflicts, and file upload, preview, and download. |
+| Scheduling | Run one-shot and recurring schedules, including a daylight-saving time transition. Restart during dispatch, verify duplicate protection, and exercise pause, resume, retry, and deletion. |
+| Storage and recovery | Open an earlier profile on the candidate. Check schema migration, transaction and run ownership, concurrent writes, and WAL recovery. Download and restore a snapshot. Restart with a corrupt or interrupted restore and verify that the original data can be recovered. |
+| Interface workflows | Complete onboarding, use the command palette by keyboard and pointer, choose and change models, recover from a daemon disconnect, and exercise settings, connectors, artifact preview and confirmation dialogs. For each visible action, check its enabled, disabled, success, error and cancellation states where applicable. Check component mount and unmount during repeated navigation. |
+| Platform desktop parity | On Windows, macOS, GNOME Wayland, KDE Plasma Wayland, and X11, verify discover, launch, enumerate, focus, close, capture, input, inspect, and handoff against a dedicated test app. Include permission denial and revocation, multi-monitor geometry, and healthy cancellation. |
+| Accessibility and performance | Verify keyboard navigation, focus restoration, reduced motion, screen-reader announcements, dark and light contrast, and graph/list parity. Measure startup, streaming responsiveness, memory, storage growth, and cancellation on a documented reference machine. |

@@ -303,64 +303,38 @@ export class TaskRepository {
    * Renews the active lease for a running task.
    */
   public renewTaskLease(taskId: string, runId: string, extensionMs: number = 300000, expectedFenceToken?: number): boolean {
-    const now = Date.now();
-    const leaseExpiresAt = now + extensionMs;
-
-    const result = expectedFenceToken !== undefined
-      ? this.db.execute(
-          `UPDATE tasks
-           SET lease_expires_at = ?,
-               updated_at = ?
-           WHERE id = ? AND claimed_by_run_id = ? AND status = 'running' AND fence_token = ?`,
-          leaseExpiresAt,
-          now,
-          taskId,
-          runId,
-          expectedFenceToken
-        )
-      : this.db.execute(
-          `UPDATE tasks
-           SET lease_expires_at = ?,
-               updated_at = ?
-           WHERE id = ? AND claimed_by_run_id = ? AND status = 'running'`,
-          leaseExpiresAt,
-          now,
-          taskId,
-          runId
-        );
-
-    return Number(result.changes) > 0;
+    return this.db.transactionSync(() => {
+      // Read the clock after taking the write lock so contention cannot extend an expired lease.
+      const now = Date.now();
+      const fence = expectedFenceToken ?? null;
+      const result = this.db.execute(
+        `UPDATE tasks
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND claimed_by_run_id = ? AND status = 'running'
+           AND lease_expires_at > ? AND (? IS NULL OR fence_token = ?)`,
+        now + extensionMs, now, taskId, runId, now, fence, fence
+      );
+      return Number(result.changes) > 0;
+    });
   }
 
   /**
    * Releases an active lease on task completion or failure.
    */
-  public releaseTaskLease(taskId: string, runId: string, markFailed: boolean = false): void {
-    const now = Date.now();
-    const current = this.getTask(taskId);
-    let newStatus: TaskStatus = markFailed ? 'failed' : 'ready';
-    if (current && (current.status === 'blocked' || current.status === 'review' || current.status === 'completed')) {
-      newStatus = current.status;
-    }
-
-    this.db.execute(
-      `UPDATE tasks
-       SET status = ?,
-           claimed_by_run_id = NULL,
-           lease_expires_at = NULL,
-           retry_count = retry_count + ?,
-           updated_at = ?
-       WHERE id = ? AND claimed_by_run_id = ?`,
-      newStatus,
-      markFailed ? 1 : 0,
-      now,
-      taskId,
-      runId
-    );
-
-    if (newStatus === 'failed') {
-      this.cascadeBlockDependents(taskId);
-    }
+  public releaseTaskLease(taskId: string, runId: string, markFailed = false, expectedFenceToken?: number): void {
+    this.db.transactionSync(() => {
+      const fence = expectedFenceToken ?? null;
+      const released = this.db.queryOne<{ status: TaskStatus }>(
+        `UPDATE tasks
+         SET status = CASE WHEN status IN ('blocked', 'review', 'completed') THEN status ELSE ? END,
+             claimed_by_run_id = NULL, lease_expires_at = NULL,
+             retry_count = retry_count + ?, updated_at = ?
+         WHERE id = ? AND claimed_by_run_id = ? AND (? IS NULL OR fence_token = ?)
+         RETURNING status`,
+        markFailed ? 'failed' : 'ready', markFailed ? 1 : 0, Date.now(), taskId, runId, fence, fence
+      );
+      if (released?.status === 'failed') this.cascadeBlockDependents(taskId);
+    });
   }
 
   /**
@@ -465,10 +439,28 @@ export class TaskRepository {
     });
   }
 
+  public finishOwnedTaskLease(
+    taskId: string, runId: string, fenceToken: number, status: 'blocked' | 'review' | 'failed', countFailure = false
+  ): boolean {
+    return this.db.transactionSync(() => {
+      const now = Date.now();
+      const result = this.db.execute(
+        `UPDATE tasks SET status = ?, claimed_by_run_id = NULL, lease_expires_at = NULL,
+                          retry_count = retry_count + ?, updated_at = ?
+         WHERE id = ? AND status IN ('running', 'review') AND claimed_by_run_id = ?
+           AND fence_token = ? AND lease_expires_at > ?`,
+        status, countFailure ? 1 : 0, now, taskId, runId, fenceToken, now
+      );
+      const updated = Number(result.changes) > 0;
+      if (updated && status === 'failed') this.cascadeBlockDependents(taskId);
+      return updated;
+    });
+  }
+
   /**
    * Evidence-gated task completion.
    * A task CANNOT complete without a valid verified evidence record in the evidence table.
-   * Atomically clears claimed_by_run_id and lease_expires_at while preserving 'running' status for verification.
+   * An automated completion requires a current run claim, an active lease, and the matching fence.
    */
   public completeTask(
     taskId: string,
@@ -476,6 +468,18 @@ export class TaskRepository {
     expectedRunId?: string,
     expectedFenceToken?: number
   ): string[] {
+    const ownershipClause = expectedFenceToken !== undefined
+      ? ' AND claimed_by_run_id = ? AND fence_token = ? AND lease_expires_at > ?'
+      : expectedRunId ? ' AND (claimed_by_run_id = ? OR claimed_by_run_id IS NULL)' : '';
+    const ownershipArgs = (now: number): (string | number | null)[] => expectedFenceToken !== undefined
+      ? [expectedRunId ?? null, expectedFenceToken, now]
+      : expectedRunId ? [expectedRunId] : [];
+    const finalizableTask = `id = ? AND status IN ('running', 'review')${ownershipClause}`;
+    const fenceError = () => new Error(`Failed to complete task '${taskId}': Task is not in running/review status or run claim mismatch (stale run). Fence check failed.`);
+    if (expectedFenceToken !== undefined && !this.db.queryOne(
+      `SELECT id FROM tasks WHERE ${finalizableTask}`, taskId, ...ownershipArgs(Date.now())
+    )) throw fenceError();
+
     const evidenceRecord = this.db.queryOne<{
       id: string;
       task_id: string;
@@ -488,20 +492,14 @@ export class TaskRepository {
       evidenceBundleId
     );
     const markReview = () => {
-      if (expectedRunId) {
-        this.db.execute(
-          `UPDATE tasks SET status = 'review', updated_at = ? WHERE id = ? AND (claimed_by_run_id = ? OR claimed_by_run_id IS NULL)`,
-          Date.now(),
-          taskId,
-          expectedRunId
+      this.db.transactionSync(() => {
+        const now = Date.now();
+        const result = this.db.execute(
+          `UPDATE tasks SET status = 'review', updated_at = ? WHERE ${finalizableTask}`,
+          now, taskId, ...ownershipArgs(now)
         );
-      } else {
-        this.db.execute(
-          `UPDATE tasks SET status = 'review', updated_at = ? WHERE id = ?`,
-          Date.now(),
-          taskId
-        );
-      }
+        if (expectedFenceToken !== undefined && Number(result.changes) === 0) throw fenceError();
+      });
     };
 
     if (!evidenceRecord) {
@@ -728,31 +726,15 @@ export class TaskRepository {
 
     let unblockedTasks: string[] = [];
     this.db.transactionSync(() => {
-      const fenceClause = expectedFenceToken !== undefined ? ' AND fence_token = ?' : '';
-      const result = expectedRunId
-        ? this.db.execute(
-            `UPDATE tasks
-             SET status = 'completed', evidence_bundle_id = ?, claimed_by_run_id = NULL, lease_expires_at = NULL, fence_token = COALESCE(fence_token, 0) + 1, updated_at = ?
-             WHERE id = ? AND (claimed_by_run_id = ? OR claimed_by_run_id IS NULL) AND status IN ('running', 'review')${fenceClause}`,
-            evidenceBundleId,
-            Date.now(),
-            taskId,
-            expectedRunId,
-            ...(expectedFenceToken !== undefined ? [expectedFenceToken] : [])
-          )
-        : this.db.execute(
-            `UPDATE tasks
-             SET status = 'completed', evidence_bundle_id = ?, claimed_by_run_id = NULL, lease_expires_at = NULL, fence_token = COALESCE(fence_token, 0) + 1, updated_at = ?
-             WHERE id = ? AND status IN ('running', 'review')${fenceClause}`,
-            evidenceBundleId,
-            Date.now(),
-            taskId,
-            ...(expectedFenceToken !== undefined ? [expectedFenceToken] : [])
-          );
-
-      if (Number(result.changes) === 0) {
-        throw new Error(`Failed to complete task '${taskId}': Task is not in running/review status or run claim mismatch (stale run). Fence check failed.`);
-      }
+      const now = Date.now();
+      const result = this.db.execute(
+        `UPDATE tasks
+         SET status = 'completed', evidence_bundle_id = ?, claimed_by_run_id = NULL, lease_expires_at = NULL,
+             fence_token = COALESCE(fence_token, 0) + 1, updated_at = ?
+         WHERE ${finalizableTask}`,
+        evidenceBundleId, now, taskId, ...ownershipArgs(now)
+      );
+      if (Number(result.changes) === 0) throw fenceError();
 
       // Check if dependent tasks can now transition from 'backlog' to 'ready'
       unblockedTasks = this.promoteDependentTasks(taskId);

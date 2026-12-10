@@ -186,9 +186,7 @@ describe('Embedded Schema Packaging & Migration Fallback', () => {
 
   it('CI workflow specifies packaged sidecar binary execution', () => {
     const ciPath = path.resolve(__dirname, '../../.github/workflows/ci.yml');
-    if (fs.existsSync(ciPath)) {
-      const ciContent = fs.readFileSync(ciPath, 'utf-8');
-      expect(ciContent).toContain('kin-core');
-    }
+    const ciContent = fs.readFileSync(ciPath, 'utf-8');
+    expect(ciContent).toContain('run: node scripts/verify-sidecar.mjs');
   });
 });

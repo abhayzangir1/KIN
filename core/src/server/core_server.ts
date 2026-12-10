@@ -9,12 +9,15 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as childProcess from 'node:child_process';
 import * as crypto from 'node:crypto';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { AgentDefinition, AgentIdentity } from '../domain/types.js';
+import { AgentDefinition, AgentIdentity, AgentRun, Message } from '../domain/types.js';
+import { hasInstalledOllamaModel, resolveConfiguredModelId, type AgentModelStatus } from '../domain/model_id.js';
+import { credentialMonthStart, getCredentialQuota } from '../domain/credential_quota.js';
 import { KinDatabase } from '../storage/db.js';
 import { getDataDirectory } from '../storage/data_directory.js';
+import { loadIpcToken } from '../security/ipc_token.js';
 import { MigrationRunner } from '../storage/migration_runner.js';
-import { WakeupQueue } from '../kernel/wakeup_queue.js';
 import { WorkspaceRepository } from '../domain/workspace_repository.js';
 import { AgentRepository, DEFAULT_FALLBACK_MODEL_ID } from '../domain/agent_repository.js';
 import { TaskRepository } from '../domain/task_repository.js';
@@ -25,7 +28,7 @@ import { EventLedger } from '../security/event_ledger.js';
 import { Sentinel } from '../security/sentinel.js';
 import { isPathWithinRoot } from '../security/path_jail.js';
 import { LoopBreaker } from '../kernel/loop_breaker.js';
-import { ENV_CAPABLE_PROVIDERS, ModelGateway, resolveProviderEnvApiKey, separateThinkingAndContent } from '../execution/model_gateway.js';
+import { ENV_CAPABLE_PROVIDERS, ModelGateway, modelCredentialMatchesEndpoint, resolveProviderEnvApiKey, separateThinkingAndContent } from '../execution/model_gateway.js';
 import { ContextCompiler } from '../context/context_compiler.js';
 import { ToolGateway, hasDirectMessageCompletionToken } from '../execution/tool_gateway.js';
 import { ToolEngine } from '../execution/tool_engine.js';
@@ -41,6 +44,7 @@ import { FinancialSafetyShield } from '../policy/financial_safety.js';
 import { MemoryRepository } from '../domain/memory_repository.js';
 import { ComputerSupervisor } from '../computer/computer_supervisor.js';
 import { SecretVault } from '../security/secret_vault.js';
+import { assertCanCreateProfileVault } from '../security/vault_profile.js';
 import { SecretBroker } from '../security/secret_broker.js';
 import { OAuthHandler } from '../api/oauth_handler.js';
 import { GoalRepository } from '../domain/goal_repository.js';
@@ -49,9 +53,11 @@ import { type EgressConsentSettings } from '../security/egress_policy.js';
 import { Router } from './router.js';
 
 export interface CoreServerOptions {
+  environmentLoaded?: boolean;
   port?: number;
   dbPath?: string;
   requireIpcAuth?: boolean;
+  desktopIpc?: { token: string; instance: string };
   defaultRepoPath?: string;
 }
 
@@ -60,6 +66,8 @@ export class CoreServer {
   public port: number;
   public requireIpcAuth: boolean;
   public defaultRepoPath: string;
+  private readonly eventTickets = new Map<string, { origin: string; expires: number }>();
+  private readonly desktopIpc: CoreServerOptions['desktopIpc'];
   public ipcAuthToken: string = '';
   private server?: http.Server;
   public db: KinDatabase;
@@ -120,7 +128,6 @@ export class CoreServer {
     riskLevel?: string;
   }> = new Map();
   public preservedWorktrees: Map<string, { worktreePath: string; branch: string; repoRoot: string; isShadowRepo?: boolean }> = new Map();
-  public wakeupQueue: WakeupQueue;
   public pendingRecoveries: Array<{
     id: string;
     runId?: string;
@@ -153,18 +160,21 @@ export class CoreServer {
     : [];
 
   constructor(options: CoreServerOptions = {}) {
+    this.desktopIpc = options.desktopIpc;
     const isTestEnv = Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test';
-    if (!process.env.OPENROUTER_API_KEY && !isTestEnv) {
-      const moduleDir = typeof import.meta !== 'undefined' && (import.meta as any)?.url
-        ? path.dirname(fileURLToPath((import.meta as any).url))
+    if (!options.environmentLoaded && !process.env.OPENROUTER_API_KEY && !isTestEnv) {
+      const moduleUrl = import.meta.url;
+      const moduleDir = moduleUrl
+        ? path.dirname(fileURLToPath(moduleUrl))
         : (typeof __dirname !== 'undefined' ? __dirname : process.cwd());
 
-      const envCandidates = [
+      const profileEnv = path.resolve(getDataDirectory(), '.env');
+      const envCandidates = process.env.KIN_DATA_DIR?.trim() ? [profileEnv] : [
         path.resolve(process.cwd(), '.env'),
         path.resolve(process.cwd(), '..', '.env'),
         path.resolve(moduleDir, '../../../.env'),
         path.resolve(moduleDir, '../../.env'),
-        path.resolve(getDataDirectory(), '.env'),
+        profileEnv,
       ];
       for (const envPath of envCandidates) {
         if (fs.existsSync(envPath)) {
@@ -182,87 +192,14 @@ export class CoreServer {
       : process.env.KIN_DEFAULT_REPO_PATH
       ? path.resolve(process.env.KIN_DEFAULT_REPO_PATH)
       : process.cwd();
-    const ipcTokenBaseDir = options.defaultRepoPath ? this.defaultRepoPath : process.cwd();
     const dataDir = getDataDirectory();
-    this.dbPath = options.dbPath ?? (process.env.KIN_DB_PATH ? path.resolve(process.env.KIN_DB_PATH) : path.resolve(dataDir, 'kin_storage.sqlite'));
+    const configuredDb = options.dbPath ?? (process.env.KIN_DB_PATH || path.join(dataDir, 'kin_storage.sqlite'));
+    this.dbPath = !configuredDb || configuredDb === ':memory:' ? ':memory:' : path.resolve(configuredDb);
+    // Unlock credentials before opening or migrating the database.
+    SecretVault.getInstance({ beforeKeyCreation: () => assertCanCreateProfileVault(dataDir, this.dbPath) });
+    this.ipcAuthToken = this.requireIpcAuth ? loadIpcToken(dataDir) : crypto.randomBytes(32).toString('hex');
     this.db = new KinDatabase({ dbPath: this.dbPath });
 
-    if (this.requireIpcAuth) {
-      try {
-        if (!fs.existsSync(dataDir)) {
-          fs.mkdirSync(dataDir, { recursive: true });
-        }
-        const candidateTokenPaths = [
-          path.join(dataDir, 'ipc_auth.token'),
-          path.join(dataDir, '.kin', 'ipc_auth.token'),
-          path.resolve(ipcTokenBaseDir, '.kin', 'ipc_auth.token'),
-        ];
-        let foundToken = '';
-        for (const cp of candidateTokenPaths) {
-          if (fs.existsSync(cp)) {
-            const token = fs.readFileSync(cp, 'utf-8').trim();
-            if (token) {
-              foundToken = token;
-              break;
-            }
-          }
-        }
-        if (foundToken) {
-          this.ipcAuthToken = foundToken;
-        } else {
-          this.ipcAuthToken = crypto.randomBytes(32).toString('hex');
-          const tokenPath = path.join(dataDir, 'ipc_auth.token');
-          try {
-            fs.writeFileSync(tokenPath, this.ipcAuthToken, { encoding: 'utf-8', mode: 0o600 });
-          } catch {
-            fs.writeFileSync(tokenPath, this.ipcAuthToken, 'utf-8');
-          }
-        }
-
-        // Keep authoritative dataDir/ipc_auth.token, dataDir/.kin/ipc_auth.token, and cwd/.kin/ipc_auth.token in sync
-        const primaryTokenPath = path.join(dataDir, 'ipc_auth.token');
-        if (!fs.existsSync(primaryTokenPath)) {
-          try {
-            fs.writeFileSync(primaryTokenPath, this.ipcAuthToken, { encoding: 'utf-8', mode: 0o600 });
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.error('[KIN CORE] Failed to write primary IPC auth token to', primaryTokenPath, message);
-          }
-        }
-        const dotKinDir = path.join(dataDir, '.kin');
-        if (!fs.existsSync(dotKinDir)) {
-          try {
-            fs.mkdirSync(dotKinDir, { recursive: true });
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.error('[KIN CORE] Failed to create .kin directory at', dotKinDir, message);
-          }
-        }
-        const subTokenPath = path.join(dotKinDir, 'ipc_auth.token');
-        if (!fs.existsSync(subTokenPath)) {
-          try {
-            fs.writeFileSync(subTokenPath, this.ipcAuthToken, { encoding: 'utf-8', mode: 0o600 });
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.error('[KIN CORE] Failed to write sub IPC auth token to', subTokenPath, message);
-          }
-        }
-        try {
-          const cwdKin = path.resolve(ipcTokenBaseDir, '.kin');
-          if (!fs.existsSync(cwdKin)) fs.mkdirSync(cwdKin, { recursive: true });
-          fs.writeFileSync(path.join(cwdKin, 'ipc_auth.token'), this.ipcAuthToken, { encoding: 'utf-8', mode: 0o600 });
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err);
-          console.error('[KIN CORE] Failed to write cwd .kin IPC auth token:', message);
-        }
-      } catch (tokenErr) {
-        console.warn('[KIN CORE] IPC auth token setup notice:', tokenErr);
-      }
-    }
-    if (!this.ipcAuthToken) {
-      this.ipcAuthToken = crypto.randomBytes(32).toString('hex');
-    }
-    
     // Ensure migrations have executed
     new MigrationRunner(this.db).runMigrations();
     // Authoritative Unified EventLedger wiring (Fix 14)
@@ -293,30 +230,25 @@ export class CoreServer {
 
     this.modelGateway = new ModelGateway({
       egressConsentResolver: () => this.egressConsent,
-      apiKeyResolver: (provider: string, callerAgentId?: string) => {
+      apiKeyResolver: (provider: string, callerAgentId?: string, targetBase?: string | null) => {
         const isTrustedSystem = callerAgentId === 'system' || callerAgentId === 'operator';
         const normalizedCaller = typeof callerAgentId === 'string' ? callerAgentId.trim() : '';
         let anyRowMatched = false;
         try {
           const rows = this.db.query<any>(
-            `SELECT id, provider, key_alias, secret_hash, scoped_grants_json, max_spend_tokens, current_spend_tokens 
+            `SELECT id, provider, key_alias, secret_hash, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, usage_month_start
              FROM managed_credentials 
-             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
+             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?))
+               AND is_active = 1 AND provider <> 'mcp-oauth'
              ORDER BY CASE WHEN id = ? THEN 1 WHEN key_alias = ? OR LOWER(key_alias) = LOWER(?) THEN 2 ELSE 3 END, updated_at DESC`,
             provider, provider, provider, provider, provider, provider, provider
           );
           anyRowMatched = rows.length > 0;
+          const monthStart = credentialMonthStart();
           for (const row of rows) {
             if (row && row.secret_hash) {
-              // Enforce spend cap
-              if (
-                typeof row.max_spend_tokens === 'number' &&
-                row.max_spend_tokens > 0 &&
-                typeof row.current_spend_tokens === 'number' &&
-                row.current_spend_tokens >= row.max_spend_tokens
-              ) {
-                continue;
-              }
+              if (targetBase !== undefined && !modelCredentialMatchesEndpoint(provider, row.base_url, targetBase)) continue;
+              if (getCredentialQuota(row, monthStart).exhausted) continue;
               try {
                 const grants: string[] = JSON.parse(row.scoped_grants_json || '[]');
                 if (!Array.isArray(grants)) {
@@ -336,7 +268,7 @@ export class CoreServer {
             }
           }
         } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
-        if (!isTrustedSystem || anyRowMatched) {
+        if (!isTrustedSystem || anyRowMatched || (targetBase !== undefined && !modelCredentialMatchesEndpoint(provider, undefined, targetBase))) {
           return undefined;
         }
         return resolveProviderEnvApiKey(provider);
@@ -346,24 +278,19 @@ export class CoreServer {
         const normalizedCaller = typeof callerAgentId === 'string' ? callerAgentId.trim() : '';
         try {
           const rows = this.db.query<any>(
-            `SELECT id, provider, key_alias, secret_hash, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens 
+            `SELECT id, provider, key_alias, secret_hash, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, usage_month_start
              FROM managed_credentials 
-             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 
+             WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR key_alias = ? OR id = ? OR LOWER(key_alias) = LOWER(?))
+               AND is_active = 1 AND provider <> 'mcp-oauth'
              ORDER BY CASE WHEN id = ? THEN 1 WHEN key_alias = ? OR LOWER(key_alias) = LOWER(?) THEN 2 ELSE 3 END, updated_at DESC`,
             provider, provider, provider, provider, provider, provider, provider
           );
           const vault = SecretVault.getInstance();
+          const monthStart = credentialMonthStart();
           const result: Array<{ id: string; key: string; keyAlias?: string; baseUrl?: string }> = [];
           for (const r of rows) {
             if (!r.secret_hash) continue;
-            if (
-              typeof r.max_spend_tokens === 'number' &&
-              r.max_spend_tokens > 0 &&
-              typeof r.current_spend_tokens === 'number' &&
-              r.current_spend_tokens >= r.max_spend_tokens
-            ) {
-              continue;
-            }
+            if (getCredentialQuota(r, monthStart).exhausted) continue;
             try {
               const grants: string[] = JSON.parse(r.scoped_grants_json || '[]');
               if (!Array.isArray(grants)) {
@@ -386,15 +313,33 @@ export class CoreServer {
           return [];
         }
       },
-      onUsage: (provider: string, tokensUsed: { totalTokens: number }) => {
+      onUsage: (provider, tokensUsed, fingerprint) => {
+        if (!fingerprint || tokensUsed.totalTokens <= 0) return;
+        const monthStart = credentialMonthStart();
         try {
-          this.db.execute(
-            'UPDATE managed_credentials SET current_spend_tokens = current_spend_tokens + ?, updated_at = ? WHERE id = (SELECT id FROM managed_credentials WHERE (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR LOWER(key_alias) = LOWER(?)) AND is_active = 1 ORDER BY updated_at DESC LIMIT 1)',
+          const charged = this.db.queryOne<{ id: string; current_spend_tokens: number; max_spend_tokens: number | null; is_active: number }>(
+            `UPDATE managed_credentials SET
+               current_spend_tokens = CASE WHEN usage_month_start < ? THEN 0 ELSE current_spend_tokens END + ?,
+               usage_month_start = MAX(COALESCE(usage_month_start, ?), ?)
+             WHERE id = (SELECT id FROM managed_credentials WHERE key_fingerprint = ? AND provider <> 'mcp-oauth'
+               AND (LOWER(TRIM(provider)) = LOWER(TRIM(?)) OR LOWER(key_alias) = LOWER(?) OR id = ?)
+               ORDER BY is_active DESC, updated_at DESC LIMIT 1)
+             RETURNING id, current_spend_tokens, max_spend_tokens, is_active`,
+            monthStart,
             tokensUsed.totalTokens,
-            Date.now(),
+            monthStart,
+            monthStart,
+            fingerprint,
+            provider,
             provider,
             provider
           );
+          if (charged) {
+            const { usedTokens, exhausted } = getCredentialQuota(charged, monthStart);
+            this.broadcastEvent('credential:usage', {
+              id: charged.id, usedTokens, status: !charged.is_active ? 'revoked' : exhausted ? 'quota_exhausted' : 'active',
+            });
+          }
         } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
       },
     });
@@ -769,6 +714,7 @@ export class CoreServer {
     this.mcpClient = new McpClientManager({
       projectRoot: repoRoot,
       egressConsentResolver: () => this.egressConsent,
+      credentialDb: this.db,
     });
     this.mcpClient.setSamplingHandler(async ({ messages, maxTokens }) => {
       const sentinel = Sentinel.getInstance();
@@ -790,18 +736,22 @@ export class CoreServer {
         role: (m?.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
         content: typeof m?.content === 'string' ? m.content : (m?.content?.text || JSON.stringify(m?.content || '')),
       }));
-      const defaultModel = this.agentRepo.listIdentitiesByProject(this.activeProjectId)?.[0]?.activeModelId || DEFAULT_FALLBACK_MODEL_ID;
+      const agents = this.agentRepo.listIdentitiesByProject(this.activeProjectId);
+      const samplingAgent = agents.find(agent => agent.isOrchestrator) ?? agents[0];
+      const defaultModel = samplingAgent ? this.agentRepo.getConfiguredModelId(samplingAgent) : DEFAULT_FALLBACK_MODEL_ID;
       const resp = await this.modelGateway.invoke({
-        modelId: defaultModel,
+        modelId: defaultModel ?? '',
         messages: sanitizedMsgs,
         maxTokens: Math.min(maxTokens || 512, 1024),
         temperature: 0.2,
         callerAgentId: 'system',
+        disableFallback: true,
       });
+      if (resp.isError) throw new Error(resp.content || 'MCP sampling could not generate a response.');
       return {
         role: 'assistant',
         content: { type: 'text', text: resp.content || '' },
-        model: defaultModel,
+        model: resp.modelId,
         stopReason: 'endTurn',
       };
     });
@@ -818,21 +768,9 @@ export class CoreServer {
     this.nativeRunnerAdapter = new NativeReActRunnerAdapter(this.agentLoopRunner);
     RunnerAdapterRegistry.register(this.nativeRunnerAdapter, true);
 
-    // Initialize Event-Driven Coalesced Wakeup Queue (1000ms debounce)
-    this.wakeupQueue = new WakeupQueue(1000, async (event, _coalescedCount) => {
-      const ag = this.agentRepo.getIdentity(event.agentId);
-      if (ag) {
-        await this.executeAgentResponse(
-          ag,
-          event.channelId,
-          event.payload || { id: event.id, content: 'Wakeup execution trigger' }
-        );
-      }
-    });
-
     // Start background In-App Scheduler and supervisor lease watchdog
-    this.scheduler.start();
     this.setupSchedulerFiredHandler();
+    this.scheduler.start();
     this.startSupervisorWatchdog();
 
     this.seedDefaultStateIfEmpty();
@@ -854,36 +792,7 @@ export class CoreServer {
 
   private dispatchQueuedRunsStartup(): void {
     try {
-      let admitted = this.kernel.admitNextQueuedRun();
-      while (admitted) {
-        const admittedRun = admitted;
-        const admittedAgent = this.agentRepo.getIdentity(admittedRun.agentId);
-        if (admittedAgent) {
-          this.broadcastEvent('run:admitted', { runId: admittedRun.id, agentId: admittedAgent.id });
-          const targetChan = this.resolveDefaultChannelForProject(admittedAgent.projectId || 'proj-kin', admittedRun.channelId);
-          let trigger = admittedRun.triggerMessageId
-            ? this.channelService.getMessage(admittedRun.triggerMessageId)
-            : undefined;
-          if (!trigger && admittedRun.taskId) {
-            const taskObj = this.taskRepo.getTask(admittedRun.taskId);
-            if (taskObj) {
-              trigger = {
-                id: `trigger-task-${admittedRun.id}`,
-                channelId: targetChan,
-                senderId: 'system',
-                content: `Execute task: ${taskObj.title}\n${taskObj.description || ''}`,
-                taskId: taskObj.id,
-              } as any;
-            }
-          }
-          this.enqueueChannelExecution(targetChan, () =>
-            this.enqueueAgentExecution(admittedAgent.id, () =>
-              this.executeAgentResponse(admittedAgent, targetChan, trigger, 0, undefined, admittedRun.id)
-            )
-          );
-        }
-        admitted = this.kernel.admitNextQueuedRun();
-      }
+      this.dispatchAvailableQueuedRuns();
 
       // Dispatch durable queued messages from prior sessions for idle channels
       try {
@@ -901,45 +810,78 @@ export class CoreServer {
     }
   }
 
+  private dispatchAvailableQueuedRuns(): void {
+    if (this.isStopping || this.db.closed) return;
+    for (const run of this.kernel.admitAllQueuedRuns()) this.executeAdmittedRun(run);
+  }
+
+  private executeAdmittedRun(run: AgentRun): void {
+    const agent = this.agentRepo.getIdentity(run.agentId);
+    if (!agent) return;
+    const channelId = this.resolveDefaultChannelForProject(agent.projectId || 'proj-kin', run.channelId);
+    let trigger: (Partial<Message> & { taskId?: string }) | undefined =
+      run.triggerMessageId ? this.channelService.getMessage(run.triggerMessageId) : undefined;
+    if (!trigger && run.taskId) {
+      const task = this.taskRepo.getTask(run.taskId);
+      if (task) {
+        trigger = {
+          id: `trigger-task-${run.id}`,
+          channelId,
+          senderId: 'system',
+          content: `Execute task: ${task.title}\n${task.description || ''}`,
+          taskId: task.id,
+        };
+      }
+    }
+    this.broadcastEvent('run:admitted', { runId: run.id, agentId: agent.id });
+    this.enqueueChannelExecution(channelId, () =>
+      this.enqueueAgentExecution(agent.id, () =>
+        this.executeAgentResponse(agent, channelId, trigger, 0, undefined, run.id, run.modelId)
+      )
+    );
+  }
+
   private setupSchedulerFiredHandler(): void {
-    this.scheduler.onScheduleFired(async (sched) => {
-      const boss = this.agentRepo.listIdentitiesByProject(sched.projectId).find((a) => a.isOrchestrator);
+    this.scheduler.onScheduleUpdated((schedule, fired) => {
+      this.broadcastEvent('schedule:updated', schedule);
+      if (fired) {
+        this.broadcastEvent('schedule:fired', schedule);
+        this.broadcastEvent('routine:fired', schedule);
+      }
+    });
+    this.scheduler.stageScheduleDispatch((sched) => {
+      if (!this.workspaceRepo.getChannel(sched.channelId, sched.projectId)) {
+        throw new Error('The scheduled channel is unavailable in this project.');
+      }
+      const target = sched.targetAgentId
+        ? this.agentRepo.getIdentity(sched.targetAgentId)
+        : this.agentRepo.listIdentitiesByProject(sched.projectId).find((a) => a.isOrchestrator);
+      if (!target || target.projectId !== sched.projectId) {
+        throw new Error('The scheduled agent is unavailable in this project.');
+      }
       const wakeMsg = this.channelService.sendMessage({
         channelId: sched.channelId,
-        senderId: sched.targetAgentId || boss?.id || 'agent-boss',
+        senderId: target.id,
         senderType: 'agent',
         content: `[Automated Turn] [Scheduled Wakeup] ⏰ **Timer / Scheduled Alarm Triggered**\n- **Directive**: "${sched.prompt}"\n- **Type**: \`${sched.type}\`\n\nWaking agent to execute scheduled task without polling loop.`,
         productivityScore: 100,
         isBackground: true,
       });
 
-      this.broadcastEvent('message:created', {
-        id: wakeMsg.id,
-        channelId: wakeMsg.channelId,
-        senderId: wakeMsg.senderId,
-        senderName: 'System Scheduler',
-        senderType: 'agent',
-        content: wakeMsg.content,
-        createdAt: wakeMsg.createdAt,
-        productivityScore: wakeMsg.productivityScore,
-        isBackground: true,
-        is_background: true,
+      const run = this.kernel.spawnRun({
+        agentId: target.id,
+        projectId: sched.projectId,
+        channelId: sched.channelId,
+        triggerMessageId: wakeMsg.id,
+        modelId: this.agentRepo.getConfiguredModelId(target),
+        allocatedTokens: 50000,
+        deferAdmission: true,
       });
-      this.broadcastEvent('schedule:fired', sched);
-      this.broadcastEvent('routine:fired', sched);
-
-      const target = (sched.targetAgentId ? this.agentRepo.getIdentity(sched.targetAgentId) : null) || boss;
-      if (target) {
-        this.wakeupQueue.enqueue({
-          id: `wake-${sched.id}-${Date.now()}`,
-          agentId: target.id,
-          channelId: sched.channelId,
-          projectId: sched.projectId,
-          source: 'schedule',
-          payload: { id: wakeMsg.id, content: sched.prompt },
-          timestamp: Date.now(),
-        });
-      }
+      return () => {
+        this.broadcastEvent('message:created', { ...wakeMsg, senderName: 'System Scheduler' });
+        this.broadcastEvent('run:queued', { runId: run.id, agentId: target.id, channelId: sched.channelId });
+        this.dispatchAvailableQueuedRuns();
+      };
     });
   }
 
@@ -947,6 +889,7 @@ export class CoreServer {
     this.supervisorInterval = setInterval(() => {
       try {
         this.runSupervisorSelfHealing(300000, false);
+        this.dispatchAvailableQueuedRuns();
       } catch (err) {
         console.error('[KIN SUPERVISOR ERROR]', err);
       }
@@ -971,7 +914,7 @@ export class CoreServer {
 
         for (const item of recovered) {
           // If in memory, touch heartbeat and DO NOT abort
-          if (this.runAbortControllers.has(item.id) || this.activeAgentExecutions.has(item.agentId)) {
+          if (this.runAbortControllers.has(item.id) || this.activeAgentExecutions.get(item.agentId)?.runId === item.id) {
             try {
               this.db.execute(`UPDATE agent_runs SET state = 'running', heartbeat_at = ? WHERE id = ?`, Date.now(), item.id);
               this.kernel.heartbeat(item.id);
@@ -1025,26 +968,23 @@ export class CoreServer {
               try { abortCtrl.abort(new Error(`Supervisor self-healing aborted stale run ${item.id}`)); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
               this.runAbortControllers.delete(item.id);
             }
-            this.activeAgentExecutions.delete(item.agentId);
             this.takeoverStates.delete(item.id);
-            this.broadcastEvent('agent:state', { agentId: item.agentId, status: 'idle' });
+            if (!this.activeAgentExecutions.has(item.agentId)) {
+              this.broadcastEvent('agent:state', { agentId: item.agentId, status: 'idle' });
+            }
 
-            // Unblock any task associated with the crashed run, bound by retry cap
+            // Release the crashed run's current claim and apply the recovery retry cap.
             if (item.taskId) {
               try {
-                const currentTask = this.taskRepo.getTask(item.taskId);
-                if (currentTask && (currentTask.status === 'running' || currentTask.status === 'ready')) {
-                  const retryCount = (currentTask.retryCount ?? 0) + 1;
-                  if (retryCount >= 5) {
-                    this.taskRepo.updateTaskStatus(item.taskId, 'review');
-                    this.db.execute('UPDATE tasks SET retry_count = ?, claimed_by_run_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?', retryCount, Date.now(), item.taskId);
-                    this.broadcastEvent('task:updated', { taskId: item.taskId, status: 'review' });
-                  } else {
-                    this.taskRepo.updateTaskStatus(item.taskId, 'ready');
-                    this.db.execute('UPDATE tasks SET retry_count = ?, claimed_by_run_id = NULL, lease_expires_at = NULL, assigned_agent_id = NULL, updated_at = ? WHERE id = ?', retryCount, Date.now(), item.taskId);
-                    this.broadcastEvent('task:updated', { taskId: item.taskId, status: 'ready' });
-                  }
-                }
+                const recoveredTask = this.db.queryOne<{ status: 'ready' | 'review' }>(
+                  `UPDATE tasks SET status = CASE WHEN retry_count >= 4 THEN 'review' ELSE 'ready' END,
+                       assigned_agent_id = CASE WHEN retry_count >= 4 THEN assigned_agent_id ELSE NULL END,
+                       retry_count = retry_count + 1, claimed_by_run_id = NULL, lease_expires_at = NULL, updated_at = ?
+                   WHERE id = ? AND status IN ('running', 'ready') AND claimed_by_run_id = ?
+                   RETURNING status`,
+                  Date.now(), item.taskId, item.id
+                );
+                if (recoveredTask) this.broadcastEvent('task:updated', { taskId: item.taskId, status: recoveredTask.status });
               } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
             }
 
@@ -1282,13 +1222,6 @@ export class CoreServer {
     const existingAgents = this.agentRepo.listIdentitiesByProject('proj-kin');
     let bossIdentity = this.agentRepo.getIdentity('agent-boss') || existingAgents.find((a) => a.displayName.toLowerCase() === '@boss' || a.displayName.toLowerCase() === 'boss');
     if (!bossIdentity) {
-      // Clean up any legacy test agents to enforce the single-agent requirement
-      this.db.execute("DELETE FROM messages WHERE sender_id IN ('agent-orch', 'agent-backend', 'agent-frontend', 'agent-db')");
-      this.db.execute("DELETE FROM approvals WHERE agent_id IN ('agent-orch', 'agent-backend', 'agent-frontend', 'agent-db')");
-      this.db.execute("DELETE FROM agent_runs WHERE agent_id IN ('agent-orch', 'agent-backend', 'agent-frontend', 'agent-db')");
-      this.db.execute("DELETE FROM agent_identities WHERE id IN ('agent-orch', 'agent-backend', 'agent-frontend', 'agent-db')");
-      this.db.execute("DELETE FROM agent_definitions WHERE id IN ('def-orch', 'def-backend', 'def-frontend', 'def-db')");
-
       // Create @Boss definition
       this.agentRepo.createDefinition({
         id: 'def-boss',
@@ -1333,155 +1266,13 @@ export class CoreServer {
 
     // Ensure authoritative project Boss exists
     this.agentRepo.ensureProjectBoss(this.activeProjectId, 'ws-default');
-
-    // Ensure terminology invariant across all pre-existing database records
-    try {
-      const termPlatformOld = ['KIN', 'Operating', 'System'].join(' ');
-      const termPlatformShort = ['KIN', 'O' + 'S'].join(' ');
-      const termPlatformRuntime = ['operating', 'system'].join(' ');
-      this.db.execute(`
-        UPDATE agent_definitions 
-        SET system_prompt = REPLACE(REPLACE(REPLACE(system_prompt, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime'),
-            role = REPLACE(REPLACE(REPLACE(role, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime')
-        WHERE system_prompt LIKE '%${termPlatformShort}%' OR role LIKE '%${termPlatformShort}%' OR system_prompt LIKE '%${termPlatformRuntime}%' OR role LIKE '%${termPlatformRuntime}%'
-      `);
-      this.db.execute(`
-        UPDATE messages 
-        SET content = REPLACE(REPLACE(REPLACE(content, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime')
-        WHERE content LIKE '%${termPlatformShort}%' OR content LIKE '%${termPlatformOld}%' OR content LIKE '%${termPlatformRuntime}%'
-      `);
-      this.db.execute(`
-        UPDATE goals 
-        SET title = REPLACE(REPLACE(REPLACE(title, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime'),
-            description = REPLACE(REPLACE(REPLACE(description, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime')
-        WHERE title LIKE '%${termPlatformShort}%' OR description LIKE '%${termPlatformShort}%' OR title LIKE '%${termPlatformRuntime}%' OR description LIKE '%${termPlatformRuntime}%'
-      `);
-      this.db.execute(`
-        UPDATE tasks 
-        SET title = REPLACE(REPLACE(REPLACE(title, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime'),
-            description = REPLACE(REPLACE(REPLACE(description, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime')
-        WHERE title LIKE '%${termPlatformShort}%' OR description LIKE '%${termPlatformShort}%' OR title LIKE '%${termPlatformRuntime}%' OR description LIKE '%${termPlatformRuntime}%'
-      `);
-      this.db.execute(`
-        UPDATE decisions 
-        SET title = REPLACE(REPLACE(REPLACE(title, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime'),
-            rationale = REPLACE(REPLACE(REPLACE(rationale, '${termPlatformOld}', 'KIN Platform'), '${termPlatformShort}', 'KIN Platform'), '${termPlatformRuntime}', 'platform runtime')
-        WHERE title LIKE '%${termPlatformShort}%' OR rationale LIKE '%${termPlatformShort}%' OR title LIKE '%${termPlatformRuntime}%' OR rationale LIKE '%${termPlatformRuntime}%'
-      `);
-    } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
-
-    // Prune ephemeral test channels from live environment
-    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-      try {
-        this.workspaceRepo.pruneEphemeralTestChannels('proj-kin');
-      } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
-    }
-
-    // Ensure DocWriter specialist exists for live daemon / production deliverables
-    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-      const docIdentity = this.agentRepo.getIdentity('agent-docwriter') || existingAgents.find((a) => a.displayName.toLowerCase() === '@docwriter' || a.displayName.toLowerCase() === 'docwriter');
-      if (!docIdentity) {
-        this.agentRepo.createDefinition({
-          id: 'def-docwriter',
-          name: 'DocWriter',
-          role: 'Technical Documentation & Architecture Specialist',
-          systemPrompt: 'You are @DocWriter, the technical documentation specialist. You write comprehensive, clear TRDs, architecture docs, and READMEs.',
-          defaultModelId: DEFAULT_FALLBACK_MODEL_ID,
-          domainAuthority: ['Documentation', 'Architecture', 'TRD', 'Verification'],
-          capabilities: ['read', 'write', 'agent:hire', 'agent:delegate'],
-          createdAt: now,
-        });
-        this.agentRepo.createIdentity({
-          id: 'agent-docwriter',
-          workspaceId: 'ws-default',
-          projectId: 'proj-kin',
-          definitionId: 'def-docwriter',
-          displayName: '@DocWriter',
-          activeModelId: DEFAULT_FALLBACK_MODEL_ID,
-          isOrchestrator: false,
-          isEphemeral: false,
-          createdAt: now,
-          updatedAt: now,
-        });
-        this.workspaceRepo.addChannelMember('chan-general', 'agent-docwriter');
-      }
-    }
-
-    // Startup initialization: verify goals exist without destructive pruning
-
-    // Ensure initial project goal and tasks exist for proj-kin
-    const goals = this.goalRepo.listGoals('proj-kin');
-    if (goals.length === 0) {
-      const goalId = 'goal-kin-bootstrap';
-      this.goalRepo.createGoal({
-        id: goalId,
-        projectId: 'proj-kin',
-        title: 'KIN Autonomous Workforce Bootstrap',
-        description: 'Establish local-first agent runtime, SQLite state persistence, and tool execution boundaries.',
-        acceptanceCriteria: [
-          'SQLite WAL schema with relational integrity and unique agent names',
-          'Local Ollama model connectivity with manual model configuration',
-          'Multi-channel workforce coordination and isolated worktrees',
-        ],
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      this.taskRepo.createTask({
-        id: 'task-101',
-        goalId,
-        title: 'Verify SQLite WAL storage engine and schema migrations',
-        description: 'Confirm all 22 required tables and column constraints',
-        assignedAgentId: 'agent-boss',
-        status: 'completed',
-        verificationSpec: { expectedExitCode: 0 },
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      this.taskRepo.createTask({
-        id: 'task-102',
-        goalId,
-        title: 'Verify local Ollama engine telemetry and per-agent model governance',
-        description: 'Detect installed local LLMs and verify non-routing explicit model configuration',
-        assignedAgentId: 'agent-boss',
-        status: 'completed',
-        verificationSpec: { expectedExitCode: 0 },
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      this.taskRepo.createTask({
-        id: 'task-103',
-        goalId,
-        title: 'Verify multi-channel workforce mobility and direct message threads',
-        description: 'Test cross-channel specialist assignment and private 1-on-1 direct message execution',
-        assignedAgentId: 'agent-boss',
-        status: 'ready',
-        verificationSpec: { expectedExitCode: 0 },
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
   }
 
   /**
    * Queries Ollama for currently installed models and online status.
    */
   public async getLocalOllamaModels(): Promise<{ online: boolean; models: string[] }> {
-    if (process.env.KIN_ISOLATE_OLLAMA === 'true') {
-      return { online: false, models: [] };
-    }
-    try {
-      const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(1500) });
-      if (!res.ok) return { online: false, models: [] };
-      const data: any = await res.json();
-      const models = Array.isArray(data?.models) ? data.models.map((m: any) => m.name) : [];
-      return { online: true, models };
-    } catch {
-      return { online: false, models: [] };
-    }
+    return this.modelGateway.getOllamaModels();
   }
 
   /**
@@ -1556,16 +1347,22 @@ export class CoreServer {
     }
 
     try {
+      const bindAddress = this.modelGateway.getOllamaLocalBindAddress();
+      if (!bindAddress || process.env.KIN_ISOLATE_OLLAMA === 'true') {
+        return { success: false, online: false, models: [] };
+      }
       const child = childProcess.spawn('ollama', ['serve'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
+        env: { ...process.env, OLLAMA_HOST: bindAddress, OLLAMA_NO_CLOUD: '1' },
       });
+      await once(child, 'spawn');
       child.unref();
 
       // Poll for up to 6 seconds
       const start = Date.now();
-      while (Date.now() - start < 6000) {
+      while (Date.now() - start < 6000 && child.exitCode === null && child.signalCode === null) {
         await new Promise((r) => setTimeout(r, 600));
         const check = await this.getLocalOllamaModels();
         if (check.online) {
@@ -1855,6 +1652,7 @@ export class CoreServer {
 
   public async stop(): Promise<void> {
     this.isStopping = true;
+    OAuthHandler.cancelProfileSessions(this.db);
 
     // 1. Close SSE clients and stop scheduler / interval
     for (const client of Array.from(this.sseClients)) {
@@ -1931,10 +1729,7 @@ export class CoreServer {
       });
     }
 
-    // 7. Clear wakeup queue and sensitive caches before closing SQLite database connection
-    try {
-      this.wakeupQueue?.clear?.();
-    } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
+    // 7. Clear sensitive caches before closing SQLite database connection
     try {
       this.router?.systemController?.clearSensitiveCaches?.();
     } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
@@ -1998,7 +1793,7 @@ export class CoreServer {
       );
       for (const prov of providers) {
         if (prov.base_url) {
-          const providerKey = prov.api_key_ref === 'managed' ? undefined : prov.api_key_ref;
+          const providerKey = prov.api_key_ref ?? undefined;
           this.modelGateway.registerCustomProvider(prov.id, prov.base_url, providerKey);
           if (prov.name && prov.name.toLowerCase() !== prov.id.toLowerCase()) {
             this.modelGateway.registerCustomProvider(prov.name, prov.base_url, providerKey);
@@ -2011,10 +1806,10 @@ export class CoreServer {
       );
       for (const c of credsWithBaseUrl) {
         if (c.provider) {
-          this.modelGateway.registerCustomProvider(c.provider, c.base_url, undefined);
+          this.modelGateway.registerCustomProvider(c.provider, c.base_url, 'managed');
         }
         if (c.key_alias && c.key_alias.toLowerCase() !== c.provider.toLowerCase()) {
-          this.modelGateway.registerCustomProvider(c.key_alias, c.base_url, undefined);
+          this.modelGateway.registerCustomProvider(c.key_alias, c.base_url, 'managed');
         }
       }
     } catch (err) {
@@ -2201,18 +1996,22 @@ export class CoreServer {
   }
 
   private hasValidIpcToken(req?: http.IncomingMessage): boolean {
-    if (!this.ipcAuthToken) return true;
     if (!req) return false;
     const authHeader = req.headers['authorization'] || '';
     const xIpcToken = (req.headers['x-ipc-token'] || req.headers['x-kin-auth']) as string;
-    const parsedUrl = req.url ? new URL(req.url, 'http://127.0.0.1') : undefined;
-    const queryToken = parsedUrl ? parsedUrl.searchParams.get('token') : null;
     const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const providedToken = bearerToken || xIpcToken || queryToken;
+    const providedToken = bearerToken || xIpcToken;
+    return this.matchesIpcToken(providedToken);
+  }
+
+  public matchesIpcToken(providedToken: unknown): providedToken is string {
     if (!providedToken || typeof providedToken !== 'string') return false;
     const provBuf = Buffer.from(providedToken);
-    const authBuf = Buffer.from(this.ipcAuthToken);
-    return provBuf.length === authBuf.length && crypto.timingSafeEqual(provBuf, authBuf);
+    return [this.ipcAuthToken, this.desktopIpc?.token].some(token => {
+      if (!token) return false;
+      const authBuf = Buffer.from(token);
+      return provBuf.length === authBuf.length && crypto.timingSafeEqual(provBuf, authBuf);
+    });
   }
 
   private isAllowedOrigin(origin?: string, req?: http.IncomingMessage): boolean {
@@ -2224,29 +2023,14 @@ export class CoreServer {
       }
       return false;
     }
-    try {
-      const u = new URL(origin);
-      if (u.protocol === 'tauri:' && u.hostname === 'localhost') return true;
-      if (u.protocol === 'asset:' && u.hostname === 'localhost') return true;
-      if (
-        u.hostname === 'localhost' ||
-        u.hostname === '127.0.0.1' ||
-        u.hostname === '::1' ||
-        u.hostname === 'tauri.localhost'
-      ) return true;
-      return false;
-    } catch {
-      return (
-        origin === 'tauri://localhost' ||
-        origin === 'asset://localhost' ||
-        origin === 'http://tauri.localhost' ||
-        origin === 'https://tauri.localhost' ||
-        origin === 'http://localhost' ||
-        origin.startsWith('http://localhost:') ||
-        origin === 'http://127.0.0.1' ||
-        origin.startsWith('http://127.0.0.1:')
-      );
-    }
+    return origin === 'tauri://localhost' ||
+      origin === 'asset://localhost' ||
+      origin === 'http://tauri.localhost' ||
+      origin === 'https://tauri.localhost' ||
+      origin === 'http://localhost:5173' ||
+      origin === 'http://127.0.0.1:5173' ||
+      origin === `http://localhost:${this.port}` ||
+      origin === `http://127.0.0.1:${this.port}`;
   }
 
   public handleCors(res: http.ServerResponse, req?: http.IncomingMessage): void {
@@ -2285,7 +2069,7 @@ export class CoreServer {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-IPC-Token, X-Kin-Auth, X-Kin-Auth-Token, X-Kin-Operator-Signature, X-Kin-Operator-Id, X-Kin-Approval-Token, X-Caller-Agent-Id, X-Agent-Id'
+      'Content-Type, Authorization, X-IPC-Token, X-Kin-Auth, X-Kin-Auth-Token, X-Kin-Operator-Signature, X-Kin-Operator-Id, X-Kin-Approval-Token, X-Caller-Agent-Id, X-Agent-Id, X-Kin-Restore'
     );
   }
 
@@ -2335,6 +2119,13 @@ export class CoreServer {
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     this.handleCors(res, req);
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const origin = req.headers.origin;
+    if (origin && !this.isAllowedOrigin(origin, req)) {
+      this.sendJson(res, 403, { error: 'Forbidden: Untrusted cross-origin request rejected' }, req);
+      return;
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -2345,6 +2136,9 @@ export class CoreServer {
     const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = parsedUrl.pathname;
     const isHealthProbe = pathname === '/api/health' || pathname === '/health';
+    if (isHealthProbe && this.desktopIpc) {
+      res.setHeader('X-Kin-Daemon-Instance', this.desktopIpc.instance);
+    }
     const isOAuthCallback = req.method === 'GET' && pathname === '/api/oauth/callback';
     const isPublicStatic = req.method === 'GET' && !pathname.startsWith('/api/');
 
@@ -2353,7 +2147,8 @@ export class CoreServer {
       const code = parsedUrl.searchParams.get('code') || '';
       const state = parsedUrl.searchParams.get('state') || '';
       const result = await OAuthHandler.handleCallback(code, state, this.db, this.port, {
-        egressConsentResolver: () => this.egressConsent,
+        egressConsentResolver: () => this.isStopping ? undefined : this.egressConsent,
+        issuer: parsedUrl.searchParams.get('iss') ?? undefined,
       });
       if (result.success && result.provider) {
         this.syncModelGatewayProviders();
@@ -2367,33 +2162,16 @@ export class CoreServer {
       return;
     }
 
-    const origin = req.headers.origin;
-    if (origin && !this.isAllowedOrigin(origin, req)) {
-      this.sendJson(res, 403, { error: 'Forbidden: Untrusted cross-origin request rejected' }, req);
+    const isEventStream = req.method === 'GET' && pathname === '/api/events';
+    const hasHeaderToken = this.hasValidIpcToken(req);
+    const ticketOrigin = origin ?? `http://${req.headers.host ?? ''}`;
+    const ticket = isEventStream ? parsedUrl.searchParams.get('ticket') : null;
+    const grant = ticket && this.eventTickets.get(ticket);
+    const hasEventTicket = Boolean(grant && grant.origin === ticketOrigin && grant.expires > Date.now());
+    const isAuthorized = hasHeaderToken || hasEventTicket;
+    if (req.headers['sec-fetch-site'] === 'cross-site' && !origin && !isHealthProbe && !isPublicStatic && !isAuthorized) {
+      this.sendJson(res, 403, { error: 'Forbidden: Cross-site request rejected' }, req);
       return;
-    }
-
-    const secFetchSite = req.headers['sec-fetch-site'];
-    if (secFetchSite === 'cross-site' && !isHealthProbe && !isPublicStatic && !isOAuthCallback) {
-      const allowedByOrigin = origin ? this.isAllowedOrigin(origin, req) : false;
-      if (!allowedByOrigin) {
-        const authHeader = req.headers['authorization'] || '';
-        const xIpcToken = (req.headers['x-ipc-token'] || req.headers['x-kin-auth']) as string;
-        const queryToken = pathname === '/api/events' ? parsedUrl.searchParams.get('token') : null;
-        const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-        const providedToken = bearerToken || xIpcToken || queryToken;
-        const hasValidToken = Boolean(
-          this.ipcAuthToken &&
-          providedToken &&
-          typeof providedToken === 'string' &&
-          providedToken.length === this.ipcAuthToken.length &&
-          crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(this.ipcAuthToken))
-        );
-        if (!hasValidToken) {
-          this.sendJson(res, 403, { error: 'Forbidden: Cross-site request rejected' }, req);
-          return;
-        }
-      }
     }
 
     // Content-Type validation on state-changing requests to prevent CORS simple-request bypass
@@ -2408,33 +2186,31 @@ export class CoreServer {
       }
     }
 
-    // Enforce local loopback IPC token authentication when enabled (exempting public health probes, static frontend assets, and OAuth callbacks)
-    if (this.requireIpcAuth && this.ipcAuthToken && !isHealthProbe && !isPublicStatic && !isOAuthCallback) {
-      const authHeader = req.headers['authorization'] || '';
-      const xIpcToken = (req.headers['x-ipc-token'] || req.headers['x-kin-auth']) as string;
-      // Query token is only accepted for SSE endpoint (/api/events) where custom headers are unsupported by browser EventSource
-      const queryToken = pathname === '/api/events' ? parsedUrl.searchParams.get('token') : null;
-      const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const providedToken = bearerToken || xIpcToken || queryToken;
-
-      let isAuthorized = false;
-      if (providedToken && typeof providedToken === 'string') {
-        const provBuf = Buffer.from(providedToken);
-        const authBuf = Buffer.from(this.ipcAuthToken);
-        if (provBuf.length === authBuf.length && crypto.timingSafeEqual(provBuf, authBuf)) {
-          isAuthorized = true;
-        }
-      }
-
-      if (!isAuthorized) {
-        this.sendJson(res, 401, { error: 'Unauthorized: Valid IPC token required' }, req);
-        return;
-      }
+    if (this.requireIpcAuth && !isHealthProbe && !isPublicStatic && !isAuthorized) {
+      this.sendJson(res, 401, { error: 'Unauthorized: Valid IPC token required' }, req);
+      return;
     }
 
     try {
+      if (req.method === 'POST' && pathname === '/api/events/ticket') {
+        const now = Date.now();
+        for (const [id, outstanding] of this.eventTickets) {
+          if (outstanding.expires <= now) this.eventTickets.delete(id);
+        }
+        if (this.eventTickets.size >= 256) {
+          this.sendJson(res, 429, { error: 'Too many pending event stream connections' }, req);
+          return;
+        }
+        const id = crypto.randomBytes(32).toString('base64url');
+        this.eventTickets.set(id, { origin: ticketOrigin, expires: now + 15_000 });
+        res.setHeader('Cache-Control', 'no-store');
+        this.sendJson(res, 201, { ticket: id }, req);
+        return;
+      }
+
       // 1. SSE Stream
-      if (req.method === 'GET' && pathname === '/api/events') {
+      if (isEventStream) {
+        if (ticket && hasEventTicket) this.eventTickets.delete(ticket);
         const sseOrigin = this.requireIpcAuth
           ? (req.headers.origin && this.isAllowedOrigin(req.headers.origin, req) ? req.headers.origin : 'http://localhost:5173')
           : (req.headers.origin || '*');
@@ -2511,10 +2287,8 @@ export class CoreServer {
   }
 
   private resolveUiDistDir(): string | null {
-    let moduleDir = '';
-    try {
-      moduleDir = path.dirname(fileURLToPath(import.meta.url));
-    } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
+    const moduleUrl = import.meta.url;
+    const moduleDir = moduleUrl ? path.dirname(fileURLToPath(moduleUrl)) : '';
     const candidates = [
       moduleDir ? path.resolve(moduleDir, '..', '..', '..', 'ui', 'dist') : '',
       moduleDir ? path.resolve(moduleDir, '..', '..', 'ui', 'dist') : '',
@@ -2545,7 +2319,9 @@ export class CoreServer {
   }
 
   private tryServeStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
-    const uiDistDir = this.resolveUiDistDir();
+    const sea = this.getSeaModule();
+    const isSea = sea?.isSea?.() === true;
+    const uiDistDir = isSea ? null : this.resolveUiDistDir();
 
     const mimeTypes: Record<string, string> = {
       '.html': 'text/html; charset=utf-8',
@@ -2581,10 +2357,9 @@ export class CoreServer {
     }
 
     if (!uiDistDir) {
-      // Fallback to embedded Node SEA assets when running as a standalone binary
+      // A packaged daemon serves only assets embedded in its executable.
       try {
-        const sea = this.getSeaModule();
-        if (sea && typeof sea.isSea === 'function' && sea.isSea() && typeof sea.getAsset === 'function') {
+        if (isSea && typeof sea?.getAsset === 'function') {
           const tryAsset = (rel: string): { buf: Buffer; ext: string } | null => {
             try {
               const raw = sea.getAsset!(`ui/dist/${rel}`);
@@ -2811,7 +2586,7 @@ export class CoreServer {
       const now = Date.now();
       const defId = `def-${now}`;
       const agentId = `agent-${now}`;
-      const inheritedModelId = boss?.activeModelId || DEFAULT_FALLBACK_MODEL_ID;
+      const inheritedModelId = (boss && this.agentRepo.getConfiguredModelId(boss)) ?? DEFAULT_FALLBACK_MODEL_ID;
 
       this.agentRepo.createDefinition({
         id: defId,
@@ -2960,7 +2735,7 @@ export class CoreServer {
           const role = spec.role;
           const sysPrompt = spec.systemPrompt || `You are ${spec.name}, a ${role} specialist in project ${targetProjId}. Follow the capabilities and project scope provided for this run.`;
 
-          const inheritedModel = boss?.activeModelId || (boss?.definitionId ? this.agentRepo.getDefinition(boss.definitionId)?.defaultModelId : undefined) || DEFAULT_FALLBACK_MODEL_ID;
+          const inheritedModel = (boss && this.agentRepo.getConfiguredModelId(boss)) ?? DEFAULT_FALLBACK_MODEL_ID;
 
           this.agentRepo.createDefinition({
             id: defId,
@@ -3344,6 +3119,7 @@ export class CoreServer {
       this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'thinking' });
 
       let run: any = null;
+      let activeFenceToken: number | undefined;
       let worktreeInfo: { worktreePath: string; branch: string; isShadowRepo: boolean } | null = null;
       let worktreeHandled = false;
       let worktreeRepoRoot: string = this.defaultRepoPath;
@@ -3412,7 +3188,6 @@ export class CoreServer {
 
       // Claim atomic task lease if task is associated
       const activeTaskId = triggerMsg?.taskId || run?.taskId;
-      let activeFenceToken: number | undefined;
       if (activeTaskId) {
         try {
           const claimed = this.taskRepo.claimTaskWithLease(activeTaskId, agent.id, run.id, 300000);
@@ -3756,12 +3531,12 @@ export class CoreServer {
         });
       }
 
+      const promptModelId = resolveConfiguredModelId(modelOverride) ?? resolveConfiguredModelId(agent.activeModelId, def?.defaultModelId);
+      const maxHistLen = !promptModelId || this.modelGateway.parseModelId(promptModelId)[0] === 'ollama' ? 400 : 1500;
       for (let i = 0; i < trajectory.length; i++) {
         const m = trajectory[i];
         const isHistorical = i < trajectory.length - 2;
         let content = m.content || '';
-        const isLocalModel = !agent.activeModelId || !agent.activeModelId.includes('/');
-        const maxHistLen = isLocalModel ? 400 : 1500;
         if (isHistorical && content.length > maxHistLen) {
           content = content.slice(0, Math.floor(maxHistLen * 0.6)) + '\n... [prior response summarized for context budget] ...\n' + content.slice(-Math.floor(maxHistLen * 0.3));
         }
@@ -3835,8 +3610,8 @@ export class CoreServer {
           }
         } catch (wtErr: any) {
           console.warn('[KIN CORE] Worktree provision failure - failing closed:', wtErr);
-          if (activeTaskId) {
-            try { this.taskRepo.updateTaskStatus(activeTaskId, 'blocked'); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
+          if (activeTaskId && activeFenceToken !== undefined) {
+            try { this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'blocked'); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
           }
           if (run?.id) {
             try { this.kernel.transitionState(run.id, 'failed', `Worktree isolation setup failed: ${wtErr?.message || wtErr}`); } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
@@ -3885,13 +3660,23 @@ export class CoreServer {
       const ws = proj ? this.workspaceRepo.getWorkspace(proj.workspaceId) : null;
       const autonomyMode = ws?.defaultAutonomyMode ?? 'AUTO';
 
-      const effectiveModelId = modelOverride || this.agentRepo.getIdentity(freshIdentity.id)?.activeModelId || freshIdentity.activeModelId;
+      const recordRunModel = (modelId: string): string => {
+        if (run.modelId !== modelId) {
+          this.db.execute('UPDATE agent_runs SET model_id = ? WHERE id = ?', modelId, run.id);
+          run.modelId = modelId;
+        }
+        return modelId;
+      };
+      const getRunModel = () => recordRunModel(resolveConfiguredModelId(
+        resolveConfiguredModelId(modelOverride) ?? (this.agentRepo.getIdentity(freshIdentity.id) ?? freshIdentity).activeModelId,
+        def?.defaultModelId,
+      ) ?? '');
 
       const loopResult = await runnerAdapter.execute({
         runId: run.id,
         taskId: run.taskId,
         agentId: freshIdentity.id,
-        modelId: effectiveModelId,
+        modelId: getRunModel(),
         fallbackModelId: undefined,
         projectId: targetProjectId,
         channelId,
@@ -3987,7 +3772,7 @@ export class CoreServer {
               timestamp: Date.now(),
             });
             this.kernel.pauseForQuota(run.id, Math.max(10000, resetAt - Date.now()));
-            const activeModel = freshIdentity.activeModelId || 'frontier API';
+            const activeModel = run.modelId;
             const modelProvider = activeModel.includes('/') ? activeModel.split('/')[0] : 'local';
             this.broadcastEvent('quota:paused', {
               runId: run.id,
@@ -4016,11 +3801,10 @@ export class CoreServer {
         },
         agentRepo: this.agentRepo,
         onModelSwitched: (newModelId: string) => {
+          recordRunModel(newModelId);
           freshIdentity.activeModelId = newModelId;
         },
-        getModelId: () => {
-          return modelOverride || this.agentRepo.getIdentity(freshIdentity.id)?.activeModelId || freshIdentity.activeModelId;
-        },
+        getModelId: getRunModel,
         getSteerDirectives: () => {
           const matchingSteers = this.pendingSteers.filter((s) => {
             if (s.channelId !== channelId) return false;
@@ -4175,7 +3959,7 @@ export class CoreServer {
           channelId,
           senderId: agent.id,
           senderType: 'agent',
-          content: `⏸️ **Autonomous Quota Guard Paused**: API rate limit or quota exceeded for \`${freshIdentity.activeModelId}\` at turn ${loopResult.interruptedTurn || 1}.\n\nState checkpoint has been safely persisted to SQLite. Scheduled to auto-resume at **${resetTimeStr}**. You can also click **"Resume Now"** or select another model and click **"Switch & Resume"** in the recovery banner above.`,
+          content: `⏸️ **Autonomous Quota Guard Paused**: API rate limit or quota exceeded for \`${run.modelId}\` at turn ${loopResult.interruptedTurn || 1}.\n\nState checkpoint has been safely persisted to SQLite. Scheduled to auto-resume at **${resetTimeStr}**. You can also click **"Resume Now"** or select another model and click **"Switch & Resume"** in the recovery banner above.`,
           productivityScore: 80,
         });
         this.broadcastEvent('message:created', {
@@ -4191,6 +3975,18 @@ export class CoreServer {
       }
 
       if (loopResult.isModelUnavailable || (loopResult.isError && loopResult.modelId)) {
+        const errorDetail = loopResult.error || loopResult.finalContent;
+        const affectedTaskId = triggerMsg?.taskId || run.taskId;
+        if (affectedTaskId && activeFenceToken !== undefined) {
+          try {
+            if (this.taskRepo.finishOwnedTaskLease(affectedTaskId, run.id, activeFenceToken, 'review')) {
+              this.broadcastEvent('task:updated', { taskId: affectedTaskId, status: 'review', reason: errorDetail });
+            }
+          } catch (error) {
+            console.warn('[KIN CORE] Could not release the task lease after model failure:', error);
+          }
+        }
+        this.kernel.transitionState(run.id, 'failed', errorDetail);
         await cleanupEphemeralWorktree();
         this.activeAgentExecutions.delete(agent.id);
         this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
@@ -4199,14 +3995,14 @@ export class CoreServer {
           agentId: freshIdentity.id,
           agentName: agent.displayName,
           channelId,
-          modelId: loopResult.modelId || freshIdentity.activeModelId,
-          error: loopResult.error || loopResult.finalContent,
+          modelId: loopResult.modelId || run.modelId || '',
+          error: errorDetail,
         });
         const errorNotice = this.channelService.sendMessage({
           channelId,
           senderId: agent.id,
           senderType: 'agent',
-          content: `⚠️ **Model Unavailable**: Selected model \`${loopResult.modelId || freshIdentity.activeModelId}\` cannot be reached.\n\n**Details:** ${loopResult.error || 'Connection or authorization error'}\n\n*Automatic fallback is disabled to ensure you maintain full control over which models are executed. Please configure provider credentials in Settings or choose an alternative model in the Model Selector.*`,
+          content: `⚠️ **Model Unavailable**: ${run.modelId ? `Selected model \`${run.modelId}\` cannot be reached.` : 'No model is configured for this agent.'}\n\n**Details:** ${loopResult.error || 'Connection or authorization error'}\n\n*Configure provider credentials in Settings or choose a model in the Model Selector.*`,
           productivityScore: 0,
         });
         this.broadcastEvent('message:created', {
@@ -4296,7 +4092,7 @@ export class CoreServer {
                 worktreeInfo.worktreePath,
                 `KIN agent ${freshIdentity.displayName} automated task ${run.id}`
               );
-              const defaultBranch = (typeof project?.settings?.defaultBranch === 'string' && project.settings.defaultBranch) ? project.settings.defaultBranch : 'main';
+              const defaultBranch = typeof project?.settings?.defaultBranch === 'string' ? project.settings.defaultBranch : undefined;
               const mergeRes = await worktreeManager.verifyAndMerge(
                 worktreeInfo.worktreePath,
                 worktreeInfo.branch,
@@ -4306,8 +4102,6 @@ export class CoreServer {
                 worktreeMergeFailed = true;
                 worktreeMergeError = mergeRes.error || 'Worktree merge failed';
                 worktreeCommitSha = null;
-                await worktreeManager.removeWorktree(worktreeInfo.worktreePath);
-                await worktreeManager.deleteBranch(worktreeInfo.branch);
                 console.warn('[KIN CORE] Worktree merge conflict/error:', worktreeMergeError);
               } else if (mergeRes.commitSha) {
                 worktreeCommitSha = mergeRes.commitSha;
@@ -4319,16 +4113,13 @@ export class CoreServer {
           } catch (wtMergeErr: any) {
             worktreeMergeFailed = true;
             worktreeMergeError = wtMergeErr?.message || String(wtMergeErr);
-            if (worktreeInfo) {
-              try {
-                const worktreeManager = new WorktreeManager(repoRoot);
-                await worktreeManager.removeWorktree(worktreeInfo.worktreePath);
-                await worktreeManager.deleteBranch(worktreeInfo.branch);
-              } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
-            }
             console.warn('[KIN CORE] Worktree merge/cleanup error:', wtMergeErr);
           }
-          this.preservedWorktrees.delete(run.id);
+          if (worktreeMergeFailed) {
+            this.preservedWorktrees.set(run.id, { ...worktreeInfo, repoRoot });
+          } else {
+            this.preservedWorktrees.delete(run.id);
+          }
         }
       }
 
@@ -4336,17 +4127,17 @@ export class CoreServer {
         const diagMsg = `Worktree verification and merge to base branch failed: ${worktreeMergeError || 'Unknown merge conflict/failure'}`;
         this.kernel.transitionState(run.id, 'failed', diagMsg);
         const activeTaskId = triggerMsg?.taskId || run?.taskId;
-        if (activeTaskId) {
+        if (activeTaskId && activeFenceToken !== undefined) {
           try {
-            this.taskRepo.updateTaskStatus(activeTaskId, 'blocked');
-            this.taskRepo.releaseTaskLease(activeTaskId, run.id, true);
-            EventLedger.getInstance().record({
-              eventType: 'TASK_BLOCKED',
-              entityType: 'task',
-              entityId: activeTaskId,
-              payload: { runId: run.id, reason: diagMsg },
-            });
-            this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'blocked', reason: diagMsg });
+            if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'blocked', true)) {
+              EventLedger.getInstance().record({
+                eventType: 'TASK_BLOCKED',
+                entityType: 'task',
+                entityId: activeTaskId,
+                payload: { runId: run.id, reason: diagMsg },
+              });
+              this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'blocked', reason: diagMsg });
+            }
           } catch (tErr) {
             console.warn('[KIN CORE] Notice updating task status to blocked on merge failure:', tErr);
           }
@@ -4358,7 +4149,7 @@ export class CoreServer {
           channelId,
           senderId: agent.id,
           senderType: 'agent',
-          content: `⚠️ ${diagMsg}`,
+          content: `⚠️ ${diagMsg}\n\nThe source worktree was retained for review on branch \`${worktreeInfo?.branch}\`.`,
           parentMessageId: threadParentId,
           productivityScore: 0,
         });
@@ -4470,9 +4261,9 @@ export class CoreServer {
           this.kernel.transitionState(run.id, 'cancelled', reason);
         }
         const activeTaskId = triggerMsg?.taskId || run?.taskId;
-        if (activeTaskId) {
+        if (activeTaskId && activeFenceToken !== undefined) {
           try {
-            this.taskRepo.releaseTaskLease(activeTaskId, run.id, wasAlreadyFailed);
+            this.taskRepo.releaseTaskLease(activeTaskId, run.id, wasAlreadyFailed, activeFenceToken);
           } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
         }
       } else if (
@@ -4488,17 +4279,17 @@ export class CoreServer {
         const failMsg = `Agent execution recorded action errors during turn execution: ${errorList}`;
         this.kernel.transitionState(run.id, 'failed', failMsg);
         const activeTaskId = triggerMsg?.taskId || run?.taskId;
-        if (activeTaskId) {
+        if (activeTaskId && activeFenceToken !== undefined) {
           try {
-            this.taskRepo.updateTaskStatus(activeTaskId, 'review');
-            this.taskRepo.releaseTaskLease(activeTaskId, run.id, true);
-            EventLedger.getInstance().record({
-              eventType: 'TASK_REVIEW_REQUIRED',
-              entityType: 'task',
-              entityId: activeTaskId,
-              payload: { runId: run.id, reason: failMsg },
-            });
-            this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: failMsg });
+            if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'review', true)) {
+              EventLedger.getInstance().record({
+                eventType: 'TASK_REVIEW_REQUIRED',
+                entityType: 'task',
+                entityId: activeTaskId,
+                payload: { runId: run.id, reason: failMsg },
+              });
+              this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: failMsg });
+            }
           } catch (tErr) {
             console.warn('[KIN CORE] Notice updating task status to review on action errors:', tErr);
           }
@@ -4523,33 +4314,34 @@ export class CoreServer {
         const failMsg = loopResult.reason || `Turn limit of ${loopResult.turnCount} reached without task completion.`;
         this.kernel.transitionState(run.id, 'failed', failMsg);
         const activeTaskId = triggerMsg?.taskId || run?.taskId;
-        if (activeTaskId) {
+        if (activeTaskId && activeFenceToken !== undefined) {
           try {
-            const currentTask = this.taskRepo.getTask(activeTaskId);
-            const retryCount = (currentTask?.retryCount ?? 0) + 1;
-            const nextStatus = retryCount >= 5 ? 'failed' : 'ready';
-            this.db.execute(
-              `UPDATE tasks
-               SET status = ?,
-                   assigned_agent_id = CASE WHEN ? = 'ready' THEN NULL ELSE assigned_agent_id END,
-                   claimed_by_run_id = NULL,
-                   lease_expires_at = NULL,
-                   retry_count = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-              nextStatus,
-              nextStatus,
-              retryCount,
-              Date.now(),
-              activeTaskId
-            );
-            EventLedger.getInstance().record({
-              eventType: 'TASK_TURN_EXHAUSTION',
-              entityType: 'task',
-              entityId: activeTaskId,
-              payload: { runId: run.id, reason: failMsg, status: nextStatus },
+            const fenceToken = activeFenceToken;
+            const updated = this.db.transactionSync(() => {
+              const now = Date.now();
+              const row = this.db.queryOne<{ status: 'failed' | 'ready' }>(
+                `UPDATE tasks
+                 SET status = CASE WHEN retry_count + 1 >= 5 THEN 'failed' ELSE 'ready' END,
+                     assigned_agent_id = CASE WHEN retry_count + 1 < 5 THEN NULL ELSE assigned_agent_id END,
+                     claimed_by_run_id = NULL, lease_expires_at = NULL,
+                     retry_count = retry_count + 1, updated_at = ?
+                 WHERE id = ? AND status = 'running' AND claimed_by_run_id = ?
+                   AND fence_token = ? AND lease_expires_at > ?
+                 RETURNING status`,
+                now, activeTaskId, run.id, fenceToken, now
+              );
+              if (row?.status === 'failed') this.taskRepo.cascadeBlockDependents(activeTaskId);
+              return row;
             });
-            this.broadcastEvent('task:updated', { taskId: activeTaskId, status: nextStatus, reason: failMsg });
+            if (updated) {
+              EventLedger.getInstance().record({
+                eventType: 'TASK_TURN_EXHAUSTION',
+                entityType: 'task',
+                entityId: activeTaskId,
+                payload: { runId: run.id, reason: failMsg, status: updated.status },
+              });
+              this.broadcastEvent('task:updated', { taskId: activeTaskId, status: updated.status, reason: failMsg });
+            }
           } catch (tErr) {
             console.warn('[KIN CORE] Notice updating task status on turn exhaustion:', tErr);
           }
@@ -4597,17 +4389,14 @@ export class CoreServer {
           return;
         }
 
-        this.kernel.transitionState(run.id, 'completed');
-
         // Automatic DAG task advancement upon successful run completion
         const activeTaskId = triggerMsg?.taskId || run?.taskId;
-        if (activeTaskId) {
+        if (activeTaskId && activeFenceToken !== undefined) {
           try {
             const currentTask = this.taskRepo.getTask(activeTaskId);
-            if (currentTask && (currentTask.status === 'running' || currentTask.status === 'ready' || currentTask.status === 'review')) {
-              if (currentTask.status === 'ready') {
-                this.taskRepo.updateTaskStatus(activeTaskId, 'running');
-              }
+            if (currentTask && (currentTask.status === 'running' || currentTask.status === 'review') &&
+                currentTask.claimedByRunId === run.id && (currentTask.leaseExpiresAt ?? 0) > Date.now() &&
+                this.taskRepo.getFenceToken(activeTaskId) === activeFenceToken) {
               // Generate verifiable evidence record to gate task completion
               const evidenceId = `ev-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
               const expectedType = currentTask.verificationSpec?.expectedArtifactType;
@@ -4815,15 +4604,15 @@ export class CoreServer {
               } else {
                 // No verifiable proof produced: place task in review, do not mark completed
                 const reviewReason = 'Run completed without generating verified commit, artifact hash, or acceptance evidence.';
-                this.taskRepo.updateTaskStatus(activeTaskId, 'review');
-                this.taskRepo.releaseTaskLease(activeTaskId, run.id, false);
-                EventLedger.getInstance().record({
-                  eventType: 'TASK_REVIEW_REQUIRED',
-                  entityType: 'task',
-                  entityId: activeTaskId,
-                  payload: { runId: run.id, reason: reviewReason },
-                });
-                this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: reviewReason });
+                if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'review')) {
+                  EventLedger.getInstance().record({
+                    eventType: 'TASK_REVIEW_REQUIRED',
+                    entityType: 'task',
+                    entityId: activeTaskId,
+                    payload: { runId: run.id, reason: reviewReason },
+                  });
+                  this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: reviewReason });
+                }
               }
 
               // Advance all ready tasks in this goal to running and dispatch real worker runs
@@ -4879,12 +4668,14 @@ export class CoreServer {
           } catch (taskErr: any) {
             console.error('[KIN CORE] Error advancing DAG task status after run:', taskErr);
             try {
-              this.taskRepo.updateTaskStatus(activeTaskId, 'review');
-              this.taskRepo.releaseTaskLease(activeTaskId, run.id, true);
-              this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: taskErr?.message });
+              if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'review', true)) {
+                this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'review', reason: taskErr?.message });
+              }
             } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
           }
         }
+        // Recovery can reclaim tasks owned by terminal runs. Keep the run active through verification.
+        this.kernel.transitionState(run.id, 'completed');
       }
 
       // 8. Broadcast response message
@@ -5143,13 +4934,11 @@ export class CoreServer {
         );
       } catch {}
       const activeTaskId = triggerMsg?.taskId || run?.taskId;
-      if (activeTaskId) {
+      if (activeTaskId && run?.id && activeFenceToken !== undefined) {
         try {
-          if (run?.id) {
-            this.taskRepo.releaseTaskLease(activeTaskId, run.id, true);
+          if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'failed', true)) {
+            this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'failed' });
           }
-          this.taskRepo.updateTaskStatus(activeTaskId, 'failed');
-          this.broadcastEvent('task:updated', { taskId: activeTaskId, status: 'failed' });
         } catch (err) { console.debug("[core_server] Suppressed exception in catch block:", err); }
       }
       this.broadcastEvent('agent:state', { agentId: agent.id, channelId, status: 'idle' });
@@ -5199,32 +4988,7 @@ export class CoreServer {
         }
         try {
           const admittedRun = this.kernel.admitNextQueuedRun();
-          if (admittedRun) {
-            const admittedAgent = this.agentRepo.getIdentity(admittedRun.agentId);
-            if (admittedAgent) {
-              this.broadcastEvent('run:admitted', { runId: admittedRun.id, agentId: admittedAgent.id });
-              let trigger = admittedRun.triggerMessageId
-                ? this.channelService.getMessage(admittedRun.triggerMessageId)
-                : undefined;
-              if (!trigger && admittedRun.taskId) {
-                const taskObj = this.taskRepo.getTask(admittedRun.taskId);
-                if (taskObj) {
-                  trigger = {
-                    id: `trigger-task-${admittedRun.id}`,
-                    channelId: admittedRun.channelId || channelId,
-                    senderId: 'system',
-                    content: `Execute task: ${taskObj.title}\n${taskObj.description || ''}`,
-                    taskId: taskObj.id,
-                  } as any;
-                }
-              }
-              this.enqueueChannelExecution(admittedRun.channelId || channelId, () =>
-                this.enqueueAgentExecution(admittedAgent.id, () =>
-                  this.executeAgentResponse(admittedAgent, admittedRun.channelId || channelId, trigger, 0, undefined, admittedRun.id)
-                )
-              );
-            }
-          }
+          if (admittedRun) this.executeAdmittedRun(admittedRun);
         } catch (admitErr) {
           console.warn('[KIN CORE] Notice admitting next queued run:', admitErr);
         }
@@ -5392,43 +5156,21 @@ export class CoreServer {
   }
 
   public computeModelAvailability(
-    activeModelId: string | undefined,
+    agent: Pick<AgentIdentity, 'id' | 'activeModelId'>,
+    defaultModelId: string | undefined,
     ollamaInfo: { online: boolean; models: string[] },
-    configuredProviders: Set<string>,
-    activeCredsCount: number
-  ): { modelAvailable: boolean; modelStatus: string } {
-    const modelId = (activeModelId || '').trim();
-    const isInherit = !modelId || modelId === 'inherit';
+  ): { effectiveModelId: string | null; modelAvailable: boolean; modelStatus: AgentModelStatus } {
+    const modelId = resolveConfiguredModelId(agent.activeModelId, defaultModelId);
+    if (!modelId) return { effectiveModelId: null, modelAvailable: false, modelStatus: 'unconfigured' };
 
-    if (isInherit) {
-      const hasLocal = ollamaInfo.online && Array.isArray(ollamaInfo.models) && ollamaInfo.models.length > 0;
-      const hasProv = activeCredsCount > 0;
-      const modelAvailable = hasLocal || hasProv;
-      const modelStatus = modelAvailable ? 'ready' : (ollamaInfo.online ? 'unconfigured' : 'offline');
-      return { modelAvailable, modelStatus };
-    }
+    const access = this.modelGateway.getModelAccess(modelId, agent.id);
+    if (access !== 'allowed') return { effectiveModelId: modelId, modelAvailable: false, modelStatus: access };
 
-    const colonIdx = modelId.indexOf(':');
-    const slashIdx = modelId.indexOf('/');
-    let prov = 'ollama';
-    if (slashIdx !== -1) {
-      prov = modelId.substring(0, slashIdx).toLowerCase();
-    } else if (colonIdx !== -1) {
-      const cand = modelId.substring(0, colonIdx).toLowerCase();
-      if (configuredProviders.has(cand) || ['openrouter', 'openai', 'anthropic', 'gemini', 'deepseek', 'groq', 'xai', 'azure', 'nvidia', 'custom'].includes(cand)) {
-        prov = cand;
-      }
-    }
-    const isOllama = prov === 'ollama';
-    const cleanModel = modelId.replace(/^ollama[\/:]/, '').toLowerCase();
-    const isLocalReady = isOllama && ollamaInfo.online && Array.isArray(ollamaInfo.models) && ollamaInfo.models.some((m) => {
-      const lower = m.toLowerCase();
-      return lower === cleanModel || lower.startsWith(cleanModel) || cleanModel.startsWith(lower);
-    });
-    const isProvReady = !isOllama && (configuredProviders.has(prov) || this.modelGateway.getCustomEndpoint(prov) !== undefined);
-    const modelAvailable = isOllama ? isLocalReady : isProvReady;
-    const modelStatus = modelAvailable ? 'ready' : (isOllama && !ollamaInfo.online ? 'offline' : 'unconfigured');
-    return { modelAvailable, modelStatus };
+    const [provider, name] = this.modelGateway.parseModelId(modelId);
+    if (provider !== 'ollama') return { effectiveModelId: modelId, modelAvailable: true, modelStatus: 'unverified' };
+    const modelAvailable = ollamaInfo.online && hasInstalledOllamaModel(name, ollamaInfo.models);
+    const modelStatus = modelAvailable ? 'ready' : ollamaInfo.online ? 'unconfigured' : 'offline';
+    return { effectiveModelId: modelId, modelAvailable, modelStatus };
   }
 }
 

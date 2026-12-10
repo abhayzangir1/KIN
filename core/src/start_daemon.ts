@@ -8,21 +8,24 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { getDataDirectory } from './storage/data_directory.js';
+import { acquireDaemonOwnership } from './storage/daemon_ownership.js';
 
-const moduleDir = typeof import.meta !== 'undefined' && (import.meta as any)?.url
-  ? path.dirname(fileURLToPath((import.meta as any).url))
+const desktopToken = process.env.KIN_INTERNAL_DESKTOP_TOKEN;
+const desktopInstance = process.env.KIN_INTERNAL_DESKTOP_INSTANCE;
+if ((desktopToken !== undefined || desktopInstance !== undefined) &&
+    (!/^[a-f0-9]{64}$/.test(desktopToken ?? '') || !/^[a-f0-9]{64}$/.test(desktopInstance ?? ''))) {
+  throw new Error('The desktop supervisor supplied invalid launch credentials.');
+}
+
+const moduleUrl = import.meta.url;
+const moduleDir = moduleUrl
+  ? path.dirname(fileURLToPath(moduleUrl))
   : (typeof __dirname !== 'undefined' ? __dirname : process.cwd());
 
 // Automatically load .env if available
 const dataDirEnv = path.resolve(getDataDirectory(), '.env');
-const envCandidates = process.env.KIN_DATA_DIR
-  ? [
-      dataDirEnv,
-      path.resolve(process.cwd(), '.env'),
-      path.resolve(process.cwd(), '..', '.env'),
-      path.resolve(moduleDir, '../../.env'),
-      path.resolve(moduleDir, '../.env'),
-    ]
+const envCandidates = process.env.KIN_DATA_DIR?.trim()
+  ? [dataDirEnv]
   : [
       path.resolve(process.cwd(), '.env'),
       path.resolve(process.cwd(), '..', '.env'),
@@ -39,22 +42,29 @@ for (const envPath of envCandidates) {
     } catch (err) { console.debug("[start_daemon] Suppressed exception in catch block:", err); }
   }
 }
+delete process.env.KIN_INTERNAL_DESKTOP_TOKEN;
+delete process.env.KIN_INTERNAL_DESKTOP_INSTANCE;
 
-function resolveDbPath(): string {
+function resolveDbPath(dataDir: string): string {
   if (process.env.KIN_DB_PATH) {
     if (process.env.KIN_DB_PATH === ':memory:') {
       return ':memory:';
     }
     return path.resolve(process.env.KIN_DB_PATH);
   }
-  const dataDir = getDataDirectory();
   return path.resolve(dataDir, 'kin_storage.sqlite');
 }
 
-const dbPath = resolveDbPath();
-const port = parseInt(process.env.KIN_PORT || '54321', 10);
+const rawPort = process.env.KIN_PORT?.trim() || '54321';
+const port = Number(rawPort);
+if (!/^\d{1,5}$/.test(rawPort) || port > 65535) {
+  throw new Error('KIN_PORT must be an integer from 0 through 65535.');
+}
 
-const server = new CoreServer({ port, dbPath });
+const desktopIpc = desktopToken && desktopInstance ? { token: desktopToken, instance: desktopInstance } : undefined;
+const dataDir = getDataDirectory();
+const dbPath = acquireDaemonOwnership(dataDir, resolveDbPath(dataDir));
+const server = new CoreServer({ port, dbPath, requireIpcAuth: true, desktopIpc, environmentLoaded: true });
 
 function getDaemonErrorLogPath(): string {
   try {
@@ -94,21 +104,13 @@ process.on('unhandledRejection', (reason) => {
   }
 });
 
-server.start().then((actualPort) => {
+const startup = server.start().then((actualPort) => {
   console.log(`[KIN CORE] Workforce engine running on http://127.0.0.1:${actualPort}`);
-  const resolvedDataDir = getDataDirectory();
-  const tokenCandidates = [
-    path.join(resolvedDataDir, 'ipc_auth.token'),
-    path.join(resolvedDataDir, '.kin', 'ipc_auth.token'),
-  ];
-  for (const tp of tokenCandidates) {
-    if (fs.existsSync(tp)) {
-      const tok = fs.readFileSync(tp, 'utf8').trim();
-      if (tok) {
-        console.log(`[KIN CORE] Browser UI (authenticated): http://127.0.0.1:${actualPort} (authenticated via ${path.basename(tp)})`);
-        break;
-      }
-    }
+  if (process.connected) {
+    process.send?.({ type: 'kin-ready', port: actualPort, dataDirectory: dataDir }, () => {});
+  }
+  if (fs.existsSync(path.join(dataDir, 'ipc_auth.token'))) {
+    console.log(`[KIN CORE] Browser UI (authenticated): http://127.0.0.1:${actualPort} (authenticated via ipc_auth.token)`);
   }
   console.log(`[KIN CORE] Database: ${dbPath}`);
 }).catch((err) => {
@@ -116,17 +118,25 @@ server.start().then((actualPort) => {
   process.exit(1);
 });
 
-process.on('SIGINT', async () => {
-  console.log('\n[KIN CORE] Shutting down gracefully...');
-  await server.stop();
-  process.exit(0);
-});
+let shutdown: Promise<void> | undefined;
+function shutdownGracefully(reason: string): Promise<void> {
+  return shutdown ??= (async () => {
+    console.log(`[KIN CORE] Shutting down gracefully (${reason}).`);
+    try {
+      await startup;
+      await server.stop();
+    } catch (err) {
+      process.exitCode = 1;
+      console.error('[KIN CORE] Error during shutdown:', err);
+    } finally {
+      process.stdin.pause();
+      if (process.connected) process.disconnect?.();
+    }
+  })();
+}
 
-process.on('SIGTERM', async () => {
-  console.log('\n[KIN CORE] Received SIGTERM. Shutting down...');
-  await server.stop();
-  process.exit(0);
-});
+process.on('SIGINT', () => { void shutdownGracefully('SIGINT'); });
+process.on('SIGTERM', () => { void shutdownGracefully('SIGTERM'); });
 
 // ============================================================================
 // PARENT PROCESS WATCHDOG
@@ -146,19 +156,8 @@ function setupParentProcessWatchdog(): void {
     return;
   }
 
-  let isShuttingDown = false;
   const triggerGracefulShutdown = async (reason: string) => {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-    console.warn(
-      `[KIN CORE WATCHDOG] Host parent process (PID ${initialPpid}) termination detected (${reason}). Initiating graceful daemon shutdown...`
-    );
-    try {
-      await server.stop();
-    } catch (stopErr) {
-      console.error('[KIN CORE WATCHDOG] Error stopping server during parent termination:', stopErr);
-    }
-    process.exit(0);
+    await shutdownGracefully(`parent PID ${initialPpid}: ${reason}`);
   };
 
   // Immediate detection: If stdin is a pipe connected to the host parent,
@@ -178,7 +177,7 @@ function setupParentProcessWatchdog(): void {
   const intervalMs = parseInt(process.env.KIN_WATCHDOG_INTERVAL_MS || '2500', 10);
 
   const watchdog = setInterval(async () => {
-    if (isShuttingDown) {
+    if (shutdown) {
       clearInterval(watchdog);
       return;
     }

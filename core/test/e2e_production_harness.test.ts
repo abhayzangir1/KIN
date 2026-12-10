@@ -4,7 +4,7 @@
 // health telemetry, security boundaries, and desktop sidecar integrity.
 // ============================================================================
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -48,6 +48,37 @@ describe('KIN Production Readiness & End-to-End Verification Harness', () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     } catch {}
+  });
+
+  it('records the model actually invoked for a message-triggered run', async () => {
+    const auth = { 'x-ipc-token': server.getIpcAuthToken() };
+    const state = await request('GET', '/api/state', auth);
+    expect(state.statusCode).toBe(200);
+    const { agents, channels } = state.json();
+    const boss = agents.find((agent: { isOrchestrator: boolean }) => agent.isOrchestrator);
+    const channel = channels.find((item: { name: string }) => item.name === 'general');
+    expect(boss).toBeDefined();
+    expect(channel).toBeDefined();
+
+    const modelId = 'ollama/fixture-model';
+    const patched = await request('PATCH', `/api/agents/${boss.id}`, auth, { activeModelId: modelId });
+    expect(patched.statusCode).toBe(200);
+    const invoked = vi.spyOn(server.modelGateway, 'invoke').mockResolvedValue({
+      content: 'Fixture reply.', modelId, provider: 'ollama', durationMs: 1,
+      tokensUsed: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+    });
+    try {
+      const posted = await request('POST', `/api/channels/${channel.id}/messages`, auth, { content: '@Boss Reply to this fixture.' });
+      expect(posted.statusCode).toBe(201);
+      const { message } = posted.json();
+      await expect.poll(() => server.getDatabase().queryOne(
+        'SELECT state, model_id FROM agent_runs WHERE trigger_message_id = ?', message.id,
+      ), { timeout: 5000 }).toEqual({ state: 'completed', model_id: modelId });
+      expect(invoked).toHaveBeenCalledWith(expect.objectContaining({ modelId, disableFallback: true }));
+    } finally {
+      invoked.mockRestore();
+      await request('PATCH', `/api/agents/${boss.id}`, auth, { activeModelId: boss.activeModelId });
+    }
   });
 
   // Helper function for HTTP requests

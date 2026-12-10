@@ -1,5 +1,6 @@
 import * as http from 'node:http';
 import type { CoreServer } from '../core_server.js';
+import type { AgentIdentity } from '../../domain/types.js';
 import type { KinDatabase } from '../../storage/db.js';
 import type { WorkspaceRepository } from '../../domain/workspace_repository.js';
 import type { AgentRepository } from '../../domain/agent_repository.js';
@@ -23,7 +24,6 @@ import type { BrowserController } from '../../browser/browser_controller.js';
 import type { ComputerSupervisor } from '../../computer/computer_supervisor.js';
 import type { RecoveryEngine } from '../../recovery/recovery_engine.js';
 import type { FinancialSafetyShield } from '../../policy/financial_safety.js';
-import type { WakeupQueue } from '../../kernel/wakeup_queue.js';
 import type { TypedRunnerAdapter } from '../../kernel/runner_adapter.js';
 
 export abstract class BaseController {
@@ -52,7 +52,6 @@ export abstract class BaseController {
   public get computerSupervisor(): ComputerSupervisor { return this.server.computerSupervisor; }
   public get recoveryEngine(): RecoveryEngine { return this.server.recoveryEngine; }
   public get financialSafety(): FinancialSafetyShield { return this.server.financialSafety; }
-  public get wakeupQueue(): WakeupQueue { return this.server.wakeupQueue; }
   public get nativeRunnerAdapter(): TypedRunnerAdapter { return this.server.nativeRunnerAdapter; }
   public get checkpointRepo() {
     return {
@@ -65,7 +64,6 @@ export abstract class BaseController {
   public get dbPath(): string { return this.server.dbPath; }
   public get port(): number { return this.server.port; }
   public get requireIpcAuth(): boolean { return this.server.requireIpcAuth; }
-  public get ipcAuthToken(): string { return this.server.ipcAuthToken; }
   public get activeAgentExecutions() { return this.server.activeAgentExecutions; }
   public get runAbortControllers() { return this.server.runAbortControllers; }
   public get agentQueues() { return this.server.agentQueues; }
@@ -104,12 +102,11 @@ export abstract class BaseController {
   }
 
   public computeModelAvailability(
-    activeModelId: string | undefined,
+    agent: Pick<AgentIdentity, 'id' | 'activeModelId'>,
+    defaultModelId: string | undefined,
     ollamaInfo: { online: boolean; models: string[] },
-    configuredProviders: Set<string>,
-    activeCredsCount: number
-  ): { modelAvailable: boolean; modelStatus: string } {
-    return this.server.computeModelAvailability(activeModelId, ollamaInfo, configuredProviders, activeCredsCount);
+  ) {
+    return this.server.computeModelAvailability(agent, defaultModelId, ollamaInfo);
   }
 
   public getLocalOllamaModels(): Promise<{ online: boolean; models: string[] }> {

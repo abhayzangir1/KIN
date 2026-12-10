@@ -2,14 +2,14 @@
 ## Proposed product direction
 
 **Date:** 2026-10-17
-**Status:** Production Product Specification — Synchronized with KIN v1.0 Codebase
+**Status:** Archived proposal. See [Project status](../PROJECT_STATUS.md) for the current release acceptance criteria.
 **Product:** KIN
 **Intended category:** Local-first collaborative workspace for AI teammates working alongside humans
 **Platforms:** Windows, macOS, Linux
 **Distribution:** Open source (MIT License)
 **Primary UX:** Message-first collaborative workspace with Antigravity-Style Timed Autonomy
 
-> This document describes the authoritative product architecture and functional requirements implemented across the KIN desktop shell, core daemon, and user interface. For verification and test results, see [Project Status](PROJECT_STATUS.md).
+> The requirements below describe the proposed desktop shell, core daemon, and user interface at the time of writing.
 
 ---
 
@@ -147,7 +147,7 @@ Dream-RSI is retained as a future research pattern for suitable long-horizon dis
 
 # 1. Vision
 
-KIN's target experience is a local-first desktop workspace where a human can describe an outcome and receive help from agents, tasks, tools, and automation while retaining control. The requirements below describe intended behavior; see [Current implementation notes](PROJECT_STATUS.md) for the source-level inventory.
+KIN's target experience is a local-first desktop workspace where a human can describe an outcome and receive help from agents, tasks, tools, and automation while retaining control. The requirements below describe intended behavior; see [Current implementation notes](../PROJECT_STATUS.md) for the source-level inventory.
 
 The product combines:
 
@@ -1213,7 +1213,7 @@ The following are reference sources, not mandatory dependencies:
 
 # 30. Capability Evolution — Proposed Governed Computer Use & Timed Autonomy
 
-> Sections 30–31 are retained design proposals, not a report of current implementation. Present-tense wording in these sections describes the intended product behavior. Consult [Current implementation notes](PROJECT_STATUS.md) for source-checked implementation scope and limitations.
+> Sections 30–31 are retained design proposals, not a report of current implementation. Present-tense wording in these sections describes the intended product behavior. Consult [Current implementation notes](../PROJECT_STATUS.md) for source-checked implementation scope and limitations.
 
 ### 30.1 In-App Scheduler & Timed Autonomy
 - **Antigravity-Style Scheduler:** Agents can wake themselves using non-blocking timers (`schedule` / `timer`) rather than busy-polling on GPU/CPU.

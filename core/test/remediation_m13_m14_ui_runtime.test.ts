@@ -1,9 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CoreServer } from '../src/server/core_server.js';
 import { ComputerSupervisor } from '../src/computer/computer_supervisor.js';
+import { SecretVault } from '../src/security/secret_vault.js';
 
 describe('Milestones 13 & 14: UI & Desktop Runtime Production Verification Suite', () => {
   let tempDir: string;
@@ -13,7 +15,9 @@ describe('Milestones 13 & 14: UI & Desktop Runtime Production Verification Suite
   let port: number;
 
   beforeAll(async () => {
-    process.env.KIN_GITHUB_CLIENT_ID = 'test-github-client-id-12345';
+    vi.stubEnv('KIN_GITHUB_CLIENT_ID', 'test-github-client-id-12345');
+    vi.stubEnv('KIN_GITHUB_CLIENT_SECRET', 'local-fixture-github-client-secret');
+    vi.stubEnv('KIN_GOOGLE_CLIENT_ID', undefined);
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ui-runtime-test-'));
     testDbPath = path.join(tempDir, 'test_ui_runtime.sqlite');
     testProjectDir = path.join(tempDir, 'project');
@@ -25,7 +29,7 @@ describe('Milestones 13 & 14: UI & Desktop Runtime Production Verification Suite
   });
 
   afterAll(async () => {
-    delete process.env.KIN_GITHUB_CLIENT_ID;
+    vi.unstubAllEnvs();
     await server.stop();
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -36,17 +40,147 @@ describe('Milestones 13 & 14: UI & Desktop Runtime Production Verification Suite
   // Feature 70: OAuth Flow URL Generation & State Security
   // --------------------------------------------------------------------------
   describe('Feature 70: OAuth Flow URL Generation and Security', () => {
+    const authorize = (port: number) => fetch(`http://127.0.0.1:${port}/api/oauth/authorize/github`, { method: 'POST' });
+
+    it('blocks authorization initiation while cloud egress is disabled', async () => {
+      expect(server.egressConsent.masterEgressEnabled).toBe(false);
+      const res = await authorize(port);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ success: false, code: 'EGRESS_BLOCKED' });
+    });
+
     it('generates genuine OAuth authorization URLs with required state and callback parameters when configured', async () => {
-      const res = await fetch(`http://127.0.0.1:${port}/api/oauth/authorize/github`, {
-        method: 'POST',
+      server.egressConsent.masterEgressEnabled = true;
+      try {
+        const res = await authorize(port);
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.success).toBe(true);
+        const authorization = new URL(data.authUrl);
+        expect(authorization.searchParams.get('client_id')).toBe('test-github-client-id-12345');
+        expect(authorization.searchParams.get('state')).toBe(data.state);
+        expect(authorization.searchParams.get('redirect_uri')).toBe(`http://127.0.0.1:${port}/api/oauth/callback`);
+        expect(authorization.searchParams.get('code_challenge_method')).toBe('S256');
+      } finally {
+        server.egressConsent.masterEgressEnabled = false;
+      }
+    });
+
+    it('exchanges an authorization code once for its originating profile and never copies grants to a different login', async () => {
+      const other = new CoreServer({ port: 0, dbPath: path.join(tempDir, 'other-oauth.sqlite'), defaultRepoPath: testProjectDir });
+      const nativeFetch = globalThis.fetch;
+      const requests: { body: URLSearchParams; redirect?: RequestRedirect }[] = [];
+      const tokens = ['oauth-fixture-account-one', 'oauth-fixture-account-two'];
+      vi.stubGlobal('fetch', async (resource: RequestInfo | URL, init?: RequestInit) => {
+        if (String(resource) !== 'https://github.com/login/oauth/access_token') return nativeFetch(resource, init);
+        expect(init?.body).toBeInstanceOf(URLSearchParams);
+        requests.push({ body: init!.body as URLSearchParams, redirect: init?.redirect });
+        return Response.json({ access_token: tokens[requests.length - 1], token_type: 'bearer' });
       });
-      expect(res.status).toBe(200);
-      const data: any = await res.json();
-      expect(data.success).toBe(true);
-      expect(data.authUrl).toBeDefined();
-      expect(typeof data.authUrl).toBe('string');
-      expect(data.authUrl).toContain('test-github-client-id-12345');
-      expect(data.authUrl).toContain(`state=${encodeURIComponent(data.state)}`);
+      server.egressConsent.masterEgressEnabled = true;
+      try {
+        const otherPort = await other.start();
+        other.egressConsent.masterEgressEnabled = true;
+        const begin = async () => {
+          const response = await authorize(port);
+          expect(response.status).toBe(200);
+          return new URL((await response.json()).authUrl);
+        };
+        const callback = (originPort: number, auth: URL) => nativeFetch(
+          `http://127.0.0.1:${originPort}/api/oauth/callback?${new URLSearchParams({ code: 'fixture-authorization-code', state: auth.searchParams.get('state')! })}`,
+        );
+        const first = await begin();
+        expect((await callback(otherPort, first)).status).toBe(400);
+        expect(requests).toHaveLength(0);
+        const success = await callback(port, first);
+        expect(success.status).toBe(200);
+        expect(await success.text()).not.toContain(tokens[0]);
+        expect(requests).toHaveLength(1);
+        expect(requests[0].redirect).toBe('error');
+        expect(requests[0].body.get('redirect_uri')).toBe(first.searchParams.get('redirect_uri'));
+        const verifier = requests[0].body.get('code_verifier');
+        expect(verifier).toBeTruthy();
+        expect(createHash('sha256').update(verifier!).digest('base64url')).toBe(first.searchParams.get('code_challenge'));
+        expect((await callback(port, first)).status).toBe(400);
+        expect(requests).toHaveLength(1);
+
+        const saved = () => server.db.query<{ id: string; secret_hash: string; scoped_grants_json: string }>(
+          "SELECT id, secret_hash, scoped_grants_json FROM managed_credentials WHERE provider = 'github'",
+        );
+        let rows = saved();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].secret_hash).not.toBe(tokens[0]);
+        expect(SecretVault.getInstance().decrypt(rows[0].secret_hash)).toBe(tokens[0]);
+        const firstId = rows[0].id;
+        server.db.execute('UPDATE managed_credentials SET scoped_grants_json = ? WHERE id = ?', '["mcp"]', firstId);
+        expect((await callback(port, await begin())).status).toBe(200);
+        rows = saved();
+        expect(rows).toHaveLength(2);
+        const second = rows.find(row => row.id !== firstId);
+        expect(SecretVault.getInstance().decrypt(second!.secret_hash)).toBe(tokens[1]);
+        expect(second?.scoped_grants_json).toBe('[]');
+        expect(other.db.query('SELECT id FROM managed_credentials')).toHaveLength(0);
+
+        const revoked = await begin();
+        server.egressConsent.masterEgressEnabled = false;
+        expect((await callback(port, revoked)).status).toBe(400);
+        expect(requests).toHaveLength(2);
+      } finally {
+        server.egressConsent.masterEgressEnabled = false;
+        vi.unstubAllGlobals();
+        await other.stop();
+      }
+    });
+
+    it.each([
+      { provider: 'google', authorizeHost: 'accounts.google.com', tokenUrl: 'https://oauth2.googleapis.com/token', callbackHost: '127.0.0.1' },
+      { provider: 'slack', authorizeHost: 'slack.com', tokenUrl: 'https://slack.com/api/oauth.v2.access', callbackHost: 'localhost' },
+    ])('exchanges $provider authorization using its provider-specific request', async ({ provider, authorizeHost, tokenUrl, callbackHost }) => {
+      const prefix = `KIN_${provider.toUpperCase()}`;
+      const originalId = process.env[`${prefix}_CLIENT_ID`];
+      const originalSecret = process.env[`${prefix}_CLIENT_SECRET`];
+      process.env[`${prefix}_CLIENT_ID`] = `fixture-${provider}-client`;
+      process.env[`${prefix}_CLIENT_SECRET`] = `fixture-${provider}-secret`;
+      const nativeFetch = globalThis.fetch;
+      const token = `private-${provider}-fixture-token`;
+      let exchange: URLSearchParams | undefined;
+      vi.stubGlobal('fetch', async (resource: RequestInfo | URL, init?: RequestInit) => {
+        if (String(resource) !== tokenUrl) return nativeFetch(resource, init);
+        expect(init?.redirect).toBe('error');
+        exchange = init?.body as URLSearchParams;
+        return Response.json(provider === 'slack' ? { ok: true, authed_user: { access_token: token } } : { access_token: token });
+      });
+      server.egressConsent.masterEgressEnabled = true;
+      try {
+        const res = await nativeFetch(`http://127.0.0.1:${port}/api/oauth/authorize/${provider}`, { method: 'POST' });
+        expect(res.status).toBe(200);
+        const auth = new URL((await res.json()).authUrl);
+        expect(auth.hostname).toBe(authorizeHost);
+        expect(auth.searchParams.get('code_challenge_method')).toBe('S256');
+        if (provider === 'slack') {
+          expect(auth.searchParams.get('scope')).toBe('');
+          expect(auth.searchParams.get('user_scope')).toBe('chat:write,channels:read,channels:history');
+        }
+        const callback = new URL(auth.searchParams.get('redirect_uri')!);
+        expect(callback.hostname).toBe(callbackHost);
+        callback.searchParams.set('code', 'provider-fixture-code');
+        callback.searchParams.set('state', auth.searchParams.get('state')!);
+        const done = await nativeFetch(callback);
+        expect(done.status).toBe(200);
+        expect(await done.text()).not.toContain(token);
+        expect(exchange?.get('client_id')).toBe(`fixture-${provider}-client`);
+        expect(exchange?.has('code_verifier')).toBe(true);
+        expect(exchange?.has('client_secret')).toBe(provider !== 'slack');
+        const credential = server.db.queryOne<{ secret_hash: string }>('SELECT secret_hash FROM managed_credentials WHERE provider = ?', provider);
+        expect(SecretVault.getInstance().decrypt(credential!.secret_hash)).toBe(token);
+      } finally {
+        server.egressConsent.masterEgressEnabled = false;
+        vi.unstubAllGlobals();
+        if (originalId === undefined) delete process.env[`${prefix}_CLIENT_ID`];
+        else process.env[`${prefix}_CLIENT_ID`] = originalId;
+        if (originalSecret === undefined) delete process.env[`${prefix}_CLIENT_SECRET`];
+        else process.env[`${prefix}_CLIENT_SECRET`] = originalSecret;
+      }
     });
 
     it('returns HTTP 400 with helpful error when OAuth provider credentials are not configured', async () => {

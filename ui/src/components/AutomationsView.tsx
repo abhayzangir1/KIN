@@ -826,10 +826,10 @@ export const AutomationsView: React.FC = () => {
                           : 'bg-kin-card text-kin-muted border border-kin-border'
                       }`}
                     >
-                      {s.status}
+                      {s.dispatchInProgress ? 'Dispatching' : s.status}
                     </span>
 
-                    {s.status === 'active' && remainingSec !== null && (
+                    {s.status === 'active' && !s.dispatchInProgress && remainingSec !== null && (
                       <span className="flex items-center space-x-1 font-mono text-[11px] text-cyan-300 bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/40">
                         <Clock className="w-3 h-3 text-cyan-400" />
                         <span>Fires in {remainingSec}s</span>
@@ -895,7 +895,7 @@ export const AutomationsView: React.FC = () => {
                     </button>
                   )}
 
-                  {s.status === 'active' && (
+                  {s.status === 'active' && !s.dispatchInProgress && (
                     <button
                       onClick={() => handleTrigger(s.id)}
                       className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/40 text-xs font-medium transition cursor-pointer"
@@ -914,7 +914,7 @@ export const AutomationsView: React.FC = () => {
                     <Activity className="w-3.5 h-3.5 text-purple-400" />
                   </button>
 
-                  {s.status === 'active' && (
+                  {(s.status === 'active' || s.status === 'paused') && !s.dispatchInProgress && (
                     <button
                       onClick={() => handleCancel(s.id)}
                       className="p-1.5 rounded-lg bg-red-600/10 hover:bg-red-600/20 text-red-400 border border-red-500/30 transition cursor-pointer"

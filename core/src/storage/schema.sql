@@ -342,6 +342,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     target_agent_id TEXT REFERENCES agent_identities(id) ON DELETE SET NULL,
+    requested_target_agent_id TEXT,
     type TEXT NOT NULL CHECK (type IN ('one_shot', 'cron')),
     name TEXT,
     prompt TEXT NOT NULL,
@@ -356,6 +357,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     next_run_at INTEGER NOT NULL,
     last_run_at INTEGER,
     last_error TEXT,
+    dispatch_claim_id TEXT,
+    dispatch_owner_pid INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -440,6 +443,7 @@ CREATE TABLE IF NOT EXISTS managed_credentials (
     scoped_grants_json TEXT NOT NULL DEFAULT '[]',
     max_spend_tokens INTEGER,
     current_spend_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_month_start INTEGER,
     is_active BOOLEAN NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL

@@ -13,6 +13,8 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
 
   beforeAll(async () => {
     process.env.KIN_GITHUB_CLIENT_ID = 'test-github-client-m13';
+    const previousSecret = process.env.KIN_GITHUB_CLIENT_SECRET;
+    process.env.KIN_GITHUB_CLIENT_SECRET = 'test-github-secret-m13';
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-m13-ui-test-'));
     testDbPath = path.join(tempDir, 'test_m13_ui.sqlite');
     testProjectDir = path.join(tempDir, 'project');
@@ -21,6 +23,10 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
     server = new CoreServer({ port: 0, dbPath: testDbPath });
     port = await server.start();
     server.db.execute("UPDATE projects SET repo_path = ? WHERE id = 'proj-kin'", testProjectDir);
+    return () => {
+      if (previousSecret === undefined) delete process.env.KIN_GITHUB_CLIENT_SECRET;
+      else process.env.KIN_GITHUB_CLIENT_SECRET = previousSecret;
+    };
   });
 
   afterAll(async () => {
@@ -96,14 +102,20 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
   // ==========================================================================
   describe('Feature 75: OAuth Authorization URL Generation Contract', () => {
     it('returns valid authUrl for configured OAuth providers allowing browser launch', async () => {
-      const res = await fetch(`http://127.0.0.1:${port}/api/oauth/authorize/github`, { method: 'POST' });
-      expect(res.status).toBe(200);
-      const data: any = await res.json();
-      expect(data.success).toBe(true);
-      expect(data.authUrl).toBeDefined();
-      expect(typeof data.authUrl).toBe('string');
-      expect(data.authUrl).toMatch(/^https:\/\/github\.com\/login\/oauth\/authorize/);
-      expect(data.authUrl).toContain('client_id=test-github-client-m13');
+      const previous = server.egressConsent.masterEgressEnabled;
+      server.egressConsent.masterEgressEnabled = true;
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/oauth/authorize/github`, { method: 'POST' });
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.success).toBe(true);
+        const auth = new URL(data.authUrl);
+        expect(auth.origin + auth.pathname).toBe('https://github.com/login/oauth/authorize');
+        expect(auth.searchParams.get('client_id')).toBe('test-github-client-m13');
+        expect(auth.searchParams.get('code_challenge_method')).toBe('S256');
+      } finally {
+        server.egressConsent.masterEgressEnabled = previous;
+      }
     });
   });
 
@@ -153,6 +165,12 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
   // Feature 77: Model Assignment Status Return Contracts
   // ==========================================================================
   describe('Feature 77: Model Assignment Status Return Contracts', () => {
+    function updateAgent(suffix: string, body: object) {
+      return fetch(`http://127.0.0.1:${port}/api/agents/agent-boss${suffix}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+    }
+
     it('successfully updates model when agent is idle', async () => {
       const res = await fetch(`http://127.0.0.1:${port}/api/agents/agent-boss/model`, {
         method: 'PATCH',
@@ -166,7 +184,7 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
       expect(data.activeModelId).toBe('openai/gpt-4o');
     });
 
-    it('returns HTTP 409 Conflict when agent is actively running tasks', async () => {
+    it.each(['', '/model', '/contract'])('rejects model changes on %s while an agent is working', async (suffix) => {
       // Simulate agent-boss actively executing
       server.activeAgentExecutions.set('agent-boss', {
         agentId: 'agent-boss',
@@ -174,18 +192,51 @@ describe('Milestone 13: UI/UX State, Dynamic Ports, Facade Remediation & Contrac
         startedAt: Date.now(),
       });
 
-      const res = await fetch(`http://127.0.0.1:${port}/api/agents/agent-boss/model`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ activeModelId: 'anthropic/claude-3-7-sonnet' }),
+      try {
+        const res = await updateAgent(suffix, { activeModelId: 'anthropic/claude-3-7-sonnet' });
+        expect(res.status).toBe(409);
+        expect((await res.json()).error).toContain('actively working');
+      } finally {
+        server.activeAgentExecutions.delete('agent-boss');
+      }
+    });
+
+    it.each(['', '/model', '/contract'])('requires the requested project to own the agent on %s', async (suffix) => {
+      const before = server.agentRepo.getIdentity('agent-boss');
+      const res = await updateAgent(suffix, { projectId: 'other-project', activeModelId: 'ollama/scope-fixture' });
+      expect(res.status).toBe(404);
+      await res.arrayBuffer();
+      expect(server.agentRepo.getIdentity('agent-boss')).toEqual(before);
+    });
+
+    it.each(['', '/contract'])('leaves model and role intact when a combined update on %s is rejected', async suffix => {
+      const agent = server.agentRepo.getIdentity('agent-boss')!;
+      const definition = server.agentRepo.getDefinition(agent.definitionId);
+      const res = await updateAgent(suffix, {
+        activeModelId: 'ollama/rejected-fixture', roleTitle: 'Rejected role', capabilities: ['invalid-capability-fixture'],
       });
+      expect(res.status).toBe(400);
+      await res.arrayBuffer();
+      expect(server.agentRepo.getIdentity(agent.id)).toEqual(agent);
+      expect(server.agentRepo.getDefinition(agent.definitionId)).toEqual(definition);
+    });
 
-      expect(res.status).toBe(409);
-      const data: any = await res.json();
-      expect(data.error).toContain('actively working');
-
-      // Clear busy execution state
-      server.activeAgentExecutions.delete('agent-boss');
+    it('rolls back model and role writes if persisting a validated capability change fails', async () => {
+      const agent = server.agentRepo.getIdentity('agent-boss')!;
+      const definition = server.agentRepo.getDefinition(agent.definitionId);
+      server.db.execute(`CREATE TRIGGER fixture_reject_capability_write BEFORE UPDATE OF capabilities_json ON agent_definitions
+        BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`);
+      try {
+        const res = await updateAgent('/contract', {
+          activeModelId: 'ollama/rollback-fixture', roleTitle: 'Rolled back role', capabilities: ['fs:read'],
+        });
+        expect(res.status).toBe(500);
+        await res.arrayBuffer();
+        expect(server.agentRepo.getIdentity(agent.id)).toEqual(agent);
+        expect(server.agentRepo.getDefinition(agent.definitionId)).toEqual(definition);
+      } finally {
+        server.db.execute('DROP TRIGGER fixture_reject_capability_write');
+      }
     });
   });
 

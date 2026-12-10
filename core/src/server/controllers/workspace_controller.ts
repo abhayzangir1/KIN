@@ -297,17 +297,14 @@ export class WorkspaceController extends BaseController {
         const availableOnly = urlObj.searchParams.get('availableOnly') === '1' || urlObj.searchParams.get('availableOnly') === 'true';
 
         const ollamaInfo = await this.getLocalOllamaModels();
-        const activeCreds = this.db.query<any>('SELECT DISTINCT provider FROM managed_credentials WHERE is_active = 1');
-        const configuredProviders = new Set<string>(['ollama', ...activeCreds.map((c: any) => c.provider.toLowerCase())]);
 
         const agents = this.agentRepo.listIdentitiesByProject(projectId);
         let agentDisplays = agents.map((a) => {
           const def = this.agentRepo.getDefinition(a.definitionId);
-          const { modelAvailable, modelStatus } = this.computeModelAvailability(
-            a.activeModelId,
+          const modelAvailability = this.computeModelAvailability(
+            a,
+            def?.defaultModelId,
             ollamaInfo,
-            configuredProviders,
-            activeCreds.length
           );
 
           return {
@@ -322,8 +319,7 @@ export class WorkspaceController extends BaseController {
             isOrchestrator: a.isOrchestrator,
             projectId: a.projectId,
             assignedChannels: this.workspaceRepo.listAgentChannelIds(a.id, projectId),
-            modelAvailable,
-            modelStatus,
+            ...modelAvailability,
             capabilities: def?.capabilities || [],
           };
         });
@@ -353,17 +349,15 @@ export class WorkspaceController extends BaseController {
               assignedCids.map((cId) => '#' + (this.workspaceRepo.getChannel(cId)?.name || cId))
             )
           );
-          const modelName = ag.activeModelId.replace(/^ollama\//, '');
-          const isInstalled = ollamaInfo.online && ollamaInfo.models.some((m) => m === modelName || m.startsWith(modelName));
-          const modelStatus = !ollamaInfo.online ? 'offline' : isInstalled ? 'ready' : 'needs_download';
+          const modelAvailability = this.computeModelAvailability(ag, def?.defaultModelId, ollamaInfo);
           return {
             id: ag.id,
             displayName: ag.displayName,
             isOrchestrator: ag.isOrchestrator,
             role: def?.role || 'Specialist',
             activeModelId: ag.activeModelId,
-            modelInstalled: isInstalled,
-            modelStatus,
+            modelInstalled: modelAvailability.modelStatus === 'ready',
+            ...modelAvailability,
             assignedChannels: assignedNames,
             domainAuthority: def?.domainAuthority || [],
             capabilities: def?.capabilities || [],
@@ -623,19 +617,16 @@ export class WorkspaceController extends BaseController {
 
         // Fetch agents in active project
         const ollamaInfo = await this.getLocalOllamaModels();
-        const activeCreds = this.db.query<any>('SELECT DISTINCT provider FROM managed_credentials WHERE is_active = 1');
-        const configuredProviders = new Set<string>(['ollama', ...activeCreds.map((c: any) => c.provider.toLowerCase())]);
 
         const currentProjId = activeProject?.id || 'proj-kin';
         const agents = this.agentRepo.listIdentitiesByProject(currentProjId);
         const agentDisplays = agents.map((a) => {
           const def = this.agentRepo.getDefinition(a.definitionId);
           const assignedChannels = this.workspaceRepo.listAgentChannelIds(a.id, currentProjId);
-          const { modelAvailable, modelStatus } = this.computeModelAvailability(
-            a.activeModelId,
+          const modelAvailability = this.computeModelAvailability(
+            a,
+            def?.defaultModelId,
             ollamaInfo,
-            configuredProviders,
-            activeCreds.length
           );
 
           const agentMessages = this.db.query<{ count: number; avg_score: number; last_at: number }>(
@@ -674,8 +665,7 @@ export class WorkspaceController extends BaseController {
             isOrchestrator: a.isOrchestrator,
             projectId: a.projectId,
             assignedChannels,
-            modelAvailable,
-            modelStatus,
+            ...modelAvailability,
             capabilities: def?.capabilities || [],
             analytics: {
               messagesCount: agentMessages[0]?.count || 0,
@@ -1251,10 +1241,12 @@ export class WorkspaceController extends BaseController {
 
         let modelRes;
         try {
+          const reviewer = boss ?? this.agentRepo.getIdentity('agent-boss');
           modelRes = await this.modelGateway.invoke({
-            modelId: boss?.activeModelId || this.agentRepo.getIdentity('agent-boss')?.activeModelId || DEFAULT_FALLBACK_MODEL_ID,
+            modelId: reviewer ? this.agentRepo.getConfiguredModelId(reviewer) ?? '' : DEFAULT_FALLBACK_MODEL_ID,
             messages: [{ role: 'user', content: reviewPrompt }],
             callerAgentId: 'operator',
+            disableFallback: true,
           });
         } catch (err: any) {
           if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {

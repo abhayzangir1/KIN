@@ -1,29 +1,68 @@
 // ============================================================================
 // KIN RFC 8252 OAUTH LOOPBACK HANDLER
-// Handles 1-click single-sign-on OAuth flows for GitHub, Google, and Slack
-// eliminating manual API key generation and token copy-pasting.
+// Handles authorization-code flows for GitHub, Google, and Slack.
 // ============================================================================
 
 import * as crypto from 'node:crypto';
-import * as dns from 'node:dns';
+import dns from 'node:dns';
+import https from 'node:https';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CredentialScanner } from '../security/credential_scanner.js';
+import type { KinDatabase } from '../storage/db.js';
 import {
   assertEgressAllowed,
   EgressBlockedError,
   type EgressConsentSettings,
 } from '../security/egress_policy.js';
 import { isBlockedSsrfIp } from '../security/ssrf_guard.js';
+import { saveMcpOAuthCredential, type McpOAuthBinding, type McpOAuthCredential } from '../security/mcp_oauth_credential.js';
+
+type OAuthProvider = 'github' | 'google' | 'slack';
+type EgressResolver = () => EgressConsentSettings | undefined;
+
+const providers = {
+  github: {
+    clientEnv: 'KIN_GITHUB_CLIENT_ID', secretEnv: 'KIN_GITHUB_CLIENT_SECRET', requiresSecret: true,
+    authorize: 'https://github.com/login/oauth/authorize', token: 'https://github.com/login/oauth/access_token',
+    scope: 'repo,read:user,workflow',
+  },
+  google: {
+    clientEnv: 'KIN_GOOGLE_CLIENT_ID', secretEnv: 'KIN_GOOGLE_CLIENT_SECRET', requiresSecret: false,
+    authorize: 'https://accounts.google.com/o/oauth2/v2/auth', token: 'https://oauth2.googleapis.com/token',
+    scope: 'openid profile email https://www.googleapis.com/auth/drive.readonly',
+  },
+  slack: {
+    clientEnv: 'KIN_SLACK_CLIENT_ID', requiresSecret: false,
+    authorize: 'https://slack.com/oauth/v2/authorize', token: 'https://slack.com/api/oauth.v2.access',
+    scope: 'chat:write,channels:read,channels:history',
+  },
+} as const;
+
+function getRedirectUri(provider: OAuthProvider, port: number): string {
+  return `http://${provider === 'slack' ? 'localhost' : '127.0.0.1'}:${port}/api/oauth/callback`;
+}
 
 interface PendingOAuthSession {
-  provider: 'github' | 'google' | 'slack';
-  state: string;
+  db: KinDatabase;
+  redirectUri: string;
+  clientId: string;
   codeVerifier: string;
   createdAt: number;
 }
 
+interface PendingMcpOAuthSession extends PendingOAuthSession {
+  provider: 'mcp';
+  binding: McpOAuthBinding;
+  issuer: string;
+  requireIssuer: boolean;
+  tokenEndpoint: string;
+  isCurrent: () => boolean;
+  onAuthorized: () => void;
+}
+
 export class OAuthHandler {
-  private static pendingSessions: Map<string, PendingOAuthSession> = new Map();
+  private static pendingSessions = new Map<string, PendingMcpOAuthSession | (PendingOAuthSession & { provider: OAuthProvider })>();
   private static egressConsentResolver?: () => EgressConsentSettings | undefined;
 
   public static setEgressConsentResolver(resolver?: () => EgressConsentSettings | undefined): void {
@@ -55,278 +94,168 @@ export class OAuthHandler {
     return { verifier, challenge };
   }
 
-  /**
-   * Spawns user's default browser to open authorization URL
-   */
-  public static openBrowser(url: string): void {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error(`Invalid OAuth browser URL protocol: ${parsed.protocol}`);
-      }
+  /** Opens a provider authorization page in the system browser for desktop callers. */
+  private static openBrowser(url: string): void {
+    const [command, ...args] = process.platform === 'win32'
+      ? [path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'), 'url.dll,FileProtocolHandler', url]
+      : [process.platform === 'darwin' ? 'open' : 'xdg-open', url];
+    const child = spawn(command, args, { windowsHide: true, stdio: 'ignore' });
+    child.on('error', err => console.warn('[OAuthHandler] System browser launch failed:', err.name));
+    child.unref();
+  }
 
-      let child;
-      if (process.platform === 'win32') {
-        const safeUrl = url.replace(/"/g, '');
-        child = spawn('cmd.exe', ['/c', 'start', '""', `"${safeUrl}"`], { windowsHide: true, stdio: 'ignore' });
-      } else if (process.platform === 'darwin') {
-        child = spawn('open', [url], { stdio: 'ignore' });
-      } else {
-        child = spawn('xdg-open', [url], { stdio: 'ignore' });
-      }
-      child.on('error', (err) => console.debug('[OAuthHandler] Suppressed browser spawn error:', err));
-      child.unref();
-    } catch (err) {
-      console.warn('[OAuthHandler] Failed to spawn system browser:', err);
+  public static startAuthFlow(
+    provider: OAuthProvider, db: KinDatabase, port: number, resolver: EgressResolver, openInSystemBrowser = false,
+  ): { authUrl: string; state: string; provider: OAuthProvider } {
+    const endpoints = providers[provider];
+    const clientId = process.env[endpoints.clientEnv]?.trim();
+    if (!clientId) throw new Error(`OAuth provider "${provider}" is not configured. Missing ${endpoints.clientEnv} environment variable.`);
+    if (endpoints.requiresSecret && !process.env[endpoints.secretEnv]?.trim()) {
+      throw new Error(`OAuth provider "${provider}" is not configured. Missing ${endpoints.secretEnv} environment variable.`);
     }
-  }
-
-  /**
-   * Starts an OAuth 2.0 PKCE flow for the requested provider.
-   */
-  public static startAuth(provider: 'github' | 'google' | 'slack', port: number = 54321): {
-    authUrl: string;
-    state: string;
-    provider: string;
-  } {
-    return this.startAuthFlow(provider, port);
-  }
-
-  public static startAuthFlow(provider: 'github' | 'google' | 'slack', port: number = 54321): {
-    authUrl: string;
-    state: string;
-    provider: string;
-  } {
+    assertEgressAllowed(endpoints.authorize, 'oauth', resolver);
     this.cleanExpiredSessions();
+    if (this.pendingSessions.size >= 128) throw new Error('Too many pending OAuth sign-ins. Wait for an existing session to expire.');
+    const redirectUri = getRedirectUri(provider, port);
     const state = crypto.randomBytes(24).toString('hex');
-    const { verifier, challenge } = this.generatePkce();
-
-    this.pendingSessions.set(state, {
-      provider,
-      state,
-      codeVerifier: verifier,
-      createdAt: Date.now(),
-    });
-
-    const redirectUri = `http://127.0.0.1:${port}/api/oauth/callback`;
-    let authUrl = '';
-
-    if (provider === 'github') {
-      const clientId = process.env.KIN_GITHUB_CLIENT_ID;
-      if (!clientId) {
-        throw new Error('OAuth provider "github" is not configured. Missing KIN_GITHUB_CLIENT_ID environment variable.');
-      }
-      authUrl = `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(
-        clientId
-      )}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo,read:user,workflow&state=${encodeURIComponent(
-        state
-      )}`;
-    } else if (provider === 'google') {
-      const clientId = process.env.KIN_GOOGLE_CLIENT_ID;
-      if (!clientId) {
-        throw new Error('OAuth provider "google" is not configured. Missing KIN_GOOGLE_CLIENT_ID environment variable.');
-      }
-      authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(
-        clientId
-      )}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=openid%20profile%20email%20https://www.googleapis.com/auth/drive.readonly&code_challenge=${encodeURIComponent(
-        challenge
-      )}&code_challenge_method=S256&state=${encodeURIComponent(state)}&access_type=offline`;
-    } else if (provider === 'slack') {
-      const clientId = process.env.KIN_SLACK_CLIENT_ID;
-      if (!clientId) {
-        throw new Error('OAuth provider "slack" is not configured. Missing KIN_SLACK_CLIENT_ID environment variable.');
-      }
-      authUrl = `https://slack.com/oauth/v2/authorize?client_id=${encodeURIComponent(
-        clientId
-      )}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=chat:write,channels:read,channels:history&state=${encodeURIComponent(
-        state
-      )}`;
-    }
-
-    // Launch system browser
-    if (authUrl) {
-      this.openBrowser(authUrl);
-    }
-
+    const pkce = this.generatePkce();
+    const target = new URL(endpoints.authorize);
+    target.search = new URLSearchParams({
+      client_id: clientId, redirect_uri: redirectUri, scope: provider === 'slack' ? '' : endpoints.scope,
+      response_type: 'code', state, code_challenge: pkce.challenge, code_challenge_method: 'S256',
+    }).toString();
+    if (provider === 'slack') target.searchParams.set('user_scope', endpoints.scope);
+    if (provider === 'google') target.searchParams.set('access_type', 'offline');
+    this.pendingSessions.set(state, { provider, db, redirectUri, clientId, codeVerifier: pkce.verifier, createdAt: Date.now() });
+    const authUrl = target.toString();
+    if (openInSystemBrowser) this.openBrowser(authUrl);
     return { authUrl, state, provider };
   }
 
-  /**
-   * Handles the redirect back to http://127.0.0.1:54321/api/oauth/callback?code=...&state=...
-   */
-  public static async handleCallback(
-    code: string,
-    state: string,
-    db: any,
-    port: number = 54321,
-    options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
-  ): Promise<{ success: boolean; html: string; provider?: string }> {
-    const resolver = this.getResolver(options);
-    this.cleanExpiredSessions();
-    const session = this.pendingSessions.get(state);
-
-    if (!session) {
-      return {
-        success: false,
-        html: this.renderHtmlPage({
-          success: false,
-          title: 'Authentication Session Expired',
-          message: 'The authorization session has expired or was invalid. Please return to KIN and click Sign In again.',
-        }),
-      };
-    }
-
-    this.pendingSessions.delete(state);
-    const redirectUri = `http://127.0.0.1:${port}/api/oauth/callback`;
-
-    try {
-      let accessToken = '';
-      let username = 'Authenticated User';
-
-      if (session.provider === 'github') {
-        const clientId = process.env.KIN_GITHUB_CLIENT_ID;
-        if (!clientId) {
-          throw new Error('OAuth provider "github" is not configured. Missing KIN_GITHUB_CLIENT_ID environment variable.');
-        }
-        const clientSecret = process.env.KIN_GITHUB_CLIENT_SECRET || '';
-
-        // If client secret is configured, exchange code directly
-        if (clientSecret) {
-          assertEgressAllowed('https://github.com/login/oauth/access_token', 'oauth', resolver);
-          const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            body: JSON.stringify({
-              client_id: clientId,
-              client_secret: clientSecret,
-              code,
-              redirect_uri: redirectUri,
-            }),
-          });
-          if (!tokenRes.ok) {
-            throw new Error(`GitHub token exchange failed with status ${tokenRes.status}`);
-          }
-          const tokenData = await tokenRes.json();
-          accessToken = tokenData.access_token || '';
-        } else {
-          throw new Error('KIN_GITHUB_CLIENT_SECRET is not configured for GitHub OAuth token exchange.');
-        }
-        if (!accessToken) {
-          throw new Error('GitHub OAuth did not return an access_token.');
-        }
-
-        // Try to fetch GitHub username if accessToken is valid
-        if (accessToken && accessToken.startsWith('gh')) {
-          try {
-            assertEgressAllowed('https://api.github.com/user', 'oauth', resolver);
-            const userRes = await fetch('https://api.github.com/user', {
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'User-Agent': 'KIN-Desktop-App',
-              },
-            });
-            if (userRes.ok) {
-              const userData = await userRes.json();
-              if (userData.login) username = userData.login;
-            }
-          } catch (fetchErr) {
-            console.warn('[OAuthHandler] Failed to resolve GitHub username for token:', fetchErr);
-          }
-        }
-      } else if (session.provider === 'google') {
-        const clientId = process.env.KIN_GOOGLE_CLIENT_ID;
-        const clientSecret = process.env.KIN_GOOGLE_CLIENT_SECRET || '';
-        if (clientId) {
-          assertEgressAllowed('https://oauth2.googleapis.com/token', 'oauth', resolver);
-          const bodyParams = new URLSearchParams({
-            client_id: clientId,
-            code,
-            code_verifier: session.codeVerifier,
-            grant_type: 'authorization_code',
-            redirect_uri: redirectUri,
-          });
-          if (clientSecret) bodyParams.set('client_secret', clientSecret);
-          const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: bodyParams.toString(),
-          });
-          const tokenData = (await tokenRes.json()) as any;
-          if (!tokenData.access_token) {
-            throw new Error(tokenData.error_description || tokenData.error || 'Google OAuth token exchange did not return an access_token.');
-          }
-          accessToken = tokenData.access_token;
-        } else {
-          throw new Error('OAuth provider "google" is not configured. Missing KIN_GOOGLE_CLIENT_ID.');
-        }
-      } else if (session.provider === 'slack') {
-        const clientId = process.env.KIN_SLACK_CLIENT_ID;
-        const clientSecret = process.env.KIN_SLACK_CLIENT_SECRET || '';
-        if (clientId && clientSecret) {
-          assertEgressAllowed('https://slack.com/api/oauth.v2.access', 'oauth', resolver);
-          const bodyParams = new URLSearchParams({
-            client_id: clientId,
-            client_secret: clientSecret,
-            code,
-            redirect_uri: redirectUri,
-          });
-          const tokenRes = await fetch('https://slack.com/api/oauth.v2.access', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: bodyParams.toString(),
-          });
-          const tokenData = (await tokenRes.json()) as any;
-          const token = tokenData.access_token || tokenData.authed_user?.access_token;
-          if (!token) {
-            throw new Error(tokenData.error || 'Slack OAuth token exchange did not return an access_token.');
-          }
-          accessToken = token;
-        } else {
-          throw new Error('OAuth provider "slack" requires KIN_SLACK_CLIENT_ID and KIN_SLACK_CLIENT_SECRET.');
-        }
-      } else {
-        throw new Error(`Unsupported OAuth provider '${session.provider}'.`);
-      }
-
-      // Store securely in SQLite managed_credentials
-      const importRes = CredentialScanner.importCredential(db, {
-        provider: session.provider,
-        keyAlias: `${session.provider}-oauth (${username})`,
-        token: accessToken,
-      });
-
-      if (!importRes.success) {
-        throw new Error(importRes.error || 'Failed to persist credential');
-      }
-
-      return {
-        success: true,
-        provider: session.provider,
-        html: this.renderHtmlPage({
-          success: true,
-          title: 'Successfully Connected to KIN!',
-          message: `Your ${session.provider.toUpperCase()} account (${username}) is now connected. You can close this tab and return to KIN.`,
-        }),
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        html: this.renderHtmlPage({
-          success: false,
-          title: 'Connection Failed',
-          message: err?.message || 'Failed to exchange authentication code with provider.',
-        }),
-      };
+  public static cancelProfileSessions(db: KinDatabase): void {
+    for (const [state, session] of this.pendingSessions) {
+      if (session.db === db) this.pendingSessions.delete(state);
     }
   }
 
-  /**
-   * RFC 9728 Protected Resource Metadata & RFC 8414 Authorization Server Metadata discovery
-   * for MCP OAuth 2.1 (with Client ID Metadata Document / CIMD support).
-   */
+  public static async startMcpAuthFlow(
+    db: KinDatabase, port: number, binding: McpOAuthBinding, clientId: string, scope: string,
+    resolver: EgressResolver, isCurrent: () => boolean, onAuthorized: () => void, openInSystemBrowser = false,
+  ): Promise<{ authUrl: string }> {
+    if (!clientId || clientId.length > 2048 || /[\x00-\x20\x7f]/.test(clientId) ||
+        scope.length > 2048 || /[^\x20-\x7e]/.test(scope)) throw new Error('Invalid OAuth client ID or scope.');
+    const metadata = await this.discoverOAuthMetadata(binding.resource, { egressConsentResolver: resolver });
+    if (!metadata.supportsS256) throw new Error('The authorization server must advertise PKCE S256.');
+    if (clientId.includes('://')) {
+      const clientDocument = this.assertSafeOAuthMetadataUrlStatic(clientId);
+      if (!metadata.clientIdMetadataDocumentSupported || clientDocument.pathname === '/') {
+        throw new Error('The authorization server must support a Client ID Metadata Document with an HTTPS path.');
+      }
+    }
+    const target = this.assertSafeOAuthMetadataUrlStatic(metadata.authorizationEndpoint);
+    assertEgressAllowed(target.href, 'oauth', resolver);
+    if (!isCurrent() || db.closed) throw new Error('The connector configuration changed during OAuth discovery.');
+    this.cleanExpiredSessions();
+    if (this.pendingSessions.size >= 128) throw new Error('Too many pending OAuth sign-ins. Wait for an existing session to expire.');
+    const state = crypto.randomBytes(24).toString('hex');
+    const pkce = this.generatePkce();
+    const redirectUri = `http://127.0.0.1:${port}/api/oauth/callback`;
+    for (const [key, value] of Object.entries({
+      client_id: clientId, redirect_uri: redirectUri, response_type: 'code', state,
+      code_challenge: pkce.challenge, code_challenge_method: 'S256', resource: binding.resource,
+    })) target.searchParams.set(key, value);
+    if (scope) target.searchParams.set('scope', scope);
+    this.pendingSessions.set(state, {
+      db, provider: 'mcp', redirectUri, clientId, codeVerifier: pkce.verifier, createdAt: Date.now(),
+      binding, issuer: metadata.authorizationServer, requireIssuer: metadata.requiresIssuerOnCallback === true,
+      tokenEndpoint: metadata.tokenEndpoint, isCurrent, onAuthorized,
+    });
+    const authUrl = target.href;
+    if (openInSystemBrowser) this.openBrowser(authUrl);
+    return { authUrl };
+  }
+
+  /** Handles an authorization callback for the daemon and profile that issued its state. */
+  public static async handleCallback(
+    code: string, state: string, db: KinDatabase, port: number,
+    options?: { egressConsentResolver?: EgressResolver; issuer?: string },
+  ): Promise<{ success: boolean; html: string; provider?: OAuthProvider }> {
+    const failure = (message: string) => ({
+      success: false, html: this.renderHtmlPage({ success: false, title: 'Connection Failed', message }),
+    });
+    const resolver = options?.egressConsentResolver;
+    this.cleanExpiredSessions();
+    const session = this.pendingSessions.get(state);
+    const expectedUri = session?.provider === 'mcp'
+      ? `http://127.0.0.1:${port}/api/oauth/callback`
+      : session && getRedirectUri(session.provider, port);
+    if (!session || session.db !== db || session.redirectUri !== expectedUri) {
+      return failure('The authorization session has expired or was invalid. Return to KIN and sign in again.');
+    }
+    this.pendingSessions.delete(state);
+    if (!code.trim()) return failure('Authorization did not return a code. Return to KIN and sign in again.');
+
+    if (session.provider === 'mcp') {
+      if (!session.isCurrent() || db.closed ||
+          ((session.requireIssuer || options?.issuer !== undefined) && options?.issuer !== session.issuer)) {
+        return failure('The connector or authorization server changed. Start sign-in again.');
+      }
+      try {
+        const credential = await this.exchangeMcpToken(session.binding, session.clientId, session.tokenEndpoint, {
+          grant_type: 'authorization_code', code, redirect_uri: session.redirectUri, code_verifier: session.codeVerifier,
+        }, resolver);
+        assertEgressAllowed(session.binding.resource, 'oauth', resolver);
+        if (!session.isCurrent() || db.closed) return failure('The connector changed during sign-in. Start sign-in again.');
+        saveMcpOAuthCredential(db, session.binding, credential);
+        session.onAuthorized();
+        return {
+          success: true,
+          html: this.renderHtmlPage({ success: true, title: 'Connector authorized', message: 'Return to KIN and test the saved connector.' }),
+        };
+      } catch (error) {
+        return failure(error instanceof EgressBlockedError ? error.message : 'The connector could not complete sign-in. Check its OAuth registration and try again.');
+      }
+    }
+
+    const { provider, clientId, codeVerifier, redirectUri } = session;
+    const endpoints = providers[provider];
+    try {
+      const clientSecret = 'secretEnv' in endpoints ? process.env[endpoints.secretEnv]?.trim() : undefined;
+      if (endpoints.requiresSecret && !clientSecret) return failure(`Missing ${endpoints.secretEnv}.`);
+      assertEgressAllowed(endpoints.token, 'oauth', resolver);
+      const body = new URLSearchParams({
+        client_id: clientId, code, redirect_uri: redirectUri, grant_type: 'authorization_code', code_verifier: codeVerifier,
+      });
+      if (clientSecret) body.set('client_secret', clientSecret);
+      const response = await fetch(endpoints.token, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000), body,
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) return failure(`The provider rejected the token exchange (HTTP ${response.status}).`);
+      const tokens = await response.json();
+      const token = provider === 'slack'
+        ? tokens?.authed_user?.access_token ?? (tokens?.token_type === 'user' ? tokens?.access_token : undefined)
+        : tokens?.access_token;
+      if (tokens?.ok === false || tokens?.error || typeof token !== 'string' || !token.trim()) {
+        return failure('The provider did not return a usable access token. Check the registered OAuth application and sign in again.');
+      }
+
+      // A distinct login must not inherit credential grants by sharing a generic account label.
+      assertEgressAllowed(endpoints.token, 'oauth', resolver);
+      const imported = CredentialScanner.importCredential(db, { provider, keyAlias: `${provider}-oauth-${state.slice(0, 12)}`, token });
+      if (!imported.success) return failure('KIN could not save the credential. Check the local vault and try again.');
+      return {
+        success: true, provider,
+        html: this.renderHtmlPage({
+          success: true, title: 'Successfully Connected to KIN!',
+          message: `Your ${provider.toUpperCase()} credential is saved. You can close this tab and return to KIN.`,
+        }),
+      };
+    } catch (err) {
+      return failure(err instanceof EgressBlockedError ? err.message : 'The provider could not complete sign-in. Return to KIN and try again.');
+    }
+  }
+
   private static isBlockedSsrfIp(ip: string): boolean {
     return isBlockedSsrfIp(ip);
   }
@@ -336,23 +265,106 @@ export class OAuthHandler {
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       throw new Error(`Unsupported OAuth metadata protocol: ${parsed.protocol}`);
     }
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || this.isBlockedSsrfIp(host)) {
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if ((!host.includes('.') && !host.startsWith('[')) ||
+        host.endsWith('.localhost') || host.endsWith('.local') ||
+        host.endsWith('.internal') || this.isBlockedSsrfIp(host)) {
       throw new Error(`SSRF blocked for OAuth metadata host '${host}'.`);
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash) {
+      throw new Error('OAuth metadata URLs must use HTTPS without credentials or fragments.');
     }
     return parsed;
   }
 
-  private static async assertSafeOAuthMetadataUrl(rawUrl: string): Promise<URL> {
-    const parsed = this.assertSafeOAuthMetadataUrlStatic(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    const addrs = await dns.promises.lookup(host, { all: true });
-    for (const a of addrs) {
-      if (this.isBlockedSsrfIp(a.address)) {
-        throw new Error(`SSRF blocked for OAuth metadata resolved IP '${a.address}'.`);
-      }
+  private static async readDiscoveryMetadata(
+    url: URL,
+    resolver: EgressResolver | undefined,
+    form?: URLSearchParams,
+  ): Promise<Record<string, unknown> | undefined> {
+    this.assertSafeOAuthMetadataUrlStatic(url.href);
+    assertEgressAllowed(url.href, 'oauth', resolver);
+    return new Promise((resolve, reject) => {
+      const requestOptions: https.RequestOptions & { autoSelectFamily: false } = {
+        agent: false,
+        autoSelectFamily: false,
+        rejectUnauthorized: true,
+        headers: { Accept: 'application/json', ...(form && { 'Content-Type': 'application/x-www-form-urlencoded' }) },
+        signal: AbortSignal.timeout(5000),
+        lookup: (host, _options, callback) => {
+          dns.lookup(host, { all: true }, (error, addresses) => {
+            const address = addresses?.[0];
+            if (error || !address || addresses.some((entry) => this.isBlockedSsrfIp(entry.address))) {
+              callback(error ?? new Error('OAuth metadata DNS resolution did not return exclusively public addresses.'), '', 0);
+              return;
+            }
+            try {
+              assertEgressAllowed(url.href, 'oauth', resolver);
+            } catch (egressError) {
+              callback(egressError as Error, '', 0);
+              return;
+            }
+            callback(null, address.address, address.family);
+          });
+        },
+      };
+      const handleResponse = async (response: import('node:http').IncomingMessage) => {
+        try {
+          if (response.statusCode === 404) {
+            response.destroy();
+            resolve(undefined);
+            return;
+          }
+          if (response.statusCode !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers['content-type'] ?? '')) {
+            throw new Error('OAuth metadata endpoint did not return HTTP 200 with application/json.');
+          }
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of response) {
+            size += chunk.length;
+            if (size > 64 * 1024) throw new Error('OAuth metadata response exceeded 64 KiB.');
+            chunks.push(chunk);
+          }
+          let metadata: unknown;
+          try {
+            metadata = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            throw new Error('OAuth metadata response contained invalid JSON.');
+          }
+          if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+            throw new Error('OAuth metadata must be a JSON object.');
+          }
+          resolve(metadata as Record<string, unknown>);
+        } catch (error) {
+          response.destroy();
+          reject(error);
+        }
+      };
+      const request = form
+        ? https.request(url, { ...requestOptions, method: 'POST' }, handleResponse)
+        : https.get(url, requestOptions, handleResponse);
+      request.on('error', reject);
+      if (form) request.end(form.toString());
+    });
+  }
+
+  public static async exchangeMcpToken(
+    binding: McpOAuthBinding, clientId: string, tokenEndpoint: string, grant: Record<string, string>,
+    resolver: EgressResolver | undefined,
+  ): Promise<McpOAuthCredential> {
+    assertEgressAllowed(binding.resource, 'oauth', resolver);
+    const tokens = await this.readDiscoveryMetadata(new URL(tokenEndpoint), resolver, new URLSearchParams({
+      ...grant, client_id: clientId, resource: binding.resource,
+    }));
+    if (typeof tokens?.access_token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(tokens.access_token) ||
+        typeof tokens.token_type !== 'string' || tokens.token_type.toLowerCase() !== 'bearer') {
+      throw new Error('The authorization server did not return a valid bearer token.');
     }
-    return parsed;
+    const expires = tokens.expires_in;
+    const expiresAt = typeof expires === 'number' && Number.isInteger(expires) && expires > 0
+      ? Date.now() + expires * 1000 : undefined;
+    const refreshToken = typeof tokens.refresh_token === 'string' && tokens.refresh_token ? tokens.refresh_token : undefined;
+    return { accessToken: tokens.access_token, clientId, tokenEndpoint, expiresAt, refreshToken };
   }
 
   public static async discoverOAuthMetadata(
@@ -360,98 +372,57 @@ export class OAuthHandler {
     options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
   ): Promise<{
     resourceMetadataUrl: string;
-    authorizationServer?: string;
-    authorizationEndpoint?: string;
-    tokenEndpoint?: string;
+    authorizationServer: string;
+    authorizationEndpoint: string;
+    tokenEndpoint: string;
     registrationEndpoint?: string;
     clientIdMetadataDocumentSupported?: boolean;
+    supportsS256?: boolean;
+    requiresIssuerOnCallback?: boolean;
   }> {
     const resolver = this.getResolver(options);
-    const staticParsed = this.assertSafeOAuthMetadataUrlStatic(resourceUrl);
-    assertEgressAllowed(staticParsed.toString(), 'oauth', resolver);
-    const parsed = await this.assertSafeOAuthMetadataUrl(resourceUrl);
-    const prmUrl = `${parsed.origin}/.well-known/oauth-protected-resource`;
-    let authorizationServer: string | undefined;
-    try {
-      this.assertSafeOAuthMetadataUrlStatic(prmUrl);
-      assertEgressAllowed(prmUrl, 'oauth', resolver);
-      await this.assertSafeOAuthMetadataUrl(prmUrl);
-      const prmRes = await fetch(prmUrl, { signal: AbortSignal.timeout(5000), redirect: 'error' });
-      if (prmRes.ok) {
-        const prm = (await prmRes.json()) as any;
-        if (Array.isArray(prm?.authorization_servers) && prm.authorization_servers.length > 0) {
-          authorizationServer = String(prm.authorization_servers[0]);
-        }
-      }
-    } catch (err: any) {
-      if (err?.message?.startsWith('SSRF blocked') || err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
-        throw err;
-      }
+    const resource = this.assertSafeOAuthMetadataUrlStatic(resourceUrl);
+    assertEgressAllowed(resource.href, 'oauth', resolver);
+    const resourcePath = resource.pathname === '/' ? '' : resource.pathname;
+    const resourceMetadataUrl = `${resource.origin}/.well-known/oauth-protected-resource${resourcePath}`;
+    const prm = await this.readDiscoveryMetadata(new URL(resourceMetadataUrl), resolver);
+    if (!prm) throw new Error('The protected resource metadata endpoint returned HTTP 404.');
+    if (prm.resource !== resourceUrl || prm.signed_metadata !== undefined) {
+      throw new Error('OAuth discovery requires unsigned metadata identifying the exact requested resource.');
     }
-
-    let authOrigin = parsed.origin;
-    if (authorizationServer) {
-      this.assertSafeOAuthMetadataUrlStatic(authorizationServer);
-      assertEgressAllowed(authorizationServer, 'oauth', resolver);
-      const validatedAs = await this.assertSafeOAuthMetadataUrl(authorizationServer);
-      authOrigin = validatedAs.origin;
+    const authorizationServer: unknown = Array.isArray(prm.authorization_servers) ? prm.authorization_servers[0] : undefined;
+    if (typeof authorizationServer !== 'string') {
+      throw new Error('The protected resource did not advertise an OAuth authorization server.');
     }
-    const asUrl = `${authOrigin}/.well-known/oauth-authorization-server`;
-    try {
-      this.assertSafeOAuthMetadataUrlStatic(asUrl);
-      assertEgressAllowed(asUrl, 'oauth', resolver);
-      await this.assertSafeOAuthMetadataUrl(asUrl);
-      const asRes = await fetch(asUrl, { signal: AbortSignal.timeout(5000), redirect: 'error' });
-      if (asRes.ok) {
-        const asMeta = (await asRes.json()) as any;
-        for (const ep of [asMeta.authorization_endpoint, asMeta.token_endpoint, asMeta.registration_endpoint]) {
-          if (typeof ep === 'string' && ep.trim()) {
-            await this.assertSafeOAuthMetadataUrl(ep);
-          }
-        }
-        return {
-          resourceMetadataUrl: prmUrl,
-          authorizationServer: authOrigin,
-          authorizationEndpoint: asMeta.authorization_endpoint,
-          tokenEndpoint: asMeta.token_endpoint,
-          registrationEndpoint: asMeta.registration_endpoint,
-          clientIdMetadataDocumentSupported: Boolean(asMeta.client_id_metadata_document_supported),
-        };
-      }
-    } catch (err: any) {
-      if (err?.message?.startsWith('SSRF blocked') || err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
-        throw err;
-      }
+    const issuer = this.assertSafeOAuthMetadataUrlStatic(authorizationServer);
+    if (issuer.search) throw new Error('OAuth issuer URLs must omit the query string.');
+    const issuerPath = issuer.pathname.replace(/\/$/, '');
+    const metadata = await this.readDiscoveryMetadata(new URL(`/.well-known/oauth-authorization-server${issuerPath}`, issuer), resolver)
+      ?? await this.readDiscoveryMetadata(new URL(`/.well-known/openid-configuration${issuerPath}`, issuer), resolver)
+      ?? (issuerPath
+        ? await this.readDiscoveryMetadata(new URL(`${issuer.origin}${issuerPath}/.well-known/openid-configuration`), resolver)
+        : undefined);
+    if (!metadata) throw new Error('Authorization server metadata was unavailable at the well-known endpoints.');
+    if (metadata.issuer !== authorizationServer || metadata.signed_metadata !== undefined) {
+      throw new Error('OAuth discovery requires unsigned metadata identifying the exact advertised issuer.');
     }
-
-    return { resourceMetadataUrl: prmUrl, authorizationServer: authOrigin };
-  }
-
-  /**
-   * Builds an RFC 8707 + CIMD OAuth 2.1 authorization URL.
-   */
-  public static buildMcpOAuth21AuthUrl(params: {
-    authorizationEndpoint: string;
-    clientIdMetadataUrl: string;
-    redirectUri: string;
-    resource: string;
-    scope?: string;
-  }): { authUrl: string; state: string; codeVerifier: string } {
-    const { verifier, challenge } = this.generatePkce();
-    const state = crypto.randomBytes(24).toString('hex');
-    const url = new URL(params.authorizationEndpoint);
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-      throw new Error(`Unsupported OAuth authorization endpoint protocol: ${url.protocol}`);
-    }
-    url.searchParams.set('response_type', 'code');
-    url.searchParams.set('client_id', params.clientIdMetadataUrl);
-    url.searchParams.set('redirect_uri', params.redirectUri);
-    url.searchParams.set('resource', params.resource);
-    url.searchParams.set('code_challenge', challenge);
-    url.searchParams.set('code_challenge_method', 'S256');
-    url.searchParams.set('state', state);
-    if (params.scope) url.searchParams.set('scope', params.scope);
-    return { authUrl: url.toString(), state, codeVerifier: verifier };
+    const readEndpoint = (name: string) => {
+      const endpoint = metadata[name];
+      if (typeof endpoint !== 'string') throw new Error(`OAuth metadata must provide a valid ${name}.`);
+      return this.assertSafeOAuthMetadataUrlStatic(endpoint).href;
+    };
+    return {
+      resourceMetadataUrl,
+      authorizationServer,
+      authorizationEndpoint: readEndpoint('authorization_endpoint'),
+      tokenEndpoint: readEndpoint('token_endpoint'),
+      registrationEndpoint: metadata.registration_endpoint === undefined ? undefined : readEndpoint('registration_endpoint'),
+      clientIdMetadataDocumentSupported: metadata.client_id_metadata_document_supported === true,
+      ...(Array.isArray(metadata.code_challenge_methods_supported) && {
+        supportsS256: metadata.code_challenge_methods_supported.includes('S256'),
+      }),
+      ...(metadata.authorization_response_iss_parameter_supported === true && { requiresIssuerOnCallback: true }),
+    };
   }
 
   /**
@@ -475,6 +446,7 @@ export class OAuthHandler {
     assertEgressAllowed('https://github.com/login/device/code', 'oauth', this.getResolver(options));
     const res = await fetch('https://github.com/login/device/code', {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_id: cid, scope }),
       signal: AbortSignal.timeout(10000),
@@ -482,14 +454,22 @@ export class OAuthHandler {
     if (!res.ok) {
       throw new Error(`GitHub Device Flow initiation failed: HTTP ${res.status}`);
     }
-    return (await res.json()) as any;
+    const data = await res.json();
+    if (typeof data?.device_code !== 'string' || !data.device_code ||
+        typeof data.user_code !== 'string' || !data.user_code ||
+        data.verification_uri !== 'https://github.com/login/device' ||
+        !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0 ||
+        !Number.isSafeInteger(data.interval) || data.interval <= 0) {
+      throw new Error('GitHub did not return a valid device authorization. Check that Device Flow is enabled for this client.');
+    }
+    return data;
   }
 
   public static async pollGitHubDeviceToken(
     deviceCode: string,
     clientId?: string,
     options?: { egressConsentResolver?: () => EgressConsentSettings | undefined }
-  ): Promise<any> {
+  ): Promise<{ access_token?: string; error?: string; interval?: number }> {
     const cid = clientId || process.env.KIN_GITHUB_CLIENT_ID;
     if (!cid) {
       throw new Error('GitHub Device Flow requires a client_id or KIN_GITHUB_CLIENT_ID.');
@@ -497,6 +477,7 @@ export class OAuthHandler {
     assertEgressAllowed('https://github.com/login/oauth/access_token', 'oauth', this.getResolver(options));
     const res = await fetch('https://github.com/login/oauth/access_token', {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_id: cid,

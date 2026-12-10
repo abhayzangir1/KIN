@@ -22,13 +22,11 @@ import {
 } from 'lucide-react';
 
 export const AppearanceTab: React.FC = () => {
-  const {
-    themeSettings,
-    setThemeSettings,
-    setThemePreset,
-    resetThemeSettings,
-    addToast,
-  } = useKinStore();
+  const themeSettings = useKinStore(state => state.themeSettings);
+  const setThemeSettings = useKinStore(state => state.setThemeSettings);
+  const setThemePreset = useKinStore(state => state.setThemePreset);
+  const resetThemeSettings = useKinStore(state => state.resetThemeSettings);
+  const addToast = useKinStore(state => state.addToast);
 
   const handleColorChange = (key: 'bgColor' | 'surfaceColor' | 'accentColor' | 'textColor' | 'borderColor', val: string) => {
     setThemeSettings({ [key]: val, preset: 'custom' });
@@ -517,7 +515,7 @@ export const AppearanceTab: React.FC = () => {
             <span>Typography & Free Font Families</span>
           </h4>
           <p className="text-[11px] text-kin-muted mt-0.5">
-            High-legibility fonts loaded dynamically with zero latency.
+            These fonts are included with KIN and work offline.
           </p>
         </div>
 
@@ -531,6 +529,8 @@ export const AppearanceTab: React.FC = () => {
               <button
                 key={font.id}
                 type="button"
+                aria-label={font.name}
+                aria-pressed={isSelected}
                 onClick={() => {
                   setThemeSettings({ fontFamily: font.family });
                   addToast(`Typography font set to ${font.name}`, 'info');

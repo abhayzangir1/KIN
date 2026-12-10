@@ -306,11 +306,11 @@ export const CenterView: React.FC = () => {
 
   const handleChatFileUpload = async (files: FileList | File[]) => {
     if (!files || files.length === 0) return;
-    setChatUploadStatus(`Attaching ${files.length} file(s)...`);
+    const selectedFiles = Array.from(files);
+    setChatUploadStatus(`Attaching ${selectedFiles.length} file(s)...`);
     let hadError = false;
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
+    for (const file of selectedFiles) {
       const res = await uploadFile(file);
       if (res.success && res.upload) {
         const up = res.upload;
@@ -551,7 +551,7 @@ export const CenterView: React.FC = () => {
   });
 
   const matchingAgents = agents
-    .filter((ag) => isAgentAvailable(ag, ollamaStatus, credentials, availableModels))
+    .filter((ag) => isAgentAvailable(ag, ollamaStatus))
     .filter((ag) => {
       const lastWord = inputText.split(/\s/).pop() || '';
       const query = lastWord.startsWith('@') ? lastWord.slice(1).toLowerCase() : '';

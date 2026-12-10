@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isPathWithinRoot, isSameFsPath } from '../security/path_jail.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -49,11 +50,26 @@ export class WorktreeManager {
   private readonly worktreesDir: string;
 
   constructor(projectRoot: string) {
-    this.projectRoot = path.resolve(projectRoot);
+    this.projectRoot = fs.realpathSync(projectRoot);
     this.worktreesDir = path.join(this.projectRoot, '.kin', 'worktrees');
 
     if (!fs.existsSync(this.worktreesDir)) {
+      const stateRoot = path.dirname(this.worktreesDir);
+      if (fs.existsSync(stateRoot) && !isSameFsPath(stateRoot, fs.realpathSync(stateRoot))) {
+        throw new Error('The worktree state directory must not be redirected.');
+      }
       fs.mkdirSync(this.worktreesDir, { recursive: true });
+    }
+    this.assertManagedWorktreePath(path.join(this.worktreesDir, 'worktree-check'));
+  }
+
+  private assertManagedWorktreePath(worktreePath: string): void {
+    const candidate = path.resolve(worktreePath);
+    if (!path.isAbsolute(worktreePath) || !isSameFsPath(path.dirname(candidate), this.worktreesDir) ||
+        !isSameFsPath(fs.realpathSync(this.worktreesDir), this.worktreesDir) ||
+        !isPathWithinRoot(candidate, this.worktreesDir) ||
+        (fs.existsSync(candidate) && !isSameFsPath(fs.realpathSync(candidate), candidate))) {
+      throw new Error('Expected a worktree directly under the managed worktree directory.');
     }
   }
 
@@ -88,13 +104,10 @@ export class WorktreeManager {
       .toLowerCase() || 'work';
     const branchName = this.assertSafeGitRef(`feat/kin-${cleanTaskId}-${cleanSlug}`, 'branchName');
     const worktreePath = path.resolve(this.worktreesDir, `${cleanTaskId}-${cleanSlug}`);
-    if (!worktreePath.startsWith(path.resolve(this.worktreesDir) + path.sep)) {
-      throw new Error(`Invalid worktree path outside worktreesDir: ${worktreePath}`);
-    }
+    this.assertManagedWorktreePath(worktreePath);
 
-    // If worktree folder already exists, remove it cleanly first
     if (fs.existsSync(worktreePath)) {
-      await this.removeWorktree(worktreePath);
+      throw new Error(`A worktree for '${cleanTaskId}' already exists and may contain recoverable changes.`);
     }
 
     // git worktree add -b <branchName> -- <worktreePath> HEAD
@@ -190,147 +203,85 @@ export class WorktreeManager {
   }
 
   /**
-   * Safely merges the feature branch into the target base branch without touching repoRoot working tree.
+   * Prepare the merge using immutable commits, then fast-forward the checked-out branch.
    */
   public async verifyAndMerge(
     worktreePath: string,
     branchName: string,
-    baseBranch: string = 'main',
+    baseBranch?: string,
     project?: { defaultBranch?: string; settings?: { defaultBranch?: string } }
   ): Promise<MergeResult> {
     const safeBranchName = this.assertSafeGitRef(branchName, 'branchName');
-    let targetBase = this.assertSafeGitRef(
-      project?.defaultBranch || project?.settings?.defaultBranch || baseBranch || 'main',
-      'baseBranch'
-    );
     return WorktreeManager.mergeMutex.runExclusive(async () => {
       try {
+        this.assertManagedWorktreePath(worktreePath);
         const isGit = await this.checkIsGitRepo(this.projectRoot);
         const repoRoot = isGit ? this.projectRoot : path.join(this.projectRoot, '.kin', '.git_shadow');
+        const runGit = (args: string[]) => execFileAsync(
+          'git',
+          isGit ? args : [`--work-tree=${this.projectRoot}`, ...args],
+          { cwd: repoRoot }
+        );
 
-        let headSha = '';
+        const { stdout: currentBranch } = await runGit(['symbolic-ref', '--short', 'HEAD']);
+        const targetBase = this.assertSafeGitRef(
+          project?.defaultBranch || project?.settings?.defaultBranch || baseBranch || currentBranch.trim(),
+          'baseBranch'
+        );
+        if (currentBranch.trim() !== targetBase || targetBase === safeBranchName) {
+          throw new Error(`Check out the destination branch '${targetBase}' before integrating changes.`);
+        }
+
+        const { stdout: status } = await runGit(['status', '--porcelain', '--untracked-files=no']);
+        if (status.trim()) {
+          throw new Error('The destination has tracked changes. Commit or set aside those changes before integrating.');
+        }
+
+        const targetRef = `refs/heads/${targetBase}`;
+        const featureRef = `refs/heads/${safeBranchName}`;
+        const { stdout: base } = await runGit(['rev-parse', '--verify', '--end-of-options', targetRef]);
+        const { stdout: feature } = await runGit(['rev-parse', '--verify', '--end-of-options', featureRef]);
+        const headSha = base.trim();
+        const branchSha = feature.trim();
+        const { stdout: worktreeBranch } = await execFileAsync(
+          'git', ['symbolic-ref', 'HEAD'], { cwd: worktreePath }
+        );
+        if (worktreeBranch.trim() !== featureRef) {
+          throw new Error('The source worktree is no longer on the expected feature branch.');
+        }
+
+        let tree: string;
         try {
-          const { stdout: headShaOut } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', targetBase], { cwd: repoRoot });
-          headSha = headShaOut.trim();
-        } catch {
-          try {
-            const { stdout: curBranchOut } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoRoot });
-            const curBranch = curBranchOut.trim();
-            if (curBranch && curBranch !== 'HEAD') {
-              targetBase = this.assertSafeGitRef(curBranch, 'baseBranch');
-              const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', targetBase], { cwd: repoRoot });
-              headSha = stdout.trim();
-            } else {
-              const alt = targetBase === 'main' ? 'master' : 'main';
-              const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', alt], { cwd: repoRoot });
-              headSha = stdout.trim();
-              targetBase = alt;
-            }
-          } catch {
-            const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
-            headSha = stdout.trim();
-            targetBase = 'HEAD';
-          }
+          ({ stdout: tree } = await runGit(['merge-tree', '--write-tree', '--end-of-options', headSha, branchSha]));
+        } catch (err: any) {
+          if (err.code === 1) throw new Error(`Merge conflict detected between ${safeBranchName} and ${targetBase}`);
+          throw err;
+        }
+        const { stdout: commit } = await runGit([
+          'commit-tree', tree.trim(), '-p', headSha, '-p', branchSha,
+          '-m', `Merge ${safeBranchName} into ${targetBase}`,
+        ]);
+        const finalCommit = commit.trim();
+
+        const { stdout: latestTip } = await runGit(['rev-parse', '--verify', '--end-of-options', targetRef]);
+        const { stdout: latestBranch } = await runGit(['symbolic-ref', 'HEAD']);
+        if (latestTip.trim() !== headSha || latestBranch.trim() !== targetRef) {
+          throw new Error('The destination changed while preparing the merge. Review and retry integration.');
         }
 
-        const { stdout: branchShaOut } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', safeBranchName], { cwd: repoRoot });
-        const branchSha = branchShaOut.trim();
-
-        let mergedTreeSha = '';
+        // Let Git update the checkout and its ref together. It rejects conflicting edits
+        // and a destination that advanced beyond the parents of the prepared merge.
+        await runGit(['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--', finalCommit]);
         try {
-          // Modern Git 2.38+ programmatic merge without workspace modification
-          const { stdout: treeOut } = await execFileAsync(
-            'git',
-            ['merge-tree', '--write-tree', '--end-of-options', targetBase, safeBranchName],
-            { cwd: repoRoot }
-          );
-          mergedTreeSha = treeOut.trim().split(/\r?\n/)[0];
-        } catch (writeTreeErr: any) {
-          // Check if failure was due to real merge conflicts in Git 2.38+
-          const conflictIndicator = (writeTreeErr.stdout || '') + (writeTreeErr.stderr || '') + (writeTreeErr.message || '');
-          if (conflictIndicator.includes('CONFLICT') || writeTreeErr.code === 1 && !conflictIndicator.includes('unknown option') && !conflictIndicator.includes('usage:')) {
-            return {
-              success: false,
-              cleanMerge: false,
-              error: `Merge conflict detected between ${safeBranchName} and ${targetBase}`,
-            };
-          }
-
-          // Fallback to 3-arg syntax for older Git: git merge-tree <base> <branch1> <branch2>
-          try {
-            const { stdout: baseShaOut } = await execFileAsync('git', ['merge-base', '--end-of-options', targetBase, safeBranchName], { cwd: repoRoot });
-            const { stdout: mergeTreeOut } = await execFileAsync(
-              'git',
-              ['merge-tree', baseShaOut.trim(), headSha, branchSha],
-              { cwd: repoRoot }
-            );
-            if (mergeTreeOut.includes('<<<<<<<') || mergeTreeOut.includes('changed in both')) {
-              return {
-                success: false,
-                cleanMerge: false,
-                error: `Merge conflict detected between ${safeBranchName} and ${targetBase}`,
-              };
-            }
-          } catch (fallbackErr: any) {
-            return {
-              success: false,
-              cleanMerge: false,
-              error: `Merge conflict detected: ${writeTreeErr?.message || fallbackErr?.message}`,
-            };
-          }
+          await execFileAsync('git', ['worktree', 'remove', '--', worktreePath], { cwd: repoRoot });
+          await runGit(['update-ref', '-d', featureRef, branchSha]);
+        } catch (err) {
+          console.warn('[KIN WORKTREE] Merge completed. The source worktree or branch still needs cleanup:', err);
         }
 
-        // Programmatic commit tree creation: isolates merge strictly to git objects without touching repoRoot workspace
-        let finalCommit = '';
-        if (mergedTreeSha) {
-          const { stdout: commitOut } = await execFileAsync(
-            'git',
-            ['commit-tree', mergedTreeSha, '-p', headSha, '-p', branchSha, '-m', `Merge ${safeBranchName} into ${targetBase}`],
-            { cwd: repoRoot }
-          );
-          finalCommit = commitOut.trim();
-          await execFileAsync('git', ['update-ref', `refs/heads/${targetBase}`, finalCommit], { cwd: repoRoot });
-        } else {
-          // Merge inside the worktree itself if programmatic commit tree was unavailable
-          await execFileAsync('git', ['merge', '--no-ff', '-m', `Merge ${targetBase} into ${safeBranchName}`, targetBase], { cwd: worktreePath });
-          const { stdout: wtCommit } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath });
-          finalCommit = wtCommit.trim();
-          await execFileAsync('git', ['update-ref', `refs/heads/${targetBase}`, finalCommit], { cwd: repoRoot });
-        }
-
-        // Synchronize working tree to disk
-        if (isGit) {
-          // In a repository, checkout the merged tree so working files are updated
-          try {
-            await execFileAsync('git', ['checkout', '-f', targetBase, '--'], { cwd: repoRoot });
-          } catch {
-            try {
-              await execFileAsync('git', ['read-tree', '-u', '-m', `refs/heads/${targetBase}`], { cwd: repoRoot });
-            } catch (err) { console.debug("[worktree_manager] Suppressed exception in catch block:", err); }
-          }
-        } else {
-          // In a shadow repository (!isGit), checkout the merged branch in repoRoot before calling copyProjectAssets
-          try {
-            await execFileAsync('git', ['checkout', '-f', targetBase, '--'], { cwd: repoRoot });
-          } catch (err) { console.debug("[worktree_manager] Suppressed exception in catch block:", err); }
-          this.copyProjectAssets(repoRoot, this.projectRoot);
-        }
-
-        // Post-merge prune: Remove the worktree immediately and delete feature branch
-        await this.removeWorktree(worktreePath);
-        await this.deleteBranch(safeBranchName);
-
-        return {
-          success: true,
-          cleanMerge: true,
-          commitSha: finalCommit,
-        };
-      } catch (e: any) {
-        return {
-          success: false,
-          cleanMerge: false,
-          error: e.message,
-        };
+        return { success: true, cleanMerge: true, commitSha: finalCommit };
+      } catch (err) {
+        return { success: false, cleanMerge: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
   }
@@ -379,31 +330,19 @@ export class WorktreeManager {
    * Post-merge prune: safely removes the worktree and prunes git metadata.
    */
   public async removeWorktree(worktreePath: string): Promise<void> {
-    const safeWorktreePath = this.assertSafeGitRef(worktreePath, 'worktreePath');
+    this.assertManagedWorktreePath(worktreePath);
     const isGit = await this.checkIsGitRepo(this.projectRoot);
     const repoRoot = isGit ? this.projectRoot : path.join(this.projectRoot, '.kin', '.git_shadow');
-    try {
-      await execFileAsync('git', ['worktree', 'remove', '--force', '--', safeWorktreePath], {
-        cwd: repoRoot,
-      });
-      await execFileAsync('git', ['worktree', 'prune'], {
-        cwd: repoRoot,
-      });
-    } catch {
-      // If git worktree command failed (e.g. metadata was already unlinked), clean filesystem directly
-      if (fs.existsSync(safeWorktreePath)) {
-        fs.rmSync(safeWorktreePath, { recursive: true, force: true });
-      }
-      try {
-        await execFileAsync('git', ['worktree', 'prune'], { cwd: repoRoot });
-      } catch (err) { console.debug("[worktree_manager] Suppressed exception in catch block:", err); }
+    if (fs.existsSync(worktreePath)) {
+      await execFileAsync('git', ['worktree', 'remove', '--force', '--', worktreePath], { cwd: repoRoot });
     }
+    await execFileAsync('git', ['worktree', 'prune'], { cwd: repoRoot });
   }
 
   private async checkIsGitRepo(dir: string): Promise<boolean> {
     try {
-      await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: dir });
-      return true;
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
+      return isSameFsPath(fs.realpathSync(stdout.trim()), dir);
     } catch {
       return false;
     }
@@ -421,11 +360,13 @@ export class WorktreeManager {
         lower === '.env' ||
         lower.startsWith('.env.') ||
         lower === 'vault.key' ||
+        lower.startsWith('vault.key.') ||
         lower === 'ipc_auth.token' ||
         lower.endsWith('.pem') ||
         lower.endsWith('.key') ||
         lower.endsWith('.sqlite') ||
         lower.endsWith('.sqlite-wal') ||
+        lower.endsWith('.pending_restore') ||
         lower.endsWith('.sqlite-shm')
       ) {
         continue;

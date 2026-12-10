@@ -10,6 +10,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { CoreServer } from '../src/server/core_server.js';
 import { canEgressData, isAgentAuthorizedForCredential, EgressConsentSettings } from '../src/security/egress_policy.js';
 import { QuotaGuard } from '../src/execution/quota_guard.js';
@@ -447,12 +449,17 @@ describe('Challenger M4-2: Empirical Adversarial Stress & Release Gate Verificat
       const scriptContent = fs.readFileSync(scriptPath, 'utf-8').replace(/\r\n/g, '\n');
 
       // Pre-injection signature removal
-      expect(scriptContent).toContain('signtool remove /s');
-      expect(scriptContent).toContain('codesign --remove-signature');
+      expect(scriptContent).toContain("const signTool = platform === 'win32' ? resolveWindowsSignTool() : undefined;");
+      expect(scriptContent).toContain('const configuredPath = process.env.TAURI_WINDOWS_SIGNTOOL_PATH;');
+      expect(scriptContent).toContain("return 'signtool.exe';");
+      expect(scriptContent).toMatch(/execFileSync\(signTool, \['remove', '\/s', templateBinary\]/);
+      expect(scriptContent).toMatch(/execFileSync\('codesign', \['--remove-signature', templateBinary\]/);
 
       // Postject injection sentinel fuse
       expect(scriptContent).toContain('NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2');
       expect(scriptContent).toContain('NODE_SEA_BLOB');
+      expect(scriptContent).toContain("await inject(templateBinary, 'NODE_SEA_BLOB'");
+      expect(scriptContent).not.toMatch(/\bnpx\b/);
 
       // Target triples for cross-platform packaging
       expect(scriptContent).toContain('x86_64-pc-windows-msvc');
@@ -467,7 +474,7 @@ describe('Challenger M4-2: Empirical Adversarial Stress & Release Gate Verificat
   // ==========================================================================
   describe('Feature 39: Release Workflow Syntax & Configuration', () => {
 
-    it('3.1 .github/workflows/release.yml contains all 4 quality gates and 3-OS matrix', () => {
+    it('3.1 release workflow verifies all platform bundles before creating a draft', () => {
       const rootDir = path.resolve(__dirname, '..', '..');
       const workflowPath = path.resolve(rootDir, '.github', 'workflows', 'release.yml');
       expect(fs.existsSync(workflowPath)).toBe(true);
@@ -476,7 +483,10 @@ describe('Challenger M4-2: Empirical Adversarial Stress & Release Gate Verificat
       const content = rawContent.replace(/\r\n/g, '\n');
 
       // Multi-OS matrix
-      expect(content).toContain('platform: [windows-latest, macos-latest, ubuntu-latest]');
+      expect(content).toContain('platform: windows-latest\n            artifact: windows-x64');
+      expect(content).toContain('platform: macos-15\n            artifact: macos-arm64');
+      expect(content).toContain('platform: ubuntu-latest\n            artifact: linux-x64');
+      expect(content).toContain('platform: ubuntu-24.04-arm\n            artifact: linux-arm64');
 
       // Triggers (CRLF/LF agnostic)
       expect(content).toMatch(/tags:\s*\n\s*-\s*['"]v\*['"]/);
@@ -496,17 +506,49 @@ describe('Challenger M4-2: Empirical Adversarial Stress & Release Gate Verificat
 
       // Gate 6: Isolated Standalone Binary Boot, API Health & SEA Static UI Check
       expect(content).toContain('Gate 6');
-      expect(content).toContain('/api/health');
-      expect(content).toContain('KIN_DB_PATH=":memory:"');
-      expect(content).toContain('nosniff');
+      expect(content).toContain('run: node scripts/verify-sidecar.mjs');
 
-      // Tauri action configuration (supports v0 official action and v1)
-      expect(content).toMatch(/uses:\s*tauri-apps\/tauri-action@(v0|v1)/);
+      expect(content).toMatch(/uses:\s*tauri-apps\/tauri-action@[\da-f]{40}\b/);
 
-      // Checksum generation and upload
-      expect(content).toContain('generate-checksums:');
-      expect(content).toContain('sha256sum * > ../SHA256SUMS.txt');
-      expect(content).toContain('gh release upload ${{ github.ref_name }} SHA256SUMS.txt');
+      const [platformBuilds, draft] = content.split('\n  create-draft:\n');
+      expect(platformBuilds).toContain('Get-AuthenticodeSignature');
+      expect(platformBuilds).toContain('xcrun stapler validate');
+      expect(platformBuilds).toContain('dpkg-deb --field');
+      expect(platformBuilds).toContain('includeUpdaterJson: false');
+      expect(platformBuilds).not.toMatch(/^\s+(?:tagName|releaseId):/m);
+      expect(draft).toContain('needs: [validate-release, build-release]');
+      expect(draft).toMatch(/node scripts\/verify-release-assets\.mjs release-assets "\$RELEASE_TAG" SHA256SUMS\.txt[\s\S]*sha256sum --check --strict \.\.\/SHA256SUMS\.txt[\s\S]*node scripts\/assemble-release-draft\.mjs release-assets SHA256SUMS\.txt/);
+      expect(draft).toContain('RELEASE_COMMIT: ${{ needs.validate-release.outputs.commit }}');
+      const deploy = draft.split('name: Create draft and verify the uploaded bytes')[1];
+      expect(deploy).toMatch(/test "\$\(git rev-parse 'FETCH_HEAD\^\{commit\}'\)" = "\$RELEASE_COMMIT"\s+node scripts\/assemble-release-draft\.mjs release-assets SHA256SUMS\.txt[\s\S]*test "\$\(git rev-parse 'FETCH_HEAD\^\{commit\}'\)" = "\$RELEASE_COMMIT"/);
+      expect(draft).not.toMatch(/release edit .*--draft=false/);
+    });
+
+    it('checks a complete versioned draft and refuses missing or ambiguous assets', () => {
+      const assetDir = fs.mkdtempSync(path.join(tempDir, 'release-assets-'));
+      const verifier = path.resolve(import.meta.dirname, '../../scripts/verify-release-assets.mjs');
+      const assets = [
+        'KIN_0.1.5_x64-setup.exe', 'KIN_0.1.5_x64.msi', 'KIN_0.1.5_aarch64.dmg',
+        'KIN_0.1.5_amd64.AppImage', 'kin_0.1.5_amd64.deb',
+        'KIN_0.1.5_aarch64.AppImage', 'kin_0.1.5_arm64.deb',
+      ];
+      const manifest = path.join(tempDir, 'generated-checksums.txt');
+      const verify = (output: string) => spawnSync(process.execPath, [verifier, assetDir, 'v0.1.5', output], { encoding: 'utf8' });
+
+      for (const name of assets) fs.writeFileSync(path.join(assetDir, name), name);
+      expect(verify(manifest).status).toBe(0);
+      expect(fs.readFileSync(manifest, 'utf8')).toBe(assets.toSorted().map((name) =>
+        `${createHash('sha256').update(name).digest('hex')}  ${name}\n`).join(''));
+
+      const refusedManifest = path.join(tempDir, 'refused-checksums.txt');
+      fs.renameSync(path.join(assetDir, assets[0]), path.join(assetDir, 'KIN_0.1.4_x64-setup.exe'));
+      expect(verify(refusedManifest).stderr).toContain('Expected exactly one v0.1.5 release asset');
+      fs.writeFileSync(path.join(assetDir, assets[0]), assets[0]);
+      expect(verify(refusedManifest).stderr).toContain('Expected exactly one v0.1.5 release asset');
+      fs.unlinkSync(path.join(assetDir, 'KIN_0.1.4_x64-setup.exe'));
+      fs.unlinkSync(path.join(assetDir, assets[0]));
+      expect(verify(refusedManifest).status).not.toBe(0);
+      expect(fs.existsSync(refusedManifest)).toBe(false);
     });
   });
 });

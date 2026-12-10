@@ -1,6 +1,7 @@
 import React from 'react';
 import { useKinStore, AvailableModelItem } from '../store/kinStore.js';
 import { Cpu, ChevronDown, Lock } from 'lucide-react';
+import { resolveConfiguredModelId } from '../../../core/src/domain/model_id.js';
 
 export interface AgentModelBadgeProps {
   agent: {
@@ -8,6 +9,7 @@ export interface AgentModelBadgeProps {
     displayName?: string;
     name?: string;
     activeModelId?: string;
+    effectiveModelId?: string | null;
     status?: string;
   };
   availableModels?: AvailableModelItem[];
@@ -27,7 +29,7 @@ export const AgentModelBadge: React.FC<AgentModelBadgeProps> = ({
 
   const models = availableModels && availableModels.length > 0 ? availableModels : storeModels;
   const isBusy = agent.status === 'working' || agent.status === 'thinking' || Boolean(activeAgentChannels[agent.id]);
-  const currentModelId = agent.activeModelId || '';
+  const currentModelId = resolveConfiguredModelId(agent.activeModelId, agent.effectiveModelId ?? undefined) ?? '';
 
   const activeModelObj = models.find((m) => m.id === currentModelId);
   const displayLabel =
@@ -46,8 +48,8 @@ export const AgentModelBadge: React.FC<AgentModelBadgeProps> = ({
       onClick={handleClick}
       title={
         isBusy
-          ? `Model: ${currentModelId || 'Default'} (${agent.status || 'working'} - execution in progress)`
-          : `Model: ${currentModelId || 'Default'} (Click to change model)`
+          ? `Model: ${currentModelId || 'Unconfigured'} (${agent.status || 'working'} - execution in progress)`
+          : `Model: ${currentModelId || 'Unconfigured'} (Click to change model)`
       }
       className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded font-mono text-[10px] transition cursor-pointer border select-none ${
         compact

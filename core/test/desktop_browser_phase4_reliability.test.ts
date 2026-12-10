@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { DesktopController } from '../src/computer/desktop_controller.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { DesktopCaptureError, DesktopController } from '../src/computer/desktop_controller.js';
 import { ComputerSupervisor } from '../src/computer/computer_supervisor.js';
 import { BrowserController } from '../src/browser/browser_controller.js';
 import * as fs from 'node:fs';
@@ -63,13 +63,41 @@ describe('Phase 4 Desktop & Browser Automation Reliability', () => {
       }
     });
 
-    it('captures screen surface or returns robust headless fallback', async () => {
-      const capture = await desktopController.captureScreen({ format: 'png' });
-      expect(capture.base64).toBeDefined();
-      expect(capture.base64.length).toBeGreaterThan(0);
-      expect(capture.width).toBeGreaterThan(0);
-      expect(capture.height).toBeGreaterThan(0);
-      expect(capture.mimeType).toBe('image/png');
+    it('returns a captured frame and rejects failed or synthetic output', async () => {
+      Object.assign(desktopController, { isWindows: true });
+      const native = vi.spyOn(desktopController, 'runPowerShell');
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAA=';
+      native.mockResolvedValueOnce({ stdout: `META_INTERACTIVE:1x1|4|\n${png}`, stderr: '', exitCode: 0 });
+      await expect(desktopController.captureScreen()).resolves.toMatchObject({
+        width: 1, height: 1, sessionId: 4, base64: png, mimeType: 'image/png', interactive: true,
+      });
+      native.mockResolvedValueOnce({ stdout: `META_HEADLESS:1x1|4|\n${png}`, stderr: '', exitCode: 0 });
+      await expect(desktopController.captureScreen()).rejects.toThrow(DesktopCaptureError);
+      native.mockResolvedValueOnce({ stdout: `META_INTERACTIVE:1920x1080|4|\n${png}`, stderr: '', exitCode: 0 });
+      await expect(desktopController.captureScreen()).rejects.toThrow('invalid image');
+      native.mockResolvedValueOnce({ stdout: '', stderr: 'No display', exitCode: 1 });
+      await expect(desktopController.captureScreen()).rejects.toThrow('interactive Windows session');
+      const cancellation = new AbortController();
+      cancellation.abort();
+      await expect(desktopController.captureScreen({}, cancellation.signal)).rejects.toThrow('cancelled');
+      expect(native).toHaveBeenCalledTimes(4);
+
+      Object.assign(desktopController, { isWindows: false });
+      await expect(desktopController.captureScreen()).rejects.toThrow('unavailable on this platform');
+      expect(native).toHaveBeenCalledTimes(4);
+    });
+
+    it('reports display geometry from enumeration and does not invent a display on failure', async () => {
+      Object.assign(desktopController, { isWindows: true });
+      const native = vi.spyOn(desktopController, 'runPowerShell');
+      native.mockResolvedValueOnce({ stdout: JSON.stringify({
+        DeviceName: 'Fixture display', Width: 2560, Height: 1440, Primary: true, ScaleFactor: 1.25,
+      }), stderr: '', exitCode: 0 });
+      await expect(desktopController.getDisplays()).resolves.toEqual([
+        { id: 'Fixture display', width: 2560, height: 1440, isPrimary: true, scaleFactor: 1.25 },
+      ]);
+      native.mockResolvedValueOnce({ stdout: '', stderr: 'No display', exitCode: 1 });
+      await expect(desktopController.getDisplays()).resolves.toEqual([]);
     });
   });
 

@@ -53,7 +53,7 @@ export const ProviderIcon: React.FC<{ provider: string; className?: string }> = 
 };
 
 export function formatContextWindow(tokens?: number): string {
-  if (!tokens || tokens <= 0) return '128K';
+  if (tokens === undefined || !Number.isSafeInteger(tokens) || tokens <= 0) return 'Unknown';
   if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(tokens % 1000000 === 0 ? 0 : 1)}M`;
   if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
   return `${tokens}`;

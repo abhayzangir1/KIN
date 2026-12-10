@@ -115,14 +115,15 @@ describe('Milestone 14: Desktop Supervisor, Tauri Shell & Runtime Launch Wiring 
   });
 
   // --------------------------------------------------------------------------
-  // Feature 72: Webview Event on Daemon Failure
+  // Feature 72: Native daemon startup command
   // --------------------------------------------------------------------------
-  describe('Feature 72: Webview Event on Daemon Failure', () => {
-    it('emits daemon-error event to webview via app_handle when spawn_core_daemon_if_needed fails', () => {
+  describe('Feature 72: Native daemon startup command', () => {
+    it('registers the asynchronous command and returns the supervisor result to the webview', () => {
       const libContent = fs.readFileSync(libRsPath, 'utf8');
-      expect(libContent).toMatch(/Emitter/);
-      expect(libContent).toContain('app_handle.emit("daemon-error", daemon_err.to_string())');
-      expect(libContent).toContain('app_handle.emit("daemon-ready", ())');
+      const ipcContent = fs.readFileSync(path.join(path.dirname(libRsPath), 'ipc.rs'), 'utf8');
+      expect(libContent).toMatch(/generate_handler!\[[^\]]*\bstart_core_daemon\b/);
+      expect(ipcContent).toMatch(/#\[tauri::command\]\s+pub async fn start_core_daemon\(\) -> Result<\(\), String>/);
+      expect(ipcContent).toContain('spawn_blocking(ProcessSupervisor::spawn_core_daemon_if_needed)');
     });
   });
 

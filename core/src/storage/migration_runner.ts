@@ -63,8 +63,9 @@ export class MigrationRunner {
     // Determine path to schema.sql safely across ESM, CJS, and bundled environments
     let currentDir = process.cwd();
     try {
-      if (typeof import.meta !== 'undefined' && (import.meta as any)?.url) {
-        currentDir = path.dirname(fileURLToPath((import.meta as any).url));
+      const moduleUrl = import.meta.url;
+      if (moduleUrl) {
+        currentDir = path.dirname(fileURLToPath(moduleUrl));
       } else if (typeof __dirname !== 'undefined') {
         currentDir = __dirname;
       }
@@ -103,10 +104,11 @@ export class MigrationRunner {
     }
 
     // Defensive guard against stale disk schema copies:
-    // If EMBEDDED_SCHEMA_SQL has newer features (e.g. xai/azure provider types or key_fingerprint)
+    // If EMBEDDED_SCHEMA_SQL has newer features (e.g. provider types or credential accounting)
     // that are missing from schemaSql on disk, always prefer authoritative EMBEDDED_SCHEMA_SQL.
     if (EMBEDDED_SCHEMA_SQL && EMBEDDED_SCHEMA_SQL.trim().length > 0) {
-      if (!schemaSql || (!schemaSql.includes('xai') && EMBEDDED_SCHEMA_SQL.includes('xai'))) {
+      if (!schemaSql || ['xai', 'usage_month_start'].some(feature =>
+        !schemaSql.includes(feature) && EMBEDDED_SCHEMA_SQL.includes(feature))) {
         schemaSql = EMBEDDED_SCHEMA_SQL;
       }
     }
@@ -525,7 +527,7 @@ export class MigrationRunner {
         }
       }
 
-      // Pre-migration: managed_credentials table masked_key, base_url, and key_fingerprint columns
+      // Pre-migration: managed_credentials metadata and accounting period
       if (existingTables.includes('managed_credentials')) {
         const credCols = this.db.query<{ name: string }>("PRAGMA table_info(managed_credentials);").map((c) => c.name);
         if (!credCols.includes('masked_key')) {
@@ -536,6 +538,11 @@ export class MigrationRunner {
         }
         if (!credCols.includes('key_fingerprint')) {
           this.db.exec('ALTER TABLE managed_credentials ADD COLUMN key_fingerprint TEXT;');
+        }
+        if (!credCols.includes('usage_month_start')) {
+          this.db.exec('ALTER TABLE managed_credentials ADD COLUMN usage_month_start INTEGER;');
+          // Existing usage has no reliable month. Retain it through the current UTC month.
+          this.db.exec("UPDATE managed_credentials SET usage_month_start = unixepoch('now', 'start of month') * 1000;");
         }
       }
 
@@ -614,7 +621,13 @@ export class MigrationRunner {
         ['name', 'TEXT'],
         ['exact_timing', 'BOOLEAN NOT NULL DEFAULT 0'],
         ['jitter_seconds', 'INTEGER DEFAULT 0'],
+        ['dispatch_claim_id', 'TEXT'],
+        ['dispatch_owner_pid', 'INTEGER'],
+        ['requested_target_agent_id', 'TEXT'],
       ]);
+      if (existingTables.includes('schedules')) {
+        this.db.exec('UPDATE schedules SET requested_target_agent_id = target_agent_id WHERE requested_target_agent_id IS NULL AND target_agent_id IS NOT NULL;');
+      }
 
       // Ensure updated FTS5 triggers on v1 -> v2 upgrades and idempotent missing-row backfill
       this.db.exec(`

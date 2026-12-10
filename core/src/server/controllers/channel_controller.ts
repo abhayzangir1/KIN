@@ -1,4 +1,5 @@
 import * as http from 'node:http';
+import { AGENT_MODEL_STATUS_LABEL } from '../../domain/model_id.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
@@ -224,20 +225,16 @@ export class ChannelController extends BaseController {
         }
 
         const ollamaInfo = await this.getLocalOllamaModels();
-        const activeCreds = this.db.query<any>('SELECT DISTINCT provider FROM managed_credentials WHERE is_active = 1');
-        const configuredProviders = new Set<string>(['ollama', ...activeCreds.map((c: any) => c.provider.toLowerCase())]);
 
         const members = memberIds
           .map((id) => this.agentRepo.getIdentity(id))
           .filter(Boolean)
           .map((a) => {
             const def = this.agentRepo.getDefinition(a!.definitionId);
-            const effectiveModel = a!.activeModelId;
-            const { modelAvailable, modelStatus } = this.computeModelAvailability(
-              effectiveModel,
+            const modelAvailability = this.computeModelAvailability(
+              a!,
+              def?.defaultModelId,
               ollamaInfo,
-              configuredProviders,
-              activeCreds.length
             );
 
             return {
@@ -245,14 +242,13 @@ export class ChannelController extends BaseController {
               name: def?.name ?? a!.displayName,
               role: def?.role ?? (a!.isOrchestrator ? 'Workspace Orchestrator' : 'Specialist'),
               displayName: a!.displayName,
-              activeModelId: effectiveModel,
+              activeModelId: a!.activeModelId,
               fallbackModelId: a!.fallbackModelId,
               systemPrompt: def?.systemPrompt,
               status: 'idle',
               isOrchestrator: a!.isOrchestrator,
               projectId: a!.projectId,
-              modelAvailable,
-              modelStatus,
+              ...modelAvailability,
             };
           });
 
@@ -655,71 +651,35 @@ export class ChannelController extends BaseController {
 
             if (answeringAgent) {
               let answer = '';
-              let modelUsed = answeringAgent.activeModelId;
-
-              // Check if OpenRouter is active in BYOK credentials and cloud egress is permitted
-              const cloudEgressAllowed = Boolean(this.server?.egressConsent?.masterEgressEnabled);
-              const openRouterKey = cloudEgressAllowed ? this.modelGateway.resolveApiKey('openrouter', 'system') : undefined;
-              const ollamaInfo = await this.getLocalOllamaModels();
+              const modelUsed = this.agentRepo.getConfiguredModelId(answeringAgent) ?? '';
               if (this.db.closed || this.isStopping || !this.workspaceRepo.getChannel(channelId)) return;
 
               const timeoutMs = (process.env.VITEST || process.env.NODE_ENV === 'test') ? 1500 : 8000;
               let timeoutId: NodeJS.Timeout | null = null;
-              let timedOut = false;
 
               try {
-                const fastModelPromise = (async () => {
-                  if (openRouterKey) {
-                    const orRes = await this.modelGateway.invoke({
-                      modelId: 'openrouter/qwen/qwen3.8-27b:free',
-                      messages: [
-                        { role: 'system', content: `You are ${answeringAgent.displayName}, an AI specialist in KIN. The human operator is asking a quick side-channel question (/btw). Provide a sharp, direct, concise answer without proposing tasks.` },
-                        { role: 'user', content: btwQuery },
-                      ],
-                      maxTokens: 512,
-                      signal: btwAbort.signal,
-                      callerAgentId: 'system',
-                    });
-                    if (!orRes.isError && orRes.content) {
-                      return { content: orRes.content, model: 'openrouter/qwen/qwen3.8-27b:free' };
-                    }
-                  }
-
-                  if (ollamaInfo.online && !btwAbort.signal.aborted) {
-                    const res = await this.modelGateway.invoke({
-                      modelId: answeringAgent.activeModelId,
-                      messages: [
-                        { role: 'system', content: `You are ${answeringAgent.displayName}, an AI specialist in KIN. The human operator is asking a quick side-channel question (/btw). Provide a sharp, direct, concise answer without proposing tasks.` },
-                        { role: 'user', content: btwQuery },
-                      ],
-                      maxTokens: 512,
-                      signal: btwAbort.signal,
-                      callerAgentId: 'system',
-                    });
-                    if (!res.isError && res.content) {
-                      return { content: res.content, model: answeringAgent.activeModelId };
-                    }
-                  }
-                  return null;
-                })();
-
                 const timeoutPromise = new Promise<null>((resolve) => {
                   timeoutId = setTimeout(() => {
-                    timedOut = true;
-                    btwAbort.abort('btw_timeout');
                     resolve(null);
+                    btwAbort.abort('btw_timeout');
                   }, timeoutMs);
-                  if (typeof (timeoutId as any).unref === 'function') {
-                    (timeoutId as any).unref();
-                  }
+                  timeoutId.unref();
                 });
-                const fastResult = await Promise.race([fastModelPromise, timeoutPromise]);
-                if (fastResult && !timedOut) {
-                  answer = fastResult.content;
-                  modelUsed = fastResult.model;
-                }
+                const invocation = this.modelGateway.invoke({
+                  modelId: modelUsed,
+                  messages: [
+                    { role: 'system', content: `You are ${answeringAgent.displayName}, an AI specialist in KIN. The human operator is asking a quick side-channel question (/btw). Provide a sharp, direct, concise answer without proposing tasks.` },
+                    { role: 'user', content: btwQuery },
+                  ],
+                  maxTokens: 512,
+                  signal: btwAbort.signal,
+                  callerAgentId: answeringAgent.id,
+                  disableFallback: true,
+                });
+                const result = await Promise.race([invocation, timeoutPromise]);
+                if (result && !result.isError && !btwAbort.signal.aborted) answer = result.content;
               } catch (err: any) {
-                console.warn('[KIN CORE] Fast-path /btw model invocation fallback:', err?.message);
+                if (!btwAbort.signal.aborted) console.warn('[KIN CORE] Fast-path /btw model invocation failed:', err?.message);
               } finally {
                 if (timeoutId) {
                   clearTimeout(timeoutId);
@@ -1080,17 +1040,11 @@ export class ChannelController extends BaseController {
               )
             ).join(', ');
 
-            const modelName = ag.activeModelId.replace(/^ollama\//, '');
-            const isInstalled = ollamaInfo.online && ollamaInfo.models.some((m) => m === modelName || m.startsWith(modelName));
-            const modelBadge = ollamaInfo.online
-              ? isInstalled
-                ? '🟢 Ready (Installed)'
-                : '🟡 Download Needed'
-              : '🔴 Offline';
+            const { effectiveModelId, modelStatus } = this.computeModelAvailability(ag, def?.defaultModelId, ollamaInfo);
 
             matrix += `• **${ag.displayName}** (${ag.isOrchestrator ? '👑 Lead Orchestrator' : '🛠️ Specialist'})\n`;
             matrix += `  - **Role**: ${def?.role || 'Specialist'}\n`;
-            matrix += `  - **Active Model**: \`${ag.activeModelId}\` [${modelBadge}]\n`;
+            matrix += `  - **Active Model**: \`${effectiveModelId ?? 'Unconfigured'}\` [${AGENT_MODEL_STATUS_LABEL[modelStatus]}]\n`;
             matrix += `  - **Channels**: ${assignedNames || 'None'}\n`;
             matrix += `  - **Domains**: ${def?.domainAuthority.join(', ') || 'General'}\n\n`;
           }
@@ -1479,17 +1433,11 @@ export class ChannelController extends BaseController {
                 )
               ).join(', ');
 
-              const modelName = ag.activeModelId.replace(/^ollama\//, '');
-              const isInstalled = ollamaInfo.online && ollamaInfo.models.some((m) => m === modelName || m.startsWith(modelName));
-              const modelBadge = ollamaInfo.online
-                ? isInstalled
-                  ? '🟢 Online (Installed)'
-                  : '🟡 Online (Download Needed)'
-                : '🔴 Offline';
+              const { effectiveModelId, modelStatus } = this.computeModelAvailability(ag, def?.defaultModelId, ollamaInfo);
 
               matrix += `• **${ag.displayName}** (${ag.isOrchestrator ? '👑 Lead Orchestrator' : '🛠️ Specialist'})\n`;
               matrix += `  - **Role**: ${def?.role || 'Specialist'}\n`;
-              matrix += `  - **Active Model**: \`${ag.activeModelId}\` [${modelBadge}]\n`;
+              matrix += `  - **Active Model**: \`${effectiveModelId ?? 'Unconfigured'}\` [${AGENT_MODEL_STATUS_LABEL[modelStatus]}]\n`;
               matrix += `  - **Channels**: ${assignedNames || 'None'}\n`;
               matrix += `  - **Domains**: ${def?.domainAuthority.join(', ') || 'General'}\n\n`;
             }
@@ -2548,17 +2496,8 @@ export class ChannelController extends BaseController {
             const sessionId = `grill-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
             let questions: Array<{ id: string; question: string; prompt: string; options: string[]; recommended: string }> = [];
             try {
-              let canQueryModel = false;
-              if (grillingAgent.activeModelId?.startsWith('ollama/')) {
-                const ollamaInfo = await this.getLocalOllamaModels();
-                if (ollamaInfo.online && ollamaInfo.models.length > 0) {
-                  canQueryModel = true;
-                }
-              } else if (grillingAgent.activeModelId) {
-                canQueryModel = true;
-              }
-
-              if (canQueryModel) {
+              const modelId = this.agentRepo.getConfiguredModelId(grillingAgent);
+              if (modelId) {
                 const grillPrompt = `You are a demanding principal software architect evaluating: "${grillTopic}".
 Generate exactly 3 adversarial technical questions to probe edge cases, failure modes, and architectural trade-offs for this topic.
 Format strictly as JSON:
@@ -2572,8 +2511,8 @@ Format strictly as JSON:
   ...
 ]`;
                 const modelRes = await this.modelGateway.invoke({
-                  modelId: grillingAgent.activeModelId || 'ollama/llama3',
-                  fallbackModelId: grillingAgent.fallbackModelId,
+                  modelId,
+                  disableFallback: true,
                   messages: [{ role: 'user', content: grillPrompt }],
                   temperature: 0.3,
                   maxTokens: 1024,

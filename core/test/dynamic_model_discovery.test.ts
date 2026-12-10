@@ -4,6 +4,9 @@ import { CoreServer } from '../src/server/core_server.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 
 describe('KIN Dynamic Model Discovery & User Custom Model Registration', { timeout: 30000 }, () => {
   let tempDir: string;
@@ -192,31 +195,28 @@ describe('KIN Dynamic Model Discovery & User Custom Model Registration', { timeo
     expect(readinessEmpty.configured).toBe(false);
     expect(readinessEmpty.validated).toBe(false);
 
-    // Register custom provider
-    gw.registerCustomProvider('my-endpoint', 'http://127.0.0.1:8000/v1', 'custom-key');
-    const readinessActive = await gw.checkProviderReadiness('custom');
-    expect(readinessActive.configured).toBe(true);
-    expect(readinessActive.validated).toBe(true);
-    expect(readinessActive.modelCount).toBe(1);
+    let status = 200;
+    const upstream = createServer((req, res) => {
+      res.writeHead(req.url === '/v1/models' ? status : 404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'listed-model' }] }));
+    });
+    await once(upstream.listen(0, '127.0.0.1'), 'listening');
+    try {
+      gw.registerCustomProvider('my-endpoint', `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`, 'fixture-key');
+      expect(await gw.checkProviderReadiness('custom')).toMatchObject({ configured: true, validated: false, modelCount: 0 });
+      expect(await gw.checkProviderReadiness('my-endpoint')).toMatchObject({ configured: true, validated: false });
 
-    // Named custom provider readiness checks
-    const namedReadiness = await gw.checkProviderReadiness('my-endpoint');
-    expect(namedReadiness.configured).toBe(true);
-    expect(namedReadiness.validated).toBe(true);
-    expect(namedReadiness.modelCount).toBe(1);
+      expect(await gw.fetchProviderModels('custom')).toMatchObject([{ id: 'my-endpoint/listed-model', validated: true }]);
+      expect(await gw.checkProviderReadiness('custom')).toMatchObject({ configured: true, validated: true, modelCount: 1 });
+      expect(gw.getProviderReadiness('my-endpoint')).toMatchObject({ validated: true, modelCount: 1 });
+      expect(await gw.fetchProviderModels('my-endpoint')).toMatchObject([{ id: 'my-endpoint/listed-model', validated: true }]);
 
-    const namedSyncReadiness = gw.getProviderReadiness('my-endpoint');
-    expect(namedSyncReadiness.configured).toBe(true);
-    expect(namedSyncReadiness.validated).toBe(true);
-
-    const models = await gw.fetchProviderModels('custom');
-    expect(models).toHaveLength(1);
-    expect(models[0].id).toBe('custom/my-endpoint');
-    expect(models[0].validated).toBe(true);
-
-    const namedModels = await gw.fetchProviderModels('my-endpoint');
-    expect(namedModels).toHaveLength(1);
-    expect(namedModels[0].id).toBe('custom/my-endpoint');
+      status = 503;
+      expect(await gw.fetchProviderModels('custom', undefined, { omitUnconfigured: true })).toEqual([]);
+      expect(await gw.checkProviderReadiness('my-endpoint')).toMatchObject({ configured: true, validated: false, modelCount: 0 });
+    } finally {
+      await once(upstream.close(), 'close');
+    }
 
     // Verify GET /api/models/readiness contains custom
     const res = await fetch(`http://127.0.0.1:${port}/api/models/readiness`);
@@ -226,29 +226,59 @@ describe('KIN Dynamic Model Discovery & User Custom Model Registration', { timeo
     expect(data.providerReadiness?.custom.provider).toBe('custom');
   });
 
-  it('POST /api/models/custom with baseUrl registers endpoint on modelGateway and marks it validated', async () => {
-    const customId = 'custom/local-llama3';
-    const res = await fetch(`http://127.0.0.1:${port}/api/models/custom`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        modelId: customId,
-        name: 'Local Llama 3 (Custom)',
-        baseUrl: 'http://127.0.0.1:11434/v1',
-      }),
+  it('keeps a registered model selectable and validates it only when the live list includes its exact ID', async () => {
+    const customId = 'catalog-test/manual-model';
+    let models: string[] | undefined;
+    const requests: string[] = [];
+    const upstream = createServer((req, res) => {
+      requests.push(req.url ?? '');
+      res.writeHead(models ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: models?.map(id => ({ id })) }));
     });
-    expect(res.status).toBe(201);
-    const data: any = await res.json();
-    expect(data.success).toBe(true);
-    expect(data.model.id).toBe(customId);
-    expect(data.model.validated).toBe(true);
-    expect(data.model.configured).toBe(true);
+    await once(upstream.listen(0, '127.0.0.1'), 'listening');
+    try {
+      const origin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+      const baseUrl = `${origin}/v1`;
+      const res = await fetch(`http://127.0.0.1:${port}/api/models/custom`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: customId, baseUrl }),
+      });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ model: { id: customId, configured: true, validated: false } });
+      expect(requests).toEqual([]);
 
-    // Verify GET /api/models returns the registered custom model with validated true
-    const listRes = await fetch(`http://127.0.0.1:${port}/api/models`);
-    const listData: any = await listRes.json();
-    const found = listData.models.find((m: any) => m.id === customId);
-    expect(found).toBeDefined();
-    expect(found.validated).toBe(true);
+      const temporaryVerification = async () => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/models/verify-key`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'catalog-test', baseUrl: `${origin}/temporary/v1`, apiKey: 'temporary-fixture-key' }),
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(await temporaryVerification()).toMatchObject({ working: false });
+      expect(server.getDatabase().queryOne('SELECT id FROM models WHERE id = ?', customId)).toMatchObject({ id: customId });
+      models = ['temporary-model'];
+      expect(await temporaryVerification()).toMatchObject({ working: true, models: [{ id: 'catalog-test/temporary-model' }] });
+      expect(server.getDatabase().queryOne('SELECT id FROM models WHERE id = ?', 'catalog-test/temporary-model')).toBeUndefined();
+      expect(server.modelGateway.getCustomEndpoint('catalog-test')?.baseUrl).toBe(baseUrl);
+      expect(requests).toEqual(['/temporary/v1/models', '/temporary/v1/models']);
+      models = undefined;
+
+      const getRegistered = async () => {
+        const list = await fetch(`http://127.0.0.1:${port}/api/models?omitUnconfigured=1`);
+        expect(list.status).toBe(200);
+        return (await list.json()).models.find((item: { id: string }) => item.id === customId);
+      };
+      expect(await getRegistered()).toMatchObject({ configured: true, validated: false });
+      expect(requests).toContain('/v1/models');
+      models = ['manual-model-variant'];
+      expect(await getRegistered()).toMatchObject({ configured: true, validated: false });
+      models.push('manual-model');
+      expect(await getRegistered()).toMatchObject({ configured: true, validated: true });
+      models = undefined;
+      expect(await getRegistered()).toMatchObject({ configured: true, validated: false });
+    } finally {
+      await once(upstream.close(), 'close');
+    }
   });
 });

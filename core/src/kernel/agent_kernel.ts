@@ -22,6 +22,7 @@ export interface SpawnRunParams {
   channelId?: string;
   triggerMessageId?: string;
   queueIfExceeded?: boolean;
+  deferAdmission?: boolean;
   modelId?: string;
 }
 
@@ -50,8 +51,9 @@ export class AgentKernel {
     return this.db.transactionSync(() => {
       // 1. Concurrency quota check
       const activeCount = this.getActiveRunCount();
-      const shouldQueue = activeCount >= this.maxActiveConcurrentRuns;
-      if (shouldQueue && !params.queueIfExceeded) {
+      const atCapacity = activeCount >= this.maxActiveConcurrentRuns;
+      const shouldQueue = params.deferAdmission || atCapacity;
+      if (atCapacity && !params.queueIfExceeded && !params.deferAdmission) {
         throw new Error(
           `QUOTA EXCEEDED: Maximum active concurrent runs (${this.maxActiveConcurrentRuns}) reached. Run queued.`
         );

@@ -1,6 +1,6 @@
 # Slash Command Reference Manual
 
-KIN provides an enterprise-grade slash command framework that enables direct operator steering, workflow orchestration, workforce management, and runtime diagnostics directly within any channel or direct message thread.
+Use slash commands in the chat composer to steer runs, manage agents, and inspect runtime state.
 
 All slash commands are parsed by `ChannelController` (`core/src/server/controllers/channel_controller.ts`) and UI shortcuts in `CenterView.tsx` with strict validation, real-time Server-Sent Events (SSE) broadcasting, and SQLite durability.
 
@@ -25,10 +25,10 @@ All slash commands are parsed by `ChannelController` (`core/src/server/controlle
 | [`/undo` / `/redo` / `/fork`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | Git Worktree | Revert, restore, or fork the active git worktree branch | `/fork feature-x` |
 | [`/connectors` / `/clear`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | UI Composer Shortcuts | Open the Connectors modal or clear the active composer | `/connectors` |
 | [`/learn`](#12-learn) | Knowledge Retention | Store rules/patterns in Tier 1 Project-Shared Memory | `/learn Always verify tests before committing` |
-| [`/hire`](#13-hire) | Workforce Hiring | Hire and configure a new specialist agent | `/hire @SecurityExpert` |
-| [`/assign`](#14-assign) | Task Delegation | Enroll and route tasks to a named specialist | `/assign @SecurityExpert Review auth headers` |
+| [`/hire`](#13-hire--14-assign) | Workforce Hiring | Hire and configure a new specialist agent | `/hire @SecurityExpert` |
+| [`/assign`](#13-hire--14-assign) | Task Delegation | Enroll and route tasks to a named specialist | `/assign @SecurityExpert Review auth headers` |
 | [`/btw`](#15-btw) | Side Channel | Ask side questions without cluttering task context | `/btw Where is the database migration located?` |
-| [**Compound Pipeline**](#16-compound-multi-command-pipelines) | Orchestration | Chain multiple directives into an atomic execution DAG | `/plan /boost /teamwork-preview <objective>` |
+| [**Compound Pipeline**](#16-compound-multi-command-pipelines) | Orchestration | Combine supported workflow directives in one message | `/plan /boost /teamwork-preview <objective>` |
 
 ---
 

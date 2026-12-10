@@ -41,6 +41,7 @@ export function isSensitivePattern(rawPath: string, baseName?: string): boolean 
   return (
     base === 'ipc_auth.token' ||
     base === 'vault.key' ||
+    base.startsWith('vault.key.') ||
     base === '.env' ||
     base.startsWith('.env.') ||
     base.endsWith('.env') ||
@@ -57,6 +58,7 @@ export function isSensitivePattern(rawPath: string, baseName?: string): boolean 
     base.endsWith('.sqlite3') ||
     base.endsWith('.sqlite-wal') ||
     base.endsWith('.sqlite-shm') ||
+    base.endsWith('.pending_restore') ||
     p.includes('/.git/') ||
     p.startsWith('.git/') ||
     p.endsWith('/.git') ||

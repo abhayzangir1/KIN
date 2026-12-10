@@ -11,96 +11,73 @@ import {
 import { useKinStore } from '../../store/kinStore.js';
 import { requestConfirmation } from '../ConfirmDialog.js';
 
-export interface EgressConsentState {
+interface EgressConsentState {
   masterEgressEnabled: boolean;
   allowPrompts: boolean;
   allowSharedMemory: boolean;
   allowPrivateNotes: boolean;
   allowDirectMessages: boolean;
   allowWebSearchContext: boolean;
-  updatedAt: number;
 }
 
 const DEFAULT_EGRESS_STATE: EgressConsentState = {
   masterEgressEnabled: false,
-  allowPrompts: true,
-  allowSharedMemory: true,
+  allowPrompts: false,
+  allowSharedMemory: false,
   allowPrivateNotes: false,
   allowDirectMessages: false,
   allowWebSearchContext: false,
-  updatedAt: 0,
 };
 
-function readConsentFromStorage(storageKey: string): EgressConsentState {
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        return { ...DEFAULT_EGRESS_STATE, ...JSON.parse(saved) };
-      }
-    } catch (err) {
-      console.warn('[KIN UI] Failed to load egress consent:', err);
-    }
-  }
-  return { ...DEFAULT_EGRESS_STATE, updatedAt: Date.now() };
-}
-
 export const EgressConsentTab: React.FC = () => {
-  const { activeProjectId, activeProject, credentials, addToast } = useKinStore();
-
-  const storageKey = `kin_egress_consent_${activeProjectId || 'global'}`;
-
-  const [consent, setConsent] = useState<EgressConsentState>(() => readConsentFromStorage(storageKey));
+  const credentials = useKinStore(state => state.credentials);
+  const addToast = useKinStore(state => state.addToast);
+  const [savedConsent, setSavedConsent] = useState<EgressConsentState | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const consent = savedConsent ?? DEFAULT_EGRESS_STATE;
+  const controlsDisabled = !savedConsent || saving;
 
   useEffect(() => {
-    setConsent(readConsentFromStorage(storageKey));
-    let cancelled = false;
-    fetch('/api/settings/egress')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.success && data.consent) {
-          setConsent((prev) => ({ ...prev, ...data.consent }));
-          if (typeof localStorage !== 'undefined' && typeof data.consent.masterEgressEnabled === 'boolean') {
-            try {
-              localStorage.setItem('kin_master_egress_enabled', String(data.consent.masterEgressEnabled));
-            } catch {}
-          }
-        }
+    const controller = new AbortController();
+    fetch('/api/settings/egress', { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Could not load cloud egress policy');
+        const data = await res.json();
+        if (!data.success || !data.consent) throw new Error('Missing cloud egress policy');
+        if (controller.signal.aborted) return;
+        setSavedConsent({ ...DEFAULT_EGRESS_STATE, ...data.consent });
       })
-      .catch((err) => console.debug('[KIN UI] Egress fetch notice:', err));
-    return () => {
-      cancelled = true;
-    };
-  }, [storageKey]);
+      .catch(() => { if (!controller.signal.aborted) setLoadFailed(true); });
+    return () => controller.abort();
+  }, [loadAttempt]);
 
   const saveConsent = async (updated: Partial<EgressConsentState>) => {
-    const newState = {
-      ...consent,
-      ...updated,
-      updatedAt: Date.now(),
-    };
+    if (controlsDisabled) return;
+    setSaving(true);
     try {
       const res = await fetch('/api/settings/egress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newState),
+        body: JSON.stringify(updated),
       });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        addToast(d?.error || 'Failed to persist Cloud Egress Policy', 'error');
+      const data = await res.json();
+      if (data.consent) {
+        setSavedConsent({ ...DEFAULT_EGRESS_STATE, ...data.consent });
+      }
+      if (!res.ok || !data.success || !data.consent) {
+        setSaveError(data.error || 'Failed to save cloud egress policy');
         return;
       }
-      setConsent(newState);
-      if (typeof localStorage !== 'undefined') {
-        try {
-          localStorage.setItem(storageKey, JSON.stringify(newState));
-          localStorage.setItem('kin_master_egress_enabled', String(Boolean(newState.masterEgressEnabled)));
-        } catch {}
-      }
-      addToast('Cloud Egress Policy updated', 'success');
+      setSaveError(null);
+      addToast('Cloud egress policy saved', 'success');
     } catch (err) {
-      console.error('[KIN UI] Failed to persist egress consent:', err);
-      addToast('Failed to persist Cloud Egress Policy', 'error');
+      console.error('[KIN UI] Failed to save egress consent:', err);
+      setSaveError('Failed to save cloud egress policy');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -108,19 +85,13 @@ export const EgressConsentTab: React.FC = () => {
     const ok = await requestConfirmation({
       title: 'Revoke All Cloud Egress',
       message:
-        'This will immediately block all external cloud transmissions. Autonomous agents will fail over to local Ollama or pause until reauthorized.',
+        'Turn off cloud egress and clear all data-sharing permissions for this KIN profile.',
       confirmLabel: 'Revoke All Egress',
       variant: 'danger',
     });
     if (!ok) return;
 
-    saveConsent({
-      masterEgressEnabled: false,
-      allowPrivateNotes: false,
-      allowDirectMessages: false,
-      allowWebSearchContext: false,
-    });
-    addToast('All cloud egress revoked — operating in strict air-gapped mode', 'info');
+    await saveConsent(DEFAULT_EGRESS_STATE);
   };
 
   // Known provider destinations
@@ -137,8 +108,18 @@ export const EgressConsentTab: React.FC = () => {
           <span>Cloud Egress Consent & Data Classification Policy</span>
         </h3>
         <p className="text-xs text-kin-muted mt-0.5">
-          PRD § 8 Governance: External inference is disabled by default. Project data leaves this device only with your explicit cryptographic consent.
+          Cloud egress is disabled by default. Changes on this page apply to this KIN profile.
         </p>
+        {!savedConsent && (loadFailed ? (
+          <p role="alert" className="text-kin-muted">
+            Cloud egress policy could not be loaded.{' '}
+            <button type="button" className="underline" onClick={() => {
+              setLoadFailed(false);
+              setLoadAttempt(attempt => attempt + 1);
+            }}>Retry</button>
+          </p>
+        ) : <p role="status" className="text-kin-muted">Loading cloud egress policy…</p>)}
+        {saveError && <p role="alert" className="text-red-600 dark:text-red-400">{saveError}</p>}
       </div>
 
       {/* Master Egress Kill-Switch Banner */}
@@ -176,13 +157,13 @@ export const EgressConsentTab: React.FC = () => {
                       : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
                   }`}
                 >
-                  {consent.masterEgressEnabled ? 'Cloud Enabled' : 'Air-Gapped / Local Only'}
+                  {!savedConsent ? 'Status unavailable' : consent.masterEgressEnabled ? 'Cloud Enabled' : 'Cloud Egress Disabled'}
                 </span>
               </div>
               <p className="text-xs text-kin-muted mt-0.5">
                 {consent.masterEgressEnabled
                   ? 'Project content may be transmitted to authorized frontier LLM endpoints according to the classification rules below.'
-                  : 'All outbound LLM traffic is blocked. Agents are constrained to local Ollama / LM Studio models.'}
+                  : 'External model requests require cloud egress consent.'}
               </p>
             </div>
           </div>
@@ -190,6 +171,7 @@ export const EgressConsentTab: React.FC = () => {
           <div className="flex items-center space-x-2">
             <button
               type="button"
+              disabled={controlsDisabled}
               onClick={() => saveConsent({ masterEgressEnabled: !consent.masterEgressEnabled })}
               className={`px-4 py-2 rounded-lg font-bold text-xs shadow-xs transition cursor-pointer ${
                 consent.masterEgressEnabled
@@ -199,16 +181,15 @@ export const EgressConsentTab: React.FC = () => {
             >
               {consent.masterEgressEnabled ? 'Disable Cloud Egress' : 'Authorize Cloud Egress'}
             </button>
-            {consent.masterEgressEnabled && (
-              <button
-                type="button"
-                onClick={handleRevokeAll}
-                className="px-3 py-2 rounded-lg bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-text font-medium transition cursor-pointer"
-                title="Immediately revoke all consents"
-              >
-                Revoke All
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={controlsDisabled}
+              onClick={handleRevokeAll}
+              className="px-3 py-2 rounded-lg bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-text font-medium transition cursor-pointer"
+              title="Immediately revoke all consents"
+            >
+              Revoke All
+            </button>
           </div>
         </div>
       </div>
@@ -259,7 +240,7 @@ export const EgressConsentTab: React.FC = () => {
             <span>Data Classification Policy (Granular Opt-In)</span>
           </div>
           <span className="text-[10px] font-mono text-kin-muted">
-            Project: {activeProject?.name || 'Current'}
+            Profile-wide
           </span>
         </div>
 
@@ -279,7 +260,8 @@ export const EgressConsentTab: React.FC = () => {
             </div>
             <input
               type="checkbox"
-              disabled={!consent.masterEgressEnabled}
+              aria-label="User prompts"
+              disabled={controlsDisabled || !consent.masterEgressEnabled}
               checked={consent.allowPrompts}
               onChange={(e) => saveConsent({ allowPrompts: e.target.checked })}
               className="rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-40 mt-1"
@@ -301,7 +283,8 @@ export const EgressConsentTab: React.FC = () => {
             </div>
             <input
               type="checkbox"
-              disabled={!consent.masterEgressEnabled}
+              aria-label="Project shared memory"
+              disabled={controlsDisabled || !consent.masterEgressEnabled}
               checked={consent.allowSharedMemory}
               onChange={(e) => saveConsent({ allowSharedMemory: e.target.checked })}
               className="rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-40 mt-1"
@@ -328,7 +311,8 @@ export const EgressConsentTab: React.FC = () => {
             </div>
             <input
               type="checkbox"
-              disabled={!consent.masterEgressEnabled}
+              aria-label="Agent private notes"
+              disabled={controlsDisabled || !consent.masterEgressEnabled}
               checked={consent.allowPrivateNotes}
               onChange={(e) => saveConsent({ allowPrivateNotes: e.target.checked })}
               className="rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-40 mt-1"
@@ -355,7 +339,8 @@ export const EgressConsentTab: React.FC = () => {
             </div>
             <input
               type="checkbox"
-              disabled={!consent.masterEgressEnabled}
+              aria-label="Agent direct messages"
+              disabled={controlsDisabled || !consent.masterEgressEnabled}
               checked={consent.allowDirectMessages}
               onChange={(e) => saveConsent({ allowDirectMessages: e.target.checked })}
               className="rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-40 mt-1"
@@ -377,7 +362,8 @@ export const EgressConsentTab: React.FC = () => {
             </div>
             <input
               type="checkbox"
-              disabled={!consent.masterEgressEnabled}
+              aria-label="Web search context"
+              disabled={controlsDisabled || !consent.masterEgressEnabled}
               checked={consent.allowWebSearchContext}
               onChange={(e) => saveConsent({ allowWebSearchContext: e.target.checked })}
               className="rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-40 mt-1"

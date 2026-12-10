@@ -66,8 +66,7 @@ export const TokenPairingModal: React.FC = () => {
         </div>
 
         <p className="text-xs text-kin-muted leading-relaxed">
-          Your browser session requires the local IPC authentication token printed by the KIN daemon at startup
-          (or via <code className="px-1 py-0.5 rounded bg-kin-card font-mono">/?token=...</code>).
+          Paste the value from the <code className="font-mono">ipc_auth.token</code> file in your KIN data directory. The source launcher prints the file path at startup.
         </p>
 
         {pairingError && (
@@ -82,6 +81,7 @@ export const TokenPairingModal: React.FC = () => {
             type="password"
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
+            aria-label="IPC pairing token"
             placeholder="Paste KIN IPC Bearer token..."
             autoFocus
             className="w-full px-3 py-2 rounded-lg bg-kin-card border border-kin-border text-xs font-mono text-kin-text focus:outline-none focus:border-emerald-500"

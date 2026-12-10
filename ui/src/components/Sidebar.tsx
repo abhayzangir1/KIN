@@ -12,8 +12,6 @@ export const Sidebar: React.FC = () => {
     deleteChannel,
     agents,
     ollamaStatus,
-    credentials,
-    availableModels,
     selectedAgentId,
     setSelectedAgentId,
     setCreateChannelModalOpen,
@@ -45,8 +43,6 @@ export const Sidebar: React.FC = () => {
       deleteChannel: s.deleteChannel,
       agents: s.agents,
       ollamaStatus: s.ollamaStatus,
-      credentials: s.credentials,
-      availableModels: s.availableModels,
       selectedAgentId: s.selectedAgentId,
       setSelectedAgentId: s.setSelectedAgentId,
       setCreateChannelModalOpen: s.setCreateChannelModalOpen,
@@ -96,9 +92,9 @@ export const Sidebar: React.FC = () => {
 
   const availableAgents = React.useMemo(() => {
     return agents.filter((ag) =>
-      isAgentAvailable(ag, ollamaStatus, credentials, availableModels)
+      isAgentAvailable(ag, ollamaStatus)
     );
-  }, [agents, ollamaStatus, credentials, availableModels]);
+  }, [agents, ollamaStatus]);
 
   const standardChannels = React.useMemo(() => {
     return channels.filter((c) => c.channelType !== 'direct_message' && !c.isPrivate && !c.id.startsWith('dm-'));

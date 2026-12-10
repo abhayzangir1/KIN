@@ -4,7 +4,7 @@
 .DESCRIPTION
     Downloads and installs the latest KIN desktop application release for Windows from GitHub.
 .EXAMPLE
-    irm https://raw.githubusercontent.com/abhayzangir1/KIN/main/scripts/install.ps1 | iex
+    powershell -File scripts/install.ps1 -Version latest
 #>
 
 [CmdletBinding()]
@@ -22,14 +22,13 @@ Write-Host "====================================================" -ForegroundCol
 Write-Host ""
 
 $Repo = "abhayzangir1/KIN"
-$TempDir = Join-Path $env:TEMP "KIN-Installer"
-
-if (Test-Path $TempDir) {
-    Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
-}
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$TempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
+$TempDir = $null
 
 try {
+    if ($Version -ne 'latest' -and $Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'Use latest or a stable release tag such as v0.1.4.'
+    }
     Write-Host "[1/4] Fetching release metadata from GitHub..." -ForegroundColor Yellow
     $ApiUrl = if ($Version -eq "latest") {
         "https://api.github.com/repos/$Repo/releases/latest"
@@ -37,60 +36,84 @@ try {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
 
-    $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "KIN-Installer-PowerShell" }
-    $TagName = $Release.tag_name
+    $Release = Invoke-RestMethod -Uri $ApiUrl -TimeoutSec 30 -Headers @{ "User-Agent" = "KIN-Installer-PowerShell" }
+    $TagName = [string]$Release.tag_name
+    if ($TagName -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or ($Version -ne 'latest' -and $TagName -cne $Version)) {
+        throw 'GitHub did not return the requested stable release tag.'
+    }
     Write-Host "      Target Release: $TagName" -ForegroundColor Green
 
-    # Find Windows installer asset (.exe)
-    $InstallerAsset = $Release.assets | Where-Object { $_.name -match 'x64-setup\.exe$' -or ($_.name -match '\.exe$' -and $_.name -notmatch 'sidecar') } | Select-Object -First 1
-    if (-not $InstallerAsset) {
-        throw "Could not find a Windows setup executable in release $TagName."
+    $ReleaseBase = "https://github.com/$Repo/releases/download/$TagName"
+    $InstallerSuffix = "$($TagName.Substring(1))_x64-setup.exe"
+    $InstallerNames = @("KIN_$InstallerSuffix", "kin_$InstallerSuffix")
+    $InstallerAssets = @($Release.assets | Where-Object { $_.name -cin $InstallerNames })
+    if ($InstallerAssets.Count -ne 1) {
+        throw "Expected one matching Windows x64 setup executable in release $TagName."
+    }
+    $InstallerAsset = $InstallerAssets[0]
+    $InstallerUrl = "$ReleaseBase/$($InstallerAsset.name)"
+    if ($InstallerAsset.browser_download_url -cne $InstallerUrl) {
+        throw 'The Windows installer URL does not match the requested GitHub release asset.'
     }
 
-    $ChecksumAsset = $Release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+    $ChecksumAssets = @($Release.assets | Where-Object { $_.name -ceq "SHA256SUMS.txt" })
+    if ($ChecksumAssets.Count -gt 1) { throw 'Release contains multiple checksum manifests.' }
+    $ChecksumAsset = $ChecksumAssets | Select-Object -First 1
+    if (-not $ChecksumAsset -and $env:KIN_ALLOW_UNVERIFIED -cne '1') {
+        throw "Release $TagName is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup."
+    }
+    $ChecksumUrl = "$ReleaseBase/SHA256SUMS.txt"
+    if ($ChecksumAsset -and $ChecksumAsset.browser_download_url -cne $ChecksumUrl) {
+        throw 'The checksum URL does not match the requested GitHub release asset.'
+    }
 
+    $TempDir = Join-Path $TempRoot ("kin-installer-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $TempDir | Out-Null
     $InstallerFile = Join-Path $TempDir $InstallerAsset.name
-    Write-Host "[2/4] Downloading $($InstallerAsset.name) ($([math]::Round($InstallerAsset.size / 1MB, 2)) MB)..." -ForegroundColor Yellow
-    Invoke-WebRequest -Uri $InstallerAsset.browser_download_url -OutFile $InstallerFile -UseBasicParsing
-
+    Write-Host '[2/4] Checking the release checksum manifest...' -ForegroundColor Yellow
+    $ExpectedHash = $null
     if ($ChecksumAsset) {
-        Write-Host "[3/4] Verifying cryptographic SHA-256 checksum..." -ForegroundColor Yellow
         $ChecksumFile = Join-Path $TempDir "SHA256SUMS.txt"
-        Invoke-WebRequest -Uri $ChecksumAsset.browser_download_url -OutFile $ChecksumFile -UseBasicParsing
-        
-        $ExpectedLine = Get-Content $ChecksumFile | Where-Object { ($_ -split '\s+', 2)[1] -eq $InstallerAsset.name } | Select-Object -First 1
-        if ($ExpectedLine) {
-            $ExpectedHash = ($ExpectedLine -split '\s+')[0].Trim().ToLower()
-            $ActualHash = (Get-FileHash -Path $InstallerFile -Algorithm SHA256).Hash.ToLower()
-            
-            if ($ExpectedHash -ne $ActualHash) {
-                throw "SHA-256 verification failed! Expected: $ExpectedHash, Computed: $ActualHash"
-            }
-            Write-Host "      SHA-256 Verified: $ActualHash" -ForegroundColor Green
+        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumFile -TimeoutSec 30 -UseBasicParsing
+
+        $ExpectedLines = @(Get-Content -LiteralPath $ChecksumFile | Where-Object { ($_ -split '\s+', 2)[1] -ceq $InstallerAsset.name })
+        if ($ExpectedLines.Count -gt 1) { throw 'Release contains multiple checksums for this installer.' }
+        if ($ExpectedLines.Count -eq 1) {
+            $ExpectedHash = ($ExpectedLines[0] -split '\s+', 2)[0].ToLowerInvariant()
+            if ($ExpectedHash -notmatch '^[0-9a-f]{64}$') { throw 'Release contains a malformed installer checksum.' }
         } else {
-            if (-not $env:KIN_ALLOW_UNVERIFIED) {
+            if ($env:KIN_ALLOW_UNVERIFIED -cne '1') {
                 throw "Checksum entry for '$($InstallerAsset.name)' not found in SHA256SUMS.txt. Set KIN_ALLOW_UNVERIFIED=1 to override."
             }
             Write-Host "      Checksum entry not found in SHA256SUMS.txt. Proceeding via KIN_ALLOW_UNVERIFIED." -ForegroundColor DarkYellow
         }
     } else {
-        if (-not $env:KIN_ALLOW_UNVERIFIED) {
-            throw "Release is missing SHA256SUMS.txt checksum manifest. Refusing unverified binary execution (set KIN_ALLOW_UNVERIFIED=1 to override)."
-        }
-        Write-Host "[3/4] Skipping checksum verification via KIN_ALLOW_UNVERIFIED." -ForegroundColor DarkYellow
+        Write-Host 'No checksum manifest. Proceeding via KIN_ALLOW_UNVERIFIED.' -ForegroundColor DarkYellow
     }
 
-    Write-Host "[4/4] Launching KIN installer..." -ForegroundColor Yellow
-    if ($Silent) {
-        Write-Host "      Executing silent setup..." -ForegroundColor Cyan
-        Start-Process -FilePath $InstallerFile -ArgumentList "/S" -Wait
-    } else {
-        Start-Process -FilePath $InstallerFile
+    Write-Host "[3/4] Downloading and verifying $($InstallerAsset.name)..." -ForegroundColor Yellow
+    Invoke-WebRequest -Uri $InstallerUrl -OutFile $InstallerFile -TimeoutSec 300 -UseBasicParsing
+    if ($ExpectedHash) {
+        $ActualHash = (Get-FileHash -LiteralPath $InstallerFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ExpectedHash -cne $ActualHash) {
+            throw "SHA-256 verification failed. Expected: $ExpectedHash, computed: $ActualHash."
+        }
+        Write-Host "      SHA-256 verified: $ActualHash" -ForegroundColor Green
     }
+
+    $Signature = Get-AuthenticodeSignature -LiteralPath $InstallerFile
+    if ($Signature.Status -ne 'Valid' -or -not $Signature.TimeStamperCertificate) {
+        throw "Installer requires a valid, timestamped Authenticode signature. Observed status: $($Signature.Status)."
+    }
+    Write-Host "[4/4] Launching KIN installer..." -ForegroundColor Yellow
+    $SetupOptions = @{ FilePath = $InstallerFile; Wait = $true; PassThru = $true }
+    if ($Silent) { $SetupOptions.ArgumentList = '/S'; $SetupOptions.WindowStyle = 'Hidden' }
+    $Setup = Start-Process @SetupOptions
+    if ($Setup.ExitCode -ne 0) { throw "Windows setup exited with code $($Setup.ExitCode)." }
 
     Write-Host ""
     Write-Host "====================================================" -ForegroundColor Green
-    Write-Host "  Installation initiated successfully! Enjoy KIN.   " -ForegroundColor Green
+    Write-Host "  Windows setup completed successfully.             " -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Green
 }
 catch {
@@ -99,7 +122,13 @@ catch {
     exit 1
 }
 finally {
-    if ($Silent -and (Test-Path $TempDir)) {
-        Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir -PathType Container)) {
+        $Resolved = (Resolve-Path -LiteralPath $TempDir).ProviderPath
+        $Parent = (Split-Path -Parent $Resolved).TrimEnd('\', '/')
+        $Entry = Get-Item -LiteralPath $Resolved -Force
+        if ($Parent -eq $TempRoot.TrimEnd('\', '/') -and $Entry.Name -cmatch '^kin-installer-[0-9a-f]{32}$' -and
+            -not ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $Resolved -Recurse -Force
+        }
     }
 }

@@ -5,6 +5,7 @@
 // ============================================================================
 
 import { create } from 'zustand';
+import { hasInstalledOllamaModel, parseModelId, resolveConfiguredModelId, type AgentModelStatus } from '../../../core/src/domain/model_id.js';
 import {
   ThemeSettings,
   ThemePreset,
@@ -51,7 +52,13 @@ function safeRemoveStorage(kind: 'local' | 'session', key: string): void {
   } catch {}
 }
 
-function isValidPort(port: unknown): port is string {
+// A different local application can later serve the same browser origin.
+for (const kind of ['local', 'session'] as const) {
+  safeRemoveStorage(kind, 'kin_ipc_token');
+  safeRemoveStorage(kind, 'ipc_token');
+}
+
+function isValidPort(port: unknown): port is string | number {
   if (typeof port !== 'string' && typeof port !== 'number') return false;
   const str = String(port).trim();
   if (!/^\d{1,5}$/.test(str)) return false;
@@ -59,58 +66,40 @@ function isValidPort(port: unknown): port is string {
   return num >= 1 && num <= 65535;
 }
 
+export async function invokeDesktop<T>(command: string): Promise<T> {
+  const tauri = (window as any).__TAURI__;
+  const invoke = tauri?.core?.invoke || tauri?.tauri?.invoke || tauri?.invoke || (window as any).__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') throw new Error('The desktop bridge is unavailable.');
+  return invoke(command);
+}
+
 export async function getIpcToken(): Promise<string | null> {
+  if (isDesktopApp()) {
+    try {
+      const token = await invokeDesktop<string>('get_ipc_token');
+      if (typeof token === 'string' && token.trim()) return token.trim();
+    } catch {}
+    return null;
+  }
   if (cachedIpcToken) return cachedIpcToken;
   if (typeof window !== 'undefined') {
     try {
-      const tauri = (window as any).__TAURI__;
-      const tauriInternals = (window as any).__TAURI_INTERNALS__;
-      const invoke =
-        tauri?.core?.invoke ||
-        tauri?.tauri?.invoke ||
-        tauri?.invoke ||
-        tauriInternals?.invoke;
-      if (typeof invoke === 'function') {
-        const token = await invoke('get_ipc_token');
-        if (token && typeof token === 'string') {
-          cachedIpcToken = token.trim();
-          return cachedIpcToken;
-        }
-      }
-    } catch (err) {
-      console.warn('[KIN UI] Tauri IPC token retrieval notice:', err);
-    }
-    try {
       const searchParams = new URLSearchParams(window.location?.search || '');
-      const urlToken = searchParams.get('token');
-      if (urlToken) {
-        cachedIpcToken = urlToken.trim();
-        try {
-          safeSetStorage('session', 'kin_ipc_token', cachedIpcToken);
-          searchParams.delete('token');
-          const cleanQuery = searchParams.toString();
-          const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + window.location.hash;
-          window.history?.replaceState?.(null, '', cleanUrl);
-        } catch (err) {
-          console.warn('[KIN UI] Session token storage notice:', err);
-        }
-        return cachedIpcToken;
-      }
-      const stored =
-        safeGetStorage('local', 'kin_ipc_token') ||
-        safeGetStorage('session', 'kin_ipc_token') ||
-        safeGetStorage('local', 'ipc_token');
-      if (stored) {
-        cachedIpcToken = stored.trim();
-        return cachedIpcToken;
+      const hash = window.location?.hash || '';
+      const hasPairingFragment = hash.startsWith('#token=');
+      const fragmentToken = hasPairingFragment ? new URLSearchParams(hash.slice(1)).get('token') : null;
+      if (fragmentToken) cachedIpcToken = fragmentToken.trim() || null;
+      if (hasPairingFragment || searchParams.has('token')) {
+        searchParams.delete('token');
+        const cleanQuery = searchParams.toString();
+        const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + (hasPairingFragment ? '' : hash);
+        window.history?.replaceState?.(null, '', cleanUrl);
       }
     } catch (err) {
-      console.warn('[KIN UI] Local token retrieval notice:', err);
+      console.warn('[KIN UI] Failed to remove pairing parameters from the address:', err);
     }
-
-    // In web dev mode or loopback browser session, the Vite proxy automatically injects the IPC token
   }
-  return null;
+  return cachedIpcToken;
 }
 
 export function isDesktopApp(): boolean {
@@ -126,6 +115,10 @@ export function isDesktopApp(): boolean {
 
 export function getApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
+    const nativePort = (window as any).__KIN_PORT__;
+    if (isDesktopApp() && isValidPort(nativePort)) {
+      return `http://127.0.0.1:${String(nativePort).trim()}`;
+    }
     const customUrl = (window as any).__KIN_API_URL__ || (window as any).__KIN_API_BASE_URL__;
     if (customUrl) return String(customUrl).replace(/\/+$/, '');
 
@@ -145,7 +138,7 @@ export function getApiBaseUrl(): string {
 
     const candidates: Array<unknown> = [
       urlPort,
-      (window as any).__KIN_PORT__,
+      nativePort,
       safeGetStorage('session', 'KIN_PORT'),
       safeGetStorage('session', 'KIN_API_PORT'),
       safeGetStorage('local', 'KIN_PORT'),
@@ -341,10 +334,18 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && nativ
     }
 
     const isLocalApi = isLocalKinApiUrl(url, apiBase);
+    const isDesktopApi = isLocalApi && isDesktopApp();
 
     const reqObj = typeof input === 'object' && !(input instanceof URL) ? (input as Request) : null;
     const headers = new Headers(init?.headers || (reqObj ? reqObj.headers : {}));
-    if (isLocalApi && !headers.has('Authorization')) {
+    if (isDesktopApi) {
+      const token = await getIpcToken();
+      if (!token) return new Response(null, { status: 503, statusText: 'Desktop daemon verification pending' });
+      headers.delete('x-ipc-token');
+      headers.delete('x-kin-auth');
+      headers.delete('x-kin-auth-token');
+      headers.set('Authorization', `Bearer ${token}`);
+    } else if (isLocalApi && !headers.has('Authorization')) {
       const token = await getIpcToken();
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
@@ -354,7 +355,7 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && nativ
 
     let response: Response;
     if (typeof input === 'string' || input instanceof URL) {
-      response = await nativeFetch(url, { ...init, headers });
+      response = await nativeFetch(url, { ...init, headers, ...(isDesktopApi ? { redirect: 'error' } : {}) });
     } else {
       const reqBody = init?.body !== undefined ? init.body : (reqObj && reqObj.method !== 'GET' && reqObj.method !== 'HEAD' ? reqObj.body : undefined);
       const cloned = new Request(url, {
@@ -365,14 +366,14 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && nativ
         mode: init?.mode ?? reqObj?.mode,
         credentials: init?.credentials ?? reqObj?.credentials,
         cache: init?.cache ?? reqObj?.cache,
-        redirect: init?.redirect ?? reqObj?.redirect,
+        redirect: isDesktopApi ? 'error' : init?.redirect ?? reqObj?.redirect,
         referrer: init?.referrer ?? reqObj?.referrer,
         signal: init?.signal ?? reqObj?.signal,
       } as RequestInit);
       response = await nativeFetch(cloned);
     }
 
-    if (isLocalApi && response.status === 401 && typeof window !== 'undefined') {
+    if (isLocalApi && !isDesktopApi && response.status === 401 && typeof window !== 'undefined') {
       try {
         const store = useKinStore.getState?.();
         if (store && !store.isPairingModalOpen) {
@@ -423,6 +424,7 @@ export interface AgentDisplay {
   role: string;
   displayName: string;
   activeModelId: string;
+  effectiveModelId?: string | null;
   fallbackModelId?: string;
   systemPrompt?: string;
   capabilities?: string[];
@@ -433,7 +435,7 @@ export interface AgentDisplay {
   currentTool?: string;
   analytics?: AgentAnalytics;
   modelAvailable?: boolean;
-  modelStatus?: string;
+  modelStatus?: AgentModelStatus;
 }
 
 export interface ChannelItem {
@@ -550,33 +552,22 @@ export interface AvailableModelItem {
   description?: string;
 }
 
-export function isAgentAvailable(
+export function getAgentModelStatus(
   agent: AgentDisplay,
   ollamaStatus: { online: boolean; models: string[] },
-  credentials: ManagedCredentialItem[] = [],
-  availableModels: AvailableModelItem[] = []
-): boolean {
-  const modelId = (agent.activeModelId || '').trim();
-  if (!modelId || modelId === 'inherit') {
-    return Boolean(ollamaStatus.online && ollamaStatus.models?.length > 0) || credentials.some((c) => c.status !== 'revoked');
-  }
-  const isOllama = modelId.startsWith('ollama/') || !modelId.includes('/');
-  if (isOllama) {
-    if (!ollamaStatus.online || !ollamaStatus.models || ollamaStatus.models.length === 0) return false;
-    const cleanName = modelId.replace(/^ollama\//, '').toLowerCase();
-    return ollamaStatus.models.some((m) => {
-      const lower = m.toLowerCase();
-      return lower === cleanName || lower.startsWith(cleanName) || cleanName.startsWith(lower);
-    });
-  }
-  const provider = modelId.split('/')[0].toLowerCase();
-  if (credentials.some((c) => c.provider.toLowerCase() === provider && c.status !== 'revoked')) {
-    return true;
-  }
-  if (availableModels.some((m) => m.id === modelId && (m.configured || m.validated))) {
-    return true;
-  }
-  return Boolean(agent.modelAvailable);
+): AgentModelStatus {
+  const modelId = resolveConfiguredModelId(agent.activeModelId, agent.effectiveModelId ?? undefined);
+  if (!modelId) return 'unconfigured';
+  if (agent.effectiveModelId === modelId && agent.modelStatus) return agent.modelStatus;
+  const [provider, name] = parseModelId(modelId);
+  if (provider !== 'ollama') return 'unconfigured';
+  if (!ollamaStatus.online) return 'offline';
+  return hasInstalledOllamaModel(name, ollamaStatus.models) ? 'ready' : 'unconfigured';
+}
+
+export function isAgentAvailable(agent: AgentDisplay, ollamaStatus: { online: boolean; models: string[] }): boolean {
+  const status = getAgentModelStatus(agent, ollamaStatus);
+  return status === 'ready' || status === 'unverified';
 }
 
 export interface ArtifactItem {
@@ -867,10 +858,11 @@ export interface ScheduleItem {
   timerCondition?: string;
   maxIterations?: number;
   currentIterations?: number;
-  status: 'active' | 'completed' | 'cancelled' | 'failed';
+  status: 'active' | 'completed' | 'cancelled' | 'expired' | 'failed' | 'paused';
   nextRunAt: number;
   lastRunAt?: number;
   lastError?: string;
+  dispatchInProgress?: boolean;
   createdAt: number;
   updatedAt?: number;
 }
@@ -940,6 +932,7 @@ export interface McpConnectorItem {
   command?: string;
   args?: string[];
   url?: string;
+  hasHttpHeaders?: boolean;
   env?: Record<string, string>;
   disabled?: boolean;
   status: 'running' | 'stopped' | 'failed' | 'disabled' | 'active' | 'error';
@@ -1346,7 +1339,7 @@ interface KinState {
   selectArtifact: (relativePath: string) => Promise<void>;
   clearSelectedArtifact: () => void;
   setActiveRightTab: (tab: 'Agent' | 'Changes' | 'Review' | 'Artifacts' | 'Uploads' | 'Terminal') => void;
-  initSSE: () => void;
+  initSSE: () => Promise<void>;
   closeSSE: () => void;
   setActiveChannel: (channelId: string) => Promise<void>;
   setActiveProject: (projectId: string) => Promise<void>;
@@ -1439,6 +1432,7 @@ interface KinState {
       args?: string[];
       url?: string;
       env?: Record<string, string>;
+      headers?: Record<string, string>;
       disabled?: boolean;
     };
   }) => Promise<{ success: boolean; toolsCount?: number; error?: string }>;
@@ -1452,14 +1446,15 @@ interface KinState {
     name: string;
   }) => Promise<{ success: boolean; error?: string }>;
   testMcpConnector: (params: {
-    config: {
+    timeoutMs?: number;
+  } & ({ config: {
+      name?: string;
       command?: string;
       args?: string[];
       url?: string;
       env?: Record<string, string>;
-    };
-    timeoutMs?: number;
-  }) => Promise<McpTestResult>;
+      headers?: Record<string, string>;
+    }; connector?: never } | { connector: Pick<McpConnectorItem, 'scope' | 'name'>; config?: never })) => Promise<McpTestResult>;
 
   // Desktop & Browser Actions
   fetchDiscoveredApps: () => Promise<void>;
@@ -1470,7 +1465,7 @@ interface KinState {
   fetchBrowserStatus: () => Promise<void>;
   closeBrowser: () => Promise<boolean>;
   navigateBrowser: (url: string) => Promise<boolean>;
-  captureDesktopScreenshot: () => Promise<any>;
+  captureDesktopScreenshot: (signal?: AbortSignal) => Promise<{ dataUri: string } | { error: string }>;
   setDesktopControlModalOpen: (open: boolean) => void;
 
   // Routine Actions
@@ -1601,17 +1596,11 @@ export const useKinStore = create<KinState>((set, get) => ({
       });
       if (res.ok) {
         cachedIpcToken = clean;
-        safeSetStorage('local', 'kin_ipc_token', clean);
-        safeSetStorage('session', 'kin_ipc_token', clean);
         set({ isPairingModalOpen: false, pairingError: null, isConnected: true });
         await get().fetchState();
         get().initSSE();
       } else {
-        if (res.status === 401) {
-          cachedIpcToken = null;
-          safeRemoveStorage('local', 'kin_ipc_token');
-          safeRemoveStorage('session', 'kin_ipc_token');
-        }
+        if (res.status === 401) cachedIpcToken = null;
         set({ pairingError: `Token rejected (HTTP ${res.status}). Check the startup daemon output.` });
       }
     } catch (err: any) {
@@ -1681,7 +1670,11 @@ export const useKinStore = create<KinState>((set, get) => ({
   // Model Selector & Provider Manager State
   isModelSelectorOpen: false,
   modelSelectorTargetAgentId: null,
-  openModelSelector: (agentId?: string | null) => set({ isModelSelectorOpen: true, modelSelectorTargetAgentId: agentId || null }),
+  openModelSelector: (agentId?: string | null) => set({
+    isWorkforceModalOpen: false,
+    isModelSelectorOpen: true,
+    modelSelectorTargetAgentId: agentId || null,
+  }),
   closeModelSelector: () => set({ isModelSelectorOpen: false, modelSelectorTargetAgentId: null }),
   isAddProviderModalOpen: false,
   addProviderPreselected: null,
@@ -2372,7 +2365,7 @@ export const useKinStore = create<KinState>((set, get) => ({
     }
   },
 
-  initSSE: () => {
+  initSSE: async () => {
     const currentGen = ++sseConnectionGeneration;
     if (sseReconnectTimer) {
       clearTimeout(sseReconnectTimer);
@@ -2387,16 +2380,55 @@ export const useKinStore = create<KinState>((set, get) => ({
       eventSourceInstance = null;
     }
 
-    (async () => {
-      try {
-        const token = await getIpcToken();
-        if (currentGen !== sseConnectionGeneration) {
-          return; // Connection superseded or closed while awaiting token
+    const scheduleReconnect = () => {
+      if (currentGen !== sseConnectionGeneration || get().isPairingModalOpen) return;
+      if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+      const delay = sseReconnectAttempts < 3
+        ? 400 + Math.floor(Math.random() * 200)
+        : Math.min(15000, 1000 * Math.pow(1.5, sseReconnectAttempts)) + Math.floor(Math.random() * 500);
+      sseReconnectAttempts++;
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        if (currentGen === sseConnectionGeneration) {
+          console.log(`[KIN UI] EventSource connection error or disconnect, auto-reconnecting (attempt ${sseReconnectAttempts}, delay ${delay}ms)...`);
+          get().initSSE();
         }
-        const base = getApiBaseUrl();
-        const sseUrl = token ? `${base}/api/events?token=${encodeURIComponent(token)}` : `${base}/api/events`;
-        const sse = new EventSource(sseUrl);
-        eventSourceInstance = sse;
+      }, delay);
+    };
+    try {
+      const base = getApiBaseUrl();
+      const response = await fetch(`${base}/api/events/ticket`, { method: 'POST' });
+      if (response.status === 401 || currentGen !== sseConnectionGeneration) return;
+      if (!response.ok) throw new Error(`Event stream authorization failed (${response.status})`);
+      const { ticket } = await response.json();
+      if (currentGen !== sseConnectionGeneration) return;
+      if (typeof ticket !== 'string' || !ticket) throw new Error('Event stream ticket missing');
+      const sse = new EventSource(`${base}/api/events?ticket=${encodeURIComponent(ticket)}`);
+      eventSourceInstance = sse;
+      let modelStatusRefresh = 0;
+      const refreshAgentModelStatus = async () => {
+        const sequence = ++modelStatusRefresh;
+        const projectId = get().activeProjectId;
+        if (!projectId) return;
+        try {
+          await fetchStatePromise;
+          if (sequence !== modelStatusRefresh || currentGen !== sseConnectionGeneration || projectId !== get().activeProjectId) return;
+          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agents`);
+          if (!res.ok) return;
+          const { agents }: { agents: AgentDisplay[] } = await res.json();
+          if (sequence !== modelStatusRefresh || currentGen !== sseConnectionGeneration || projectId !== get().activeProjectId) return;
+          const fresh = new Map(agents.map(agent => [agent.id, agent]));
+          const update = (agent: AgentDisplay): AgentDisplay => {
+            const current = fresh.get(agent.id);
+            if (!current || current.activeModelId !== agent.activeModelId) return agent;
+            const { effectiveModelId, modelAvailable, modelStatus } = current;
+            return { ...agent, effectiveModelId, modelAvailable, modelStatus };
+          };
+          set(state => ({ agents: state.agents.map(update), channelMembers: state.channelMembers.map(update) }));
+        } catch (error) {
+          console.warn('[KIN UI] Could not refresh agent model status:', error);
+        }
+      };
 
       sse.addEventListener('agent:deleted', (e) => {
         try {
@@ -2456,7 +2488,9 @@ export const useKinStore = create<KinState>((set, get) => ({
 
       sse.addEventListener('models:updated', () => {
         get().fetchAvailableModels();
+        void refreshAgentModelStatus();
       });
+      sse.addEventListener('settings:egress_updated', refreshAgentModelStatus);
 
       sse.addEventListener('autonomy:updated', (e) => {
         try {
@@ -2709,14 +2743,21 @@ export const useKinStore = create<KinState>((set, get) => ({
       sse.addEventListener('agent:updated', (e) => {
         try {
           const data = JSON.parse(e.data);
+          const update = (a: AgentDisplay): AgentDisplay => a.id === data.agentId
+            ? { ...a, ...(data.activeModelId !== undefined && data.activeModelId !== a.activeModelId ? { modelStatus: undefined } : {}), ...data }
+            : a;
           set((state) => ({
-            agents: state.agents.map((a) => (a.id === data.agentId ? { ...a, ...data } : a)),
-            channelMembers: state.channelMembers.map((a) => (a.id === data.agentId ? { ...a, ...data } : a)),
+            agents: state.agents.map(update),
+            channelMembers: state.channelMembers.map(update),
           }));
+          if (data.activeModelId !== undefined) void refreshAgentModelStatus();
         } catch (err) {
           console.error('[KIN UI] Failed to parse agent:updated event', err);
         }
       });
+      for (const event of ['credential:created', 'credential:updated', 'credential:deleted', 'credentials:updated']) {
+        sse.addEventListener(event, refreshAgentModelStatus);
+      }
 
       sse.addEventListener('system:recovery-state', (e) => {
         try {
@@ -2797,6 +2838,18 @@ export const useKinStore = create<KinState>((set, get) => ({
           }));
         } catch (err) {
           console.warn('[KIN UI] SSE event handling notice:', err);
+        }
+      });
+
+      sse.addEventListener('credential:usage', (e) => {
+        try {
+          const { id, usedTokens, status } = JSON.parse(e.data);
+          const changed = get().credentials.find(cred => cred.id === id);
+          set(state => ({ credentials: state.credentials.map(cred => cred.id === id
+            ? { ...cred, usedTokens, currentSpendTokens: usedTokens, status } : cred) }));
+          if (changed?.status !== status && status) void refreshAgentModelStatus();
+        } catch (err) {
+          console.warn('[KIN UI] Could not update credential usage:', err);
         }
       });
 
@@ -3164,10 +3217,10 @@ export const useKinStore = create<KinState>((set, get) => ({
         }
       });
 
-      sse.addEventListener('schedule:fired', (e) => {
+      const applyScheduleUpdate = (e: MessageEvent) => {
         try {
           const sched: ScheduleItem = JSON.parse(e.data);
-          const update = (items: ScheduleItem[]) => items.map((s) => (s.id === sched.id ? { ...s, ...sched, status: sched.status || (sched.type === 'one_shot' ? 'completed' : s.status) } : s));
+          const update = (items: ScheduleItem[]) => items.map((s) => (s.id === sched.id ? sched : s));
           set((state) => ({
             schedules: update(state.schedules),
             routines: update(state.routines),
@@ -3175,7 +3228,9 @@ export const useKinStore = create<KinState>((set, get) => ({
         } catch (err) {
           console.warn('[KIN UI] SSE event handling notice:', err);
         }
-      });
+      };
+      sse.addEventListener('schedule:updated', applyScheduleUpdate);
+      sse.addEventListener('schedule:fired', applyScheduleUpdate);
 
       sse.addEventListener('schedule:cancelled', (e) => {
         try {
@@ -3279,18 +3334,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         }
       });
 
-      sse.addEventListener('routine:fired', (e) => {
-        try {
-          const sched: ScheduleItem = JSON.parse(e.data);
-          const update = (items: ScheduleItem[]) => items.map((s) => (s.id === sched.id ? { ...s, ...sched } : s));
-          set((state) => ({
-            schedules: update(state.schedules),
-            routines: update(state.routines),
-          }));
-        } catch (err) {
-          console.warn('[KIN UI] SSE event handling notice:', err);
-        }
-      });
+      sse.addEventListener('routine:fired', applyScheduleUpdate);
 
       sse.addEventListener('routine:cancelled', (e) => {
         try {
@@ -3557,21 +3601,6 @@ export const useKinStore = create<KinState>((set, get) => ({
           }
           eventSourceInstance = null;
         }
-        const scheduleReconnect = () => {
-          if (currentGen !== sseConnectionGeneration || get().isPairingModalOpen) return;
-          if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-          const delay = sseReconnectAttempts < 3
-            ? 400 + Math.floor(Math.random() * 200)
-            : Math.min(15000, 1000 * Math.pow(1.5, sseReconnectAttempts)) + Math.floor(Math.random() * 500);
-          sseReconnectAttempts++;
-          sseReconnectTimer = setTimeout(() => {
-            sseReconnectTimer = null;
-            if (currentGen === sseConnectionGeneration) {
-              console.log(`[KIN UI] EventSource connection error or disconnect, auto-reconnecting (attempt ${sseReconnectAttempts}, delay ${delay}ms)...`);
-              get().initSSE();
-            }
-          }, delay);
-        };
         // Check if SSE failed due to 401 auth before spinning in reconnect loop
         fetch('/api/system/health')
           .then((r) => {
@@ -3584,8 +3613,8 @@ export const useKinStore = create<KinState>((set, get) => ({
       };
     } catch (err) {
       console.error('[KIN UI] SSE connection error:', err);
+      scheduleReconnect();
     }
-    })();
   },
 
   closeSSE: () => {
@@ -3820,7 +3849,7 @@ export const useKinStore = create<KinState>((set, get) => ({
       const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/contract`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roleTitle, activeModelId, systemPrompt, capabilities }),
+        body: JSON.stringify({ roleTitle, activeModelId, systemPrompt, capabilities, projectId: get().activeProjectId }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({ error: 'Contract update failed' }));
@@ -5175,31 +5204,23 @@ export const useKinStore = create<KinState>((set, get) => ({
     }
   },
 
-  captureDesktopScreenshot: async () => {
+  captureDesktopScreenshot: async (signal) => {
     try {
       const res = await fetch('/api/system/desktop/screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ format: 'png' }),
+        signal,
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.base64) {
-          const dataUri = `data:${data.mimeType || 'image/png'};base64,${data.base64}`;
-          return {
-            dataUri,
-            isHeadless: data.isHeadless,
-            notice: data.notice,
-            sessionId: data.sessionId,
-            width: data.width,
-            height: data.height,
-          };
-        }
+      const data = await res.json();
+      if (res.ok && data.mimeType === 'image/png' && typeof data.base64 === 'string' && data.base64) {
+        return { dataUri: `data:image/png;base64,${data.base64}` };
       }
-      return null;
+      return { error: typeof data.error === 'string' ? data.error : 'No screenshot was received.' };
     } catch (err) {
+      if (signal?.aborted) return { error: 'Desktop capture was cancelled.' };
       console.error('[KIN UI] Failed to capture desktop screenshot:', err);
-      return null;
+      return { error: 'Could not contact the desktop capture service.' };
     }
   },
 
@@ -5568,7 +5589,7 @@ export const useKinStore = create<KinState>((set, get) => ({
         body: JSON.stringify({ provider, apiKey, baseUrl }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.models && Array.isArray(data.models)) {
+      if (res.ok && !apiKey && !baseUrl) {
         await get().fetchAvailableModels();
       }
       return {

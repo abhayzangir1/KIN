@@ -203,7 +203,7 @@ describe('Workbench, Parsers, Security Sanitizers & Core Components', () => {
     expect(html).toContain('var(--kin-border)');
   });
 
-  it('AgentInspector renders safely with empty agents and uses isAgentAvailable for cloud agents when Ollama is offline', () => {
+  it('AgentInspector renders safely with empty agents and reports hosted inference as unverified', () => {
     setSsrStoreState(useKinStore, {
       agents: [],
       selectedAgentId: '',
@@ -214,19 +214,30 @@ describe('Workbench, Parsers, Security Sanitizers & Core Components', () => {
       availableModels: [],
     });
     const emptyHtml = renderToStaticMarkup(React.createElement(AgentInspector));
-    expect(emptyHtml).toContain('Run Benchmark Eval');
+    expect(emptyHtml).toContain('Run Configuration Checks');
+    expect(emptyHtml).toContain('workspace binding');
 
     setSsrStoreState(useKinStore, {
       agents: [
-        { id: 'cloud-1', name: 'cloud', displayName: '@CloudDev', role: 'Dev', activeModelId: 'openai/gpt-4o', status: 'idle' },
+        { id: 'cloud-1', name: 'cloud', displayName: '@CloudDev', role: 'Dev', activeModelId: 'openai/gpt-4o', effectiveModelId: 'openai/gpt-4o', modelStatus: 'unverified', status: 'idle' },
       ],
       selectedAgentId: 'cloud-1',
       activeRightTab: 'Agent',
       activeInspectorTab: 'Teamwork',
     });
     const teamHtml = renderToStaticMarkup(React.createElement(AgentInspector));
-    expect(teamHtml).toContain('🟢 Ready');
-    expect(teamHtml).not.toContain('🔴 Offline');
+    expect(teamHtml).toContain('Inference unverified');
+    expect(teamHtml).not.toContain('Model installed');
+
+    setSsrStoreState(useKinStore, {
+      activeInspectorTab: 'Benchmarks',
+      agentEvaluations: {
+        'cloud-1': [{ id: 'eval-cloud', agentId: 'cloud-1', score: 1, passed: false, feedbackNotes: 'A saved check failed.' }],
+      },
+    });
+    const evaluationHtml = renderToStaticMarkup(React.createElement(AgentInspector));
+    expect(evaluationHtml).toContain('FAILED (1%)');
+    expect(evaluationHtml).toContain('A saved check failed.');
   });
 
   it('CenterView, CommandPalette, TaskDagView, Sidebar, ThinkingAccordion, AddProviderModal, Skills/Decisions/Automations & ErrorBoundary render cleanly', () => {
@@ -255,7 +266,7 @@ describe('Workbench, Parsers, Security Sanitizers & Core Components', () => {
     expect(centerHtml).toContain('general');
 
     const paletteHtml = renderToStaticMarkup(
-      React.createElement(CommandPalette, { isOpen: true, onClose: () => {} })
+      React.createElement(CommandPalette, { onClose: () => {} })
     );
     expect(paletteHtml).toContain('Switch Channel: #general');
     expect(paletteHtml).not.toContain('dm-boss-eng');

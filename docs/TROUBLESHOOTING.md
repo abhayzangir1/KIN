@@ -28,7 +28,7 @@ If you encounter unexpected behavior:
   - *Windows*: `netstat -ano | findstr :54321` and terminate the conflicting PID with `taskkill /F /PID <pid>`.
   - *macOS/Linux*: `lsof -i :54321` and `kill -9 <pid>`.
   - Alternatively, launch on a custom port: `KIN_PORT=54322 npm run daemon --workspace=core`.
-- **IPC Token Mismatch**: Loopback IPC authentication uses the token persisted on disk at `<dataDir>/ipc_auth.token` (or `<dataDir>/.kin/ipc_auth.token`, rather than an environment variable). If the frontend receives HTTP 401 Unauthorized because the token is stale or mismatched, restart the daemon/UI or reload the UI so it reads the active `<dataDir>/ipc_auth.token`.
+- **IPC Token Mismatch**. For a browser workbench that receives HTTP 401, paste the current token from `<dataDir>/ipc_auth.token` into the pairing dialog. The source launcher prints the full path. The browser asks for the token again after a reload. If the desktop shell receives HTTP 401, restart it so it obtains a fresh credential from its supervised daemon.
 
 ---
 
@@ -47,15 +47,11 @@ If you encounter unexpected behavior:
 
 ---
 
-### 3. "SQLite Error: SQLITE_BUSY: database is locked"
-**Symptom**: API endpoints return 500 with a database lock error.
+### 3. Profile Ownership and SQLite Locks
 
-**Root Causes & Solutions**:
-- **Multiple Daemon Instances**: Two instances of KIN Core were started concurrently against the same `kin_storage.sqlite` file.
-  - Stop all running Node processes associated with KIN.
-  - Restart a single daemon instance.
-- **Stale Lock or Unfinished Transaction**: KIN uses SQLite in WAL mode with a 5000ms busy timeout. If a transaction hangs, restarting the daemon will allow SQLite's WAL engine to recover and checkpoint automatically.
-- **Do NOT Delete Sidecar Files**: Never delete `kin_storage.sqlite-wal` or `kin_storage.sqlite-shm` while the daemon is running, as this will corrupt uncheckpointed transactions.
+- **Another KIN daemon is using this profile or database.** Stop the daemon using those files, then retry. To keep both daemons running, give each a separate `KIN_DATA_DIR` and database path. The desktop shell records the startup error in `kin-core.log` in its data directory.
+- **SQLite reports `SQLITE_BUSY` during a request.** Check for database editors, backup jobs, or other processes holding an open write transaction. KIN's default SQLite busy timeout is 10 seconds.
+- Keep the `*.kin-lock.sqlite` files in place. Preserve `kin_storage.sqlite-wal` and `kin_storage.sqlite-shm` while the daemon is running so SQLite can recover uncheckpointed transactions.
 
 ---
 

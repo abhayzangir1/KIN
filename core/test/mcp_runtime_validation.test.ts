@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -572,6 +572,113 @@ describe('MCP Runtime End-to-End Validation', () => {
     }
   });
 
+  it('negotiates and closes a stateful Streamable HTTP session over the normal connector path', async () => {
+    let session = '';
+    let sessionCount = 0;
+    const protocol = '2025-11-25';
+    const methods: string[] = [];
+    const pingReplies: string[] = [];
+    let suspendedReply: object | undefined;
+    let deletedSession = '';
+    let ready = false;
+    const endpoint = http.createServer(async (req, res) => {
+      if (req.url !== '/mcp') return res.writeHead(404).end();
+      const hasSession = req.headers['mcp-session-id'] === session;
+      const hasProtocol = req.headers['mcp-protocol-version'] === protocol;
+      if (req.method === 'DELETE') {
+        methods.push('DELETE');
+        if (hasSession && hasProtocol) deletedSession = session;
+        return res.writeHead(hasSession && hasProtocol ? 204 : 400).end();
+      }
+      if (req.method === 'GET' && hasSession && hasProtocol && req.headers['last-event-id'] === 'fixture-cursor' && suspendedReply) {
+        methods.push('resume GET');
+        return res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          .end(`data: ${JSON.stringify(suspendedReply)}\n\n`);
+      }
+      if (req.method !== 'POST') return res.writeHead(405).end();
+      if (!req.headers.accept?.includes('application/json') || !req.headers.accept.includes('text/event-stream')) {
+        return res.writeHead(406).end();
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const packet = JSON.parse(raw);
+      methods.push(packet.method ?? 'ping response');
+      const sendJson = (result: object) => res.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: packet.id, result }));
+      if (packet.method === 'initialize') {
+        if (req.headers['mcp-session-id']) return res.writeHead(400).end();
+        ready = false;
+        session = `fixture-streamable-session-${++sessionCount}`;
+        res.setHeader('Mcp-Session-Id', session);
+        return sendJson({ protocolVersion: protocol, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } });
+      }
+      if (!hasSession || !hasProtocol) return res.writeHead(400).end();
+      if (packet.method === 'notifications/initialized') {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        ready = true;
+        return res.writeHead(202).end();
+      }
+      if (!ready) return res.writeHead(409).end();
+      if (packet.method === 'tools/list') {
+        return sendJson({ tools: [{ name: 'fixture_echo', inputSchema: { type: 'object' } }] });
+      }
+      if (packet.method === 'tools/call') {
+        if (packet.params?.arguments?.expireSession) return res.writeHead(404).end();
+        const ping = { jsonrpc: '2.0', id: 'fixture-ping', method: 'ping' };
+        const response = { jsonrpc: '2.0', id: packet.id, result: { content: [{ type: 'text', text: 'streamed result' }] } };
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        if (packet.params?.arguments?.resumeStream) {
+          suspendedReply = response;
+          return res.end('id: fixture-cursor\nretry: 15\ndata:\n\n');
+        }
+        res.write(`: heartbeat\r\n\r\ndata: ${JSON.stringify(ping)}\r\n\r\n`);
+        pendingCall = () => res.end(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
+        return;
+      }
+      if (packet.id === 'fixture-ping' && packet.result) {
+        pingReplies.push(packet.id);
+        pendingCall?.();
+        return res.writeHead(202).end();
+      }
+      return res.writeHead(400).end();
+    });
+    let pendingCall: (() => void) | undefined;
+    await new Promise<void>(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+    const port = (endpoint.address() as { port: number }).port;
+    const client = new McpClientManager(process.cwd());
+    try {
+      const tools = await client.startServer({
+        name: 'stateful-fixture', url: `http://127.0.0.1:${port}/mcp`,
+        headers: { 'MCP-Session-Id': 'config-supplied-value' },
+      });
+      expect(tools.map(tool => tool.name)).toEqual(['fixture_echo']);
+      await expect(client.callTool('stateful-fixture', 'fixture_echo', { _timeoutMs: 1500 })).resolves.toEqual({
+        content: [{ type: 'text', text: 'streamed result' }],
+      });
+      expect(pingReplies).toEqual(['fixture-ping']);
+      await expect(client.callTool('stateful-fixture', 'fixture_echo', { resumeStream: true, _timeoutMs: 1500 })).resolves.toEqual({
+        content: [{ type: 'text', text: 'streamed result' }],
+      });
+      await expect(client.callTool('stateful-fixture', 'fixture_echo', { expireSession: true })).rejects.toThrow('(404)');
+      await expect(client.callTool('stateful-fixture', 'fixture_echo', { _timeoutMs: 1500 })).resolves.toEqual({
+        content: [{ type: 'text', text: 'streamed result' }],
+      });
+      expect(sessionCount).toBe(2);
+      await client.shutdown();
+      expect(deletedSession).toBe('fixture-streamable-session-2');
+      expect(methods).toEqual([
+        'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'ping response',
+        'tools/call', 'resume GET',
+        'tools/call',
+        'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'ping response', 'DELETE',
+      ]);
+    } finally {
+      await client.shutdown();
+      endpoint.closeAllConnections();
+      await new Promise<void>(resolve => endpoint.close(() => resolve()));
+    }
+  });
+
   it('True MCP SSE transport: connects to /sse, negotiates endpoint, processes asynchronous responses, keep-alives, and bidirectional ping', async () => {
     let sseResponseStream: http.ServerResponse | null = null;
     let ssePingAcknowledged = false;
@@ -670,6 +777,7 @@ describe('MCP Runtime End-to-End Validation', () => {
     await new Promise<void>((resolve) => sseServer.listen(0, '127.0.0.1', () => resolve()));
     const address = sseServer.address() as any;
     const ssePort = address.port;
+    const client = new McpClientManager(tempDir);
 
     try {
       const kinDir = path.join(tempDir, '.kin');
@@ -686,12 +794,14 @@ describe('MCP Runtime End-to-End Validation', () => {
         })
       );
 
-      const client = new McpClientManager(tempDir);
       const tools = await client.loadConfiguredServers();
 
       expect(tools.length).toBe(1);
       expect(tools[0].name).toBe('sse_action');
       expect(tools[0].serverName).toBe('sseServer');
+
+      // The stream must outlive the 1.5s HTTP response-header deadline.
+      await new Promise<void>(resolve => setTimeout(resolve, 1800));
 
       const gateway = new ToolGateway({ mcpClient: client });
       const res = await gateway.executeTool('mcp__sseServer__sse_action', { val: 'alpha-test' }, {
@@ -708,8 +818,8 @@ describe('MCP Runtime End-to-End Validation', () => {
       expect(res.output).toEqual([{ type: 'text', text: 'received:alpha-test' }]);
       expect(ssePingAcknowledged).toBe(true);
 
-      client.shutdown();
     } finally {
+      client.shutdown();
       if (sseResponseStream) {
         try { (sseResponseStream as any).end(); } catch {}
       }
@@ -863,8 +973,13 @@ describe('MCP Runtime End-to-End Validation', () => {
     }
   });
 
-  it('In-flight tool execution abort via AbortSignal cancels immediately without hanging', async () => {
-    let callReceived = false;
+  it('notifies the HTTP server when a pending tool call is aborted or times out', async () => {
+    let noteInitialization!: (respond: () => void) => void;
+    const initializing = new Promise<() => void>(resolve => { noteInitialization = resolve; });
+    let recordRequest!: (id: number) => void;
+    const received = new Promise<number>(resolve => { recordRequest = resolve; });
+    const pending = new Map<number, http.ServerResponse>();
+    const cancellations: Array<{ requestId: number; reason: string }> = [];
     const hangServer = http.createServer((req, res) => {
       if (req.method !== 'POST') {
         res.writeHead(404);
@@ -876,8 +991,10 @@ describe('MCP Runtime End-to-End Validation', () => {
       req.on('end', () => {
         const json = JSON.parse(body || '{}');
         if (json.method === 'initialize') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }));
+          noteInitialization(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }));
+          });
         } else if (json.method === 'notifications/initialized') {
           res.writeHead(204);
           res.end();
@@ -889,14 +1006,16 @@ describe('MCP Runtime End-to-End Validation', () => {
             result: { tools: [{ name: 'long_task', description: 'Hangs', inputSchema: {} }] },
           }));
         } else if (json.method === 'tools/call') {
-          callReceived = true;
-          // Purposely do not respond immediately to simulate long-running process
-          setTimeout(() => {
-            try {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { content: [] } }));
-            } catch {}
-          }, 5000);
+          pending.set(json.id, res);
+          recordRequest(json.id);
+        } else if (json.method === 'notifications/cancelled' && pending.has(json.params.requestId)) {
+          const response = pending.get(json.params.requestId)!;
+          pending.delete(json.params.requestId);
+          response.destroy();
+          cancellations.push(json.params);
+          res.writeHead(202).end();
+        } else {
+          res.writeHead(400).end();
         }
       });
     });
@@ -904,12 +1023,22 @@ describe('MCP Runtime End-to-End Validation', () => {
     await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', () => resolve()));
     const hangPort = (hangServer.address() as any).port;
 
+    const client = new McpClientManager(tempDir);
     try {
-      const client = new McpClientManager(tempDir);
-      await client.startServer({
+      const start = client.startServer({
         name: 'hangSrv',
         url: `http://127.0.0.1:${hangPort}/mcp`,
       });
+      const respondToInitialize = await initializing;
+      const queuedController = new AbortController();
+      const queued = client.callTool('hangSrv', 'long_task', {}, queuedController.signal);
+      const queuedAssertion = expect(queued).rejects.toThrow('aborted');
+      queuedController.abort('Cancelled before the connector was ready');
+      await queuedAssertion;
+      expect(pending.size).toBe(0);
+      expect(cancellations).toEqual([]);
+      respondToInitialize();
+      expect(await start).toHaveLength(1);
 
       const gateway = new ToolGateway({ mcpClient: client });
       const abortCtrl = new AbortController();
@@ -925,18 +1054,73 @@ describe('MCP Runtime End-to-End Validation', () => {
         abortSignal: abortCtrl.signal,
       });
 
-      // Abort after 50ms
-      setTimeout(() => {
-        abortCtrl.abort('User clicked cancel');
-      }, 50);
+      const firstRequestId = await received;
+      abortCtrl.abort('User clicked cancel');
 
       const res = await callPromise;
       expect(res.success).toBe(false);
       expect(res.error).toContain('aborted');
-
-      client.shutdown();
+      await vi.waitFor(() => expect(cancellations).toEqual([
+        { requestId: firstRequestId, reason: 'Caller cancelled the request' },
+      ]));
+      await expect(client.callTool('hangSrv', 'long_task', { _timeoutMs: 300 })).rejects.toThrow('timed out');
+      await vi.waitFor(() => expect(cancellations).toEqual([
+        { requestId: firstRequestId, reason: 'Caller cancelled the request' },
+        { requestId: firstRequestId + 1, reason: 'Request timed out' },
+      ]));
+      expect(pending.size).toBe(0);
     } finally {
+      await client.shutdown();
+      hangServer.closeAllConnections();
       await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+    }
+  });
+
+  it('cancels only the requested stdio tool call and keeps the connector usable', async () => {
+    const serverPath = path.join(tempDir, 'cancel-stdio.cjs');
+    const pendingPath = path.join(tempDir, 'request-id.json');
+    const cancelledPath = path.join(tempDir, 'cancelled.json');
+    fs.writeFileSync(serverPath, `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+      const [pendingPath, cancelledPath] = process.argv.slice(2);
+      function reply(id, result) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+      }
+      readline.createInterface({ input: process.stdin }).on('line', raw => {
+        const message = JSON.parse(raw);
+        if (message.method === 'initialize') {
+          reply(message.id, { protocolVersion: '2025-11-25', capabilities: { tools: {} } });
+        } else if (message.method === 'tools/list') {
+          reply(message.id, { tools: [{ name: 'work', inputSchema: { type: 'object' } }] });
+        } else if (message.method === 'tools/call') {
+          if (message.params.arguments.hold) fs.writeFileSync(pendingPath, JSON.stringify(message.id));
+          else reply(message.id, { content: [{ type: 'text', text: 'completed' }] });
+        } else if (message.method === 'notifications/cancelled') {
+          fs.writeFileSync(cancelledPath, JSON.stringify(message.params));
+        }
+      });
+    `);
+    const client = new McpClientManager(tempDir);
+    const controller = new AbortController();
+    try {
+      await client.startServer({ name: 'stdioFixture', command: process.execPath, args: [serverPath, pendingPath, cancelledPath] });
+      const call = client.callTool('stdioFixture', 'work', { hold: true }, controller.signal);
+      const rejected = expect(call).rejects.toThrow('aborted');
+      const requestId = await vi.waitFor(() => JSON.parse(fs.readFileSync(pendingPath, 'utf8')));
+      controller.abort('Cancelled from the test caller');
+      await rejected;
+      await vi.waitFor(() => {
+        expect(JSON.parse(fs.readFileSync(cancelledPath, 'utf8'))).toEqual({
+          requestId, reason: 'Caller cancelled the request',
+        });
+      });
+      await expect(client.callTool('stdioFixture', 'work', {})).resolves.toEqual({
+        content: [{ type: 'text', text: 'completed' }],
+      });
+    } finally {
+      controller.abort();
+      await client.shutdown();
     }
   });
 

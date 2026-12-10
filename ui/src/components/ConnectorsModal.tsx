@@ -20,7 +20,7 @@ export const ConnectorsModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in duration-150">
-      <div className="bg-kin-surface border border-kin-border rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden text-kin-text font-sans backdrop-blur-xl">
+      <div role="dialog" aria-modal="true" aria-labelledby="kin-connectors-title" className="bg-kin-surface border border-kin-border rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden text-kin-text font-sans backdrop-blur-xl">
         {/* Modal Top Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-kin-border bg-kin-card shrink-0">
           <div className="flex items-center space-x-2.5">
@@ -28,7 +28,7 @@ export const ConnectorsModal: React.FC = () => {
               <Server className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-kin-text flex items-center space-x-2">
+              <h2 id="kin-connectors-title" className="text-base font-bold text-kin-text flex items-center space-x-2">
                 <span>Model Context Protocol (MCP) Connectors</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
                   Global & Project Scope

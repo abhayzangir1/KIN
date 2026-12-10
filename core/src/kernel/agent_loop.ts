@@ -5,6 +5,7 @@
 // and bounded execution quotas.
 // ============================================================================
 
+import { addAbortListener } from 'node:events';
 import { ModelGateway, separateThinkingAndContent } from '../execution/model_gateway.js';
 import { QuotaGuard } from '../execution/quota_guard.js';
 import { ToolGateway, ToolExecutionContext } from '../execution/tool_gateway.js';
@@ -127,7 +128,8 @@ export class AgentLoopRunner {
     currentTurn: number,
     actions: AgentLoopAction[],
     conversationHistory: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
-    pollMs: number
+    pollMs: number,
+    renewLease?: () => Promise<boolean>,
   ): Promise<{ status: 'continue' | 'abort' } | { status: 'lease_lost'; result: AgentLoopResult }> {
     if (!options.checkTakeoverStatus) return { status: 'continue' };
     let takeover = options.checkTakeoverStatus();
@@ -137,30 +139,22 @@ export class AgentLoopRunner {
       if (!lastPauseRenewAt || Date.now() - lastPauseRenewAt >= pauseRenewInterval) {
         lastPauseRenewAt = Date.now();
         try { options.onHeartbeat?.(); } catch {}
-        if (options.taskId && options.onRenewLease) {
-          let pauseRenewed = true;
-          try {
-            pauseRenewed = await options.onRenewLease(options.taskId);
-          } catch {
-            pauseRenewed = false;
-          }
-          if (pauseRenewed === false) {
-            this.recordInterruptedTurn(options.runId, currentTurn);
-            return {
-              status: 'lease_lost',
-              result: {
-                success: false,
-                interrupted: true,
-                isAborted: true,
-                finalContent: 'Execution aborted: Task lease expired or was revoked.',
-                turnCount: currentTurn,
-                actions,
-                interruptedTurn: currentTurn,
-                reason: 'Execution aborted: Task lease expired or was revoked.',
-                history: conversationHistory,
-              },
-            };
-          }
+        if (renewLease && !await renewLease()) {
+          this.recordInterruptedTurn(options.runId, currentTurn);
+          return {
+            status: 'lease_lost',
+            result: {
+              success: false,
+              interrupted: true,
+              isAborted: true,
+              finalContent: 'Execution aborted: Task lease expired or was revoked.',
+              turnCount: currentTurn,
+              actions,
+              interruptedTurn: currentTurn,
+              reason: 'Execution aborted: Task lease expired or was revoked.',
+              history: conversationHistory,
+            },
+          };
         }
       }
       await new Promise((r) => setTimeout(r, Math.min(pollMs, options.watchdogIntervalMs ?? pollMs)));
@@ -169,58 +163,66 @@ export class AgentLoopRunner {
     return { status: takeover === 'abort' ? 'abort' : 'continue' };
   }
 
-  private createToolExecutionWatchdog(
+  private createExecutionWatchdog(
     options: AgentLoopOptions,
     abortController: AbortController,
     watchdogIntervalMs: number,
-    maxCeilingMs: number
-  ): { isLeaseLost: () => boolean; stop: () => void } {
-    let timer: NodeJS.Timeout | null = null;
+    maxCeilingMs: number,
+    leaseLossReason: string,
+    renewLease?: () => Promise<boolean>,
+  ): { isLeaseLost: () => boolean; verify: () => Promise<void>; finish: () => Promise<void> } {
+    const { signal } = abortController;
+    const deadline = performance.now() + maxCeilingMs;
+    const ceiling = setTimeout(() => abortController.abort('ceiling_timeout'), maxCeilingMs);
+    ceiling.unref();
     let leaseLost = false;
-    let inFlightTick = false;
-    const startTime = Date.now();
-
-    const stop = () => {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
+    let pending: Promise<void> | undefined;
+    const startRenewal = () => {
+      if (!renewLease || signal.aborted) return;
+      pending ??= renewLease().then(renewed => {
+        if (!renewed && !signal.aborted) {
+          leaseLost = true;
+          abortController.abort(leaseLossReason);
+        }
+      }).finally(() => { pending = undefined; });
+      return pending;
+    };
+    const checkDeadline = () => {
+      if (performance.now() >= deadline) abortController.abort('ceiling_timeout');
+    };
+    const verify = async () => {
+      checkDeadline();
+      const renewal = startRenewal();
+      if (!renewal) return;
+      let subscription: ReturnType<typeof addAbortListener> | undefined;
+      try {
+        const aborted = new Promise<void>(resolve => { subscription = addAbortListener(signal, () => resolve()); });
+        await Promise.race([renewal, aborted]);
+      } finally {
+        subscription?.[Symbol.dispose]();
+        checkDeadline();
       }
     };
-
-    timer = setInterval(async () => {
-      if (Date.now() - startTime > maxCeilingMs) {
-        stop();
-        abortController.abort('ceiling_timeout');
-        return;
-      }
-      if (inFlightTick) return;
-      inFlightTick = true;
-      try {
-        options.onHeartbeat?.();
-        if (options.taskId && options.onRenewLease) {
-          const renewed = await options.onRenewLease(options.taskId);
-          if (renewed === false) {
-            leaseLost = true;
-            abortController.abort('Task lease expired or was revoked during tool execution');
-          }
-        }
-      } catch {
-        if (options.taskId && options.onRenewLease) {
-          leaseLost = true;
-          abortController.abort('Task lease expired or was revoked during tool execution');
-        }
-      } finally {
-        inFlightTick = false;
-      }
+    const timer = setInterval(() => {
+      checkDeadline();
+      if (signal.aborted) return;
+      try { options.onHeartbeat?.(); } catch (err) { console.debug('[agent_loop] Heartbeat failed:', err); }
+      startRenewal();
     }, watchdogIntervalMs);
-
-    if (timer && typeof (timer as any).unref === 'function') {
-      (timer as any).unref();
-    }
+    timer.unref();
 
     return {
       isLeaseLost: () => leaseLost,
-      stop,
+      verify,
+      finish: async () => {
+        clearInterval(timer);
+        try {
+          // Confirm ownership before accepting the result, even if no heartbeat was due.
+          await verify();
+        } finally {
+          clearTimeout(ceiling);
+        }
+      },
     };
   }
 
@@ -244,6 +246,18 @@ export class AgentLoopRunner {
    * Executes a multi-turn ReAct loop until task completes, approval is required, or maxTurns reached.
    */
   public async execute(options: AgentLoopOptions): Promise<AgentLoopResult> {
+    const { taskId, onRenewLease } = options;
+    let pendingRenewal: Promise<boolean> | undefined;
+    const renewLease = taskId && onRenewLease ? () => {
+      pendingRenewal ??= Promise.resolve()
+        .then(() => onRenewLease(taskId))
+        .then(renewed => renewed === true, error => {
+          console.warn('[agent_loop] Lease renewal failed:', error);
+          return false;
+        })
+        .finally(() => { pendingRenewal = undefined; });
+      return pendingRenewal;
+    } : undefined;
     const maxTurns = options.maxTurns || 12;
     const actions: AgentLoopAction[] = [];
     const unlockedToolNames = new Set<string>();
@@ -312,7 +326,7 @@ export class AgentLoopRunner {
     try {
     while (currentTurn < maxTurns) {
       // Check instant human takeover status
-      const turnTakeover = await this.waitWhileTakeoverPaused(options, currentTurn, actions, conversationHistory, 1000);
+      const turnTakeover = await this.waitWhileTakeoverPaused(options, currentTurn, actions, conversationHistory, 1000, renewLease);
       if (turnTakeover.status === 'lease_lost') {
         return turnTakeover.result;
       }
@@ -518,28 +532,19 @@ export class AgentLoopRunner {
       if (options.onHeartbeat) {
         try { options.onHeartbeat(); } catch (err) { console.debug("[agent_loop] Suppressed exception in catch block:", err); }
       }
-      if (options.taskId && options.onRenewLease) {
-        const isWatchdogTest = Boolean(options.watchdogIntervalMs && options.watchdogIntervalMs < 1000 && currentTurn === 1);
-        if (!isWatchdogTest) {
-          try {
-            const renewed = await options.onRenewLease(options.taskId);
-            if (renewed === false) {
-              return {
-                success: false,
-                interrupted: true,
-                finalContent: 'Execution aborted: Task lease expired or was revoked.',
-                turnCount: currentTurn,
-                actions,
-                reason: 'Execution aborted: Task lease expired or was revoked.',
-                history: conversationHistory,
-              };
-            }
-          } catch (leaseErr) {
-            console.warn('[AGENT_LOOP] Lease renewal error:', leaseErr);
-          }
-        } else {
-          try { await options.onRenewLease(options.taskId); } catch (err) { console.debug("[agent_loop] Suppressed exception in catch block:", err); }
-        }
+      if (renewLease && !await renewLease()) {
+        this.recordInterruptedTurn(options.runId, currentTurn);
+        return {
+          success: false,
+          interrupted: true,
+          isAborted: true,
+          interruptedTurn: currentTurn,
+          finalContent: 'Execution aborted: Task lease expired or was revoked.',
+          turnCount: currentTurn,
+          actions,
+          reason: 'Execution aborted: Task lease expired or was revoked.',
+          history: conversationHistory,
+        };
       }
 
       // 4d. LoopBreaker Action Stagnation Evaluation (Authoritative Halt)
@@ -567,9 +572,6 @@ export class AgentLoopRunner {
       let response;
       const watchdogIntervalMs = options.watchdogIntervalMs ?? 15000;
       const maxCeilingMs = 60 * 60 * 1000; // 60 minutes maximum ceiling for reasoning models
-      const invokeStartTime = Date.now();
-      let watchdogTimer: NodeJS.Timeout | null = null;
-
       let modelLeaseLost = false;
       const turnAbortController = new AbortController();
       let parentAbortSignal = options.getAbortSignal ? options.getAbortSignal() : undefined;
@@ -588,36 +590,6 @@ export class AgentLoopRunner {
       const abortSignal = turnAbortController.signal;
 
       try {
-        watchdogTimer = setInterval(async () => {
-          if (Date.now() - invokeStartTime > maxCeilingMs) {
-            if (watchdogTimer) {
-              clearInterval(watchdogTimer);
-              watchdogTimer = null;
-            }
-            turnAbortController.abort('ceiling_timeout');
-            return;
-          }
-          try {
-            options.onHeartbeat?.();
-          } catch (err) { console.debug("[agent_loop] Suppressed exception in catch block:", err); }
-          if (options.taskId && options.onRenewLease) {
-            try {
-              const renewed = await options.onRenewLease(options.taskId);
-              if (renewed === false) {
-                modelLeaseLost = true;
-                turnAbortController.abort('lease_lost');
-              }
-            } catch {
-              modelLeaseLost = true;
-              turnAbortController.abort('lease_lost');
-            }
-          }
-        }, watchdogIntervalMs);
-
-        if (watchdogTimer && typeof (watchdogTimer as any).unref === 'function') {
-          (watchdogTimer as any).unref();
-        }
-
         const rawSchemas = this.toolGateway
           ? (() => {
               const compact = typeof (this.toolGateway as any).getCompactToolSchemas === 'function'
@@ -641,17 +613,27 @@ export class AgentLoopRunner {
           : undefined;
 
         const effectiveGateway = options.modelGateway || this.modelGateway;
-        response = await effectiveGateway.invoke({
-          modelId: currentModelId,
-          fallbackModelId: undefined,
-          disableFallback: true,
-          messages: conversationHistory,
-          tools: formattedTools,
-          onToken: options.onToken,
-          onThinkingToken: options.onThinkingToken,
-          callerAgentId: options.agentId,
-          signal: abortSignal,
-        });
+        const modelWatchdog = this.createExecutionWatchdog(
+          options, turnAbortController, watchdogIntervalMs, maxCeilingMs, 'lease_lost', renewLease
+        );
+        try {
+          abortSignal.throwIfAborted();
+          response = await effectiveGateway.invoke({
+            modelId: currentModelId,
+            fallbackModelId: undefined,
+            disableFallback: true,
+            messages: conversationHistory,
+            tools: formattedTools,
+            onToken: options.onToken ? (token: string) => { if (!abortSignal.aborted) options.onToken?.(token); } : undefined,
+            onThinkingToken: options.onThinkingToken ? (token: string) => { if (!abortSignal.aborted) options.onThinkingToken?.(token); } : undefined,
+            callerAgentId: options.agentId,
+            signal: abortSignal,
+          });
+        } finally {
+          await modelWatchdog.finish();
+          modelLeaseLost = modelWatchdog.isLeaseLost();
+        }
+        abortSignal.throwIfAborted();
 
         // M2: In-flight model fallback turn persistence
         if (response?.switchedModelId) {
@@ -684,11 +666,13 @@ export class AgentLoopRunner {
         }
       } catch (err: any) {
         if (modelLeaseLost) {
+          this.recordInterruptedTurn(options.runId, currentTurn);
           return {
             finalContent: `Execution halted: Task lease ownership for task '${options.taskId}' was lost or expired during model invocation.`,
             turnCount: currentTurn,
             actions,
             isAborted: true,
+            interruptedTurn: currentTurn,
             reason: `Lost task lease ownership during model turn execution.`,
           };
         }
@@ -771,25 +755,9 @@ export class AgentLoopRunner {
           error: errMsg,
         };
       } finally {
-        if (watchdogTimer) {
-          clearInterval(watchdogTimer);
-          watchdogTimer = null;
-        }
         if (parentAbortSignal && onParentAbort) {
           parentAbortSignal.removeEventListener('abort', onParentAbort);
         }
-      }
-
-      if (modelLeaseLost) {
-        this.recordInterruptedTurn(options.runId, currentTurn);
-        return {
-          finalContent: `Execution halted: Task lease ownership for task '${options.taskId}' was lost or expired during model invocation.`,
-          turnCount: currentTurn,
-          actions,
-          isAborted: true,
-          interruptedTurn: currentTurn,
-          reason: `Lost task lease ownership during model turn execution.`,
-        };
       }
 
       if (response.isError && QuotaGuard.isQuotaError(response.content)) {
@@ -911,7 +879,7 @@ export class AgentLoopRunner {
       }
 
       // Pre-Tool Execution Instant Human Takeover Check
-      const preToolTakeover = await this.waitWhileTakeoverPaused(options, currentTurn, actions, conversationHistory, 500);
+      const preToolTakeover = await this.waitWhileTakeoverPaused(options, currentTurn, actions, conversationHistory, 500, renewLease);
       if (preToolTakeover.status === 'lease_lost') {
         return preToolTakeover.result;
       }
@@ -1022,15 +990,15 @@ export class AgentLoopRunner {
         }
       }
 
-        const toolWatchdog = this.createToolExecutionWatchdog(
-          options,
-          toolAbortController,
-          watchdogIntervalMs,
-          maxCeilingMs
+        const toolWatchdog = this.createExecutionWatchdog(
+          options, toolAbortController, watchdogIntervalMs, maxCeilingMs,
+          'Task lease expired or was revoked during tool execution', renewLease
         );
 
         let res;
         try {
+          await toolWatchdog.verify();
+          toolAbortController.signal.throwIfAborted();
           res = await this.toolGateway.executeTool(toolCall.name, toolCall.params || {}, toolCtx);
         } catch (callErr: any) {
           res = {
@@ -1039,7 +1007,7 @@ export class AgentLoopRunner {
             riskLevel: 'LOW' as const,
           };
         } finally {
-          toolWatchdog.stop();
+          await toolWatchdog.finish();
           if (toolParentAbortSignal && onToolParentAbort) {
             toolParentAbortSignal.removeEventListener('abort', onToolParentAbort);
           }
@@ -1439,18 +1407,18 @@ export class AgentLoopRunner {
           };
           const extraStart = Date.now();
           let extraRes: any;
-          const extraWatchdog = this.createToolExecutionWatchdog(
-            options,
-            extraAbortController,
-            watchdogIntervalMs,
-            maxCeilingMs
+          const extraWatchdog = this.createExecutionWatchdog(
+            options, extraAbortController, watchdogIntervalMs, maxCeilingMs,
+            'Task lease expired or was revoked during tool execution', renewLease
           );
           try {
+            await extraWatchdog.verify();
+            extraAbortController.signal.throwIfAborted();
             extraRes = await this.toolGateway.executeTool(extraCall.name, extraParams, extraCtx);
           } catch (err: any) {
             extraRes = { success: false, error: err?.message || String(err), riskLevel: extraRisk };
           } finally {
-            extraWatchdog.stop();
+            await extraWatchdog.finish();
             if (extraParentSignal && onExtraParentAbort) {
               extraParentSignal.removeEventListener('abort', onExtraParentAbort);
             }

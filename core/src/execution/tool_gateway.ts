@@ -2353,7 +2353,7 @@ export class ToolGateway {
           const action = params.action;
           switch (action) {
             case 'screenshot': {
-              const res = await this.desktopController.captureScreen(params);
+              const res = await this.desktopController.captureScreen(params, context.abortSignal);
               return { success: true, output: res as T, riskLevel: risk };
             }
             case 'mouse_move':
@@ -2594,7 +2594,7 @@ export class ToolGateway {
 
         // Desktop GUI Control & Application Discovery
         case 'desktopScreenshot': {
-          const res = await this.desktopController.captureScreen(params);
+          const res = await this.desktopController.captureScreen(params, context.abortSignal);
           return { success: true, output: res as T, riskLevel: risk };
         }
 

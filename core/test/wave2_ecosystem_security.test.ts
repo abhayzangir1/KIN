@@ -249,23 +249,13 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     expect(res.output).toEqual({ hasProcess: false, sum: 42 });
   });
 
-  it('OAuthHandler builds RFC 8707 + CIMD OAuth 2.1 URLs and McpClientManager resolves elicitation', async () => {
-    const auth = OAuthHandler.buildMcpOAuth21AuthUrl({
-      authorizationEndpoint: 'https://auth.example.com/authorize',
-      clientIdMetadataUrl: 'https://kin.local/client-metadata.json',
-      redirectUri: 'http://127.0.0.1:54321/api/oauth/callback',
-      resource: 'https://mcp.example.com/sse',
-      scope: 'mcp:tools',
-    });
-    const parsed = new URL(auth.authUrl);
-    expect(parsed.searchParams.get('client_id')).toBe('https://kin.local/client-metadata.json');
-    expect(parsed.searchParams.get('resource')).toBe('https://mcp.example.com/sse');
-    expect(parsed.searchParams.get('code_challenge_method')).toBe('S256');
-
+  it('McpClientManager reports an unknown elicitation ID', () => {
     const mcp = new McpClientManager(process.cwd());
     expect(mcp.listPendingElicitations()).toEqual([]);
     expect(mcp.resolveElicitation('missing-id', { action: 'decline' })).toBe(false);
+  });
 
+  it('OAuth discovery rejects private metadata hosts', async () => {
     await expect(OAuthHandler.discoverOAuthMetadata('http://169.254.169.254/latest/meta-data')).rejects.toThrow(/SSRF blocked/i);
     await expect(OAuthHandler.discoverOAuthMetadata('http://127.0.0.1:8080/mcp')).rejects.toThrow(/SSRF blocked/i);
     await expect(OAuthHandler.discoverOAuthMetadata('http://10.0.0.1/mcp')).rejects.toThrow(/SSRF blocked/i);

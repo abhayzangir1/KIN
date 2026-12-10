@@ -313,9 +313,10 @@ export const SettingsModal: React.FC = () => {
         {/* Modal Body with Left Navigation & Right Content */}
         <div className="flex flex-1 overflow-hidden min-h-[420px]">
           {/* Settings Left Tabs Sidebar */}
-          <div role="tablist" aria-label="Settings sections" className="w-52 border-r border-kin-border bg-kin-card p-3 flex flex-col space-y-1 shrink-0 select-none">
+          <nav aria-label="Settings sections" className="w-52 border-r border-kin-border bg-kin-card p-3 flex flex-col space-y-1 shrink-0 select-none">
             <button
               onClick={() => setActiveTab('general')}
+              aria-current={activeTab === 'general' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'general'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -328,6 +329,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('appearance')}
+              aria-current={activeTab === 'appearance' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'appearance'
                   ? 'bg-cyan-600/20 text-cyan-400 border border-cyan-500/30'
@@ -340,6 +342,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('models')}
+              aria-current={activeTab === 'models' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'models'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -352,6 +355,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('credentials')}
+              aria-current={activeTab === 'credentials' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'credentials'
                   ? 'bg-amber-600/20 text-amber-400 border border-amber-500/30'
@@ -364,6 +368,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('egress')}
+              aria-current={activeTab === 'egress' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'egress'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -376,6 +381,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('skills')}
+              aria-current={activeTab === 'skills' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'skills'
                   ? 'bg-purple-600/20 text-purple-400 border border-purple-500/30'
@@ -388,6 +394,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('connectors')}
+              aria-current={activeTab === 'connectors' ? 'true' : undefined}
               className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'connectors'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -405,6 +412,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('desktop')}
+              aria-current={activeTab === 'desktop' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'desktop'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -417,6 +425,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('evaluations')}
+              aria-current={activeTab === 'evaluations' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'evaluations'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -429,6 +438,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('layout')}
+              aria-current={activeTab === 'layout' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'layout'
                   ? 'bg-purple-600/20 text-purple-400 border border-purple-500/30'
@@ -441,6 +451,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('database')}
+              aria-current={activeTab === 'database' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'database'
                   ? 'bg-amber-600/20 text-amber-400 border border-amber-500/30'
@@ -453,6 +464,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('about')}
+              aria-current={activeTab === 'about' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'about'
                   ? 'bg-cyan-600/20 text-cyan-400 border border-cyan-500/30'
@@ -462,7 +474,7 @@ export const SettingsModal: React.FC = () => {
               <Info className="w-4 h-4 shrink-0" />
               <span>Diagnostics & System</span>
             </button>
-          </div>
+          </nav>
 
           {/* Settings Right Tab Pane */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-kin-surface">
@@ -1237,7 +1249,7 @@ export const SettingsModal: React.FC = () => {
                       <span>Model Context Protocol (MCP) Connectors</span>
                     </h3>
                     <p className="text-xs text-kin-muted">
-                      Configure and supervise external tools, databases, and APIs in Global (~/.kin/mcp.json) and Project (.kin/mcp.json) scopes.
+                      Manage external tools, databases, and APIs for the current profile or project.
                     </p>
                   </div>
                   <button
@@ -1563,14 +1575,13 @@ export const SettingsModal: React.FC = () => {
                           setIsOptimizing(true);
                           setVacuumStatus('Validating & staging SQLite snapshot...');
                           try {
-                            const buf = await file.arrayBuffer();
                             const res = await fetch('/api/system/restore', {
                               method: 'POST',
                               headers: {
                                 'Content-Type': 'application/octet-stream',
                                 'x-kin-restore': '1',
                               },
-                              body: buf,
+                              body: file,
                             });
                             const data = await res.json().catch(() => ({}));
                             if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);

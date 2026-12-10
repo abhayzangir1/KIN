@@ -4,6 +4,7 @@
 // and zero autonomous model routing (strictly adheres to user-assigned model).
 // ============================================================================
 
+import { createHash } from 'node:crypto';
 import { SecretVault } from '../security/secret_vault.js';
 import { SecretBroker } from '../security/secret_broker.js';
 import { ModelDiscoveryService, type DiscoveredModel, type ProviderReadiness } from './model_discovery.js';
@@ -12,11 +13,32 @@ import { StreamingInferenceClient } from './streaming_client.js';
 import {
   assertEgressAllowed,
   EgressBlockedError,
+  isLoopbackUrl,
+  type EgressCategory,
   type EgressConsentSettings,
 } from '../security/egress_policy.js';
+import { isMetadataServiceHost } from '../security/ssrf_guard.js';
+import { normalizeOllamaModelName, parseModelId, resolveConfiguredModelId } from '../domain/model_id.js';
 
 export { ModelDiscoveryService, QuotaGuard, StreamingInferenceClient };
 export type { DiscoveredModel, ProviderReadiness, EgressConsentSettings };
+
+export class OllamaConfigurationError extends Error {}
+class MissingModelCredentialError extends Error {}
+class HostedEndpointConfigurationError extends Error {}
+type OllamaEndpoint = '/api/tags' | '/api/chat' | '/api/pull' | '/api/show';
+type CustomModelEndpoint = { baseUrl: string; apiKey?: string; requiresCredential: boolean };
+
+interface OllamaModel {
+  name: string;
+  size?: number;
+  remote_host?: string;
+  remote_model?: string;
+}
+
+function isOllamaCloudModel(model: OllamaModel): boolean {
+  return Boolean(model.remote_host || model.remote_model || /(?:[:-])cloud$/i.test(model.name));
+}
 
 export interface ModelMessage {
   role: 'system' | 'user' | 'assistant';
@@ -193,7 +215,15 @@ export interface ManagedKeyInfo {
   baseUrl?: string;
 }
 
+type TokenUsage = { promptTokens: number; completionTokens: number; totalTokens: number };
+type UsageHandler = (provider: string, tokens: TokenUsage, credentialFingerprint?: string) => void;
+
+function fingerprintModelKey(apiKey?: string): string | undefined {
+  return apiKey && apiKey !== 'local-no-key' ? createHash('sha256').update(apiKey).digest('hex') : undefined;
+}
+
 export const DEFAULT_PROVIDER_BASE_URLS: Record<string, string> = {
+  openrouter: 'https://openrouter.ai/api/v1',
   openai: 'https://api.openai.com/v1',
   deepseek: 'https://api.deepseek.com',
   gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
@@ -210,6 +240,23 @@ export const DEFAULT_PROVIDER_BASE_URLS: Record<string, string> = {
   vllm: 'http://127.0.0.1:8000/v1',
   openai_compatible: 'http://127.0.0.1:1234/v1',
 };
+
+export function modelCredentialMatchesEndpoint(provider: string, credentialBase: string | undefined, targetBase: string | null): boolean {
+  const defaultBase = provider === 'azure' ? process.env.AZURE_OPENAI_ENDPOINT : DEFAULT_PROVIDER_BASE_URLS[provider];
+  const left = credentialBase || defaultBase;
+  const right = targetBase ?? defaultBase;
+  if (!left || !right) return !left && !right;
+  try {
+    const normalize = (base: string) => {
+      const url = new URL(base);
+      url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|messages|models)$/, '');
+      return url.href;
+    };
+    return normalize(left) === normalize(right);
+  } catch {
+    return false;
+  }
+}
 
 export const KNOWN_OPENAI_COMPATIBLE_PROVIDERS: string[] = [
   'openai',
@@ -318,10 +365,10 @@ export const FALLBACK_PROVIDER_CATALOGS: Record<string, DiscoveredModel[]> = {
 };
 
 export interface ModelGatewayOptions {
-  apiKeyResolver?: (provider: string, callerAgentId?: string) => string | undefined;
+  apiKeyResolver?: (provider: string, callerAgentId?: string, targetBase?: string | null) => string | undefined;
   allKeysResolver?: (provider: string, callerAgentId?: string) => ManagedKeyInfo[];
   egressConsentResolver?: () => EgressConsentSettings | undefined;
-  onUsage?: (provider: string, tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number }) => void;
+  onUsage?: UsageHandler;
   openrouterApiKey?: string;
   openaiApiKey?: string;
   anthropicApiKey?: string;
@@ -379,11 +426,11 @@ export class ModelGateway {
   private groqApiKey?: string;
   private xaiApiKey?: string;
   private nvidiaApiKey?: string;
-  private apiKeyResolver?: (provider: string, callerAgentId?: string) => string | undefined;
+  private apiKeyResolver?: ModelGatewayOptions['apiKeyResolver'];
   private allKeysResolver?: (provider: string, callerAgentId?: string) => ManagedKeyInfo[];
   private egressConsentResolver?: () => EgressConsentSettings | undefined;
-  private onUsage?: (provider: string, tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number }) => void;
-  private customEndpoints: Map<string, { baseUrl: string; apiKey?: string }> = new Map();
+  private onUsage?: UsageHandler;
+  private customEndpoints = new Map<string, CustomModelEndpoint>();
   private validatedProviders: Map<string, boolean> = new Map();
   private providerModelCounts: Map<string, number> = new Map();
   private isOllamaOnlineCached?: boolean;
@@ -407,9 +454,157 @@ export class ModelGateway {
     this.onUsage = options?.onUsage;
   }
 
+  private getOllamaBaseUrl(): URL {
+    const configured = this.ollamaHost.trim();
+    let url: URL;
+    try {
+      url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(configured) ? configured : `http://${configured}`);
+    } catch {
+      throw new OllamaConfigurationError('Invalid Ollama base URL configuration.');
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new OllamaConfigurationError('Ollama requires an HTTP(S) base URL without credentials, query, or fragment.');
+    }
+    if (isMetadataServiceHost(url.hostname)) {
+      throw new OllamaConfigurationError('SSRF_BLOCKED: Disallowed Ollama host.');
+    }
+    return url;
+  }
+
+  public getOllamaLocalBindAddress(): string | undefined {
+    const url = this.getOllamaBaseUrl();
+    if (!isLoopbackUrl(url.href) || url.protocol !== 'http:' || url.pathname !== '/') return undefined;
+    return `${url.hostname}:${url.port || '80'}`;
+  }
+
+  private getOllamaUrl(endpoint: OllamaEndpoint): string {
+    const url = this.getOllamaBaseUrl();
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}${endpoint}`;
+    return url.href;
+  }
+
+  private async fetchOllama(
+    endpoint: OllamaEndpoint,
+    category: EgressCategory,
+    options: RequestInit,
+  ): Promise<Response> {
+    return this.fetchModel(this.getOllamaUrl(endpoint), category, options);
+  }
+
+  private async fetchModel(url: string, category: EgressCategory, options: RequestInit): Promise<Response> {
+    assertEgressAllowed(url, category, this.egressConsentResolver);
+    return fetch(url, { ...options, redirect: 'error' });
+  }
+
+  private async readOllamaModels(category: 'model_discovery' | 'model_verification' | 'prompt', signal: AbortSignal): Promise<OllamaModel[]> {
+    const res = await this.fetchOllama('/api/tags', category, { signal });
+    if (!res.ok) throw new Error(`Ollama model listing returned HTTP ${res.status}.`);
+    const data = await res.json();
+    if (!Array.isArray(data?.models) || data.models.some((model: any) => typeof model?.name !== 'string' || !model.name)) {
+      throw new Error('Ollama returned an invalid model list.');
+    }
+    return (data.models as OllamaModel[]).filter((model) => !isOllamaCloudModel(model));
+  }
+
+  private async readOllamaDetails(
+    model: string,
+    category: 'model_discovery' | 'model_verification' | 'prompt',
+    signal: AbortSignal,
+  ): Promise<{ capabilities?: string[]; contextWindow?: number }> {
+    const res = await this.fetchOllama('/api/show', category, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+      signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status === 404 || res.status === 405) return {};
+      throw new Error(`Ollama model capability lookup returned HTTP ${res.status}.`);
+    }
+    const details = await res.json();
+    const capabilities = details?.capabilities;
+    const info = details?.model_info;
+    const architecture = info?.['general.architecture'];
+    const context = typeof architecture === 'string' ? info[`${architecture}.context_length`] : undefined;
+    return {
+      capabilities: Array.isArray(capabilities) && capabilities.length > 0 &&
+        capabilities.every(value => typeof value === 'string') ? capabilities : undefined,
+      contextWindow: Number.isSafeInteger(context) && context > 0 ? context : undefined,
+    };
+  }
+
+  public async describeOllamaModels(
+    models: ReadonlyArray<{ name: string; size?: number }>,
+    category: 'model_discovery' | 'model_verification' = 'model_discovery',
+    signal: AbortSignal = AbortSignal.timeout(2500),
+  ): Promise<DiscoveredModel[]> {
+    const catalog: DiscoveredModel[] = [];
+    // Bound both concurrent metadata requests and total catalog latency.
+    for (let index = 0; index < models.length; index += 4) {
+      const batch = models.slice(index, index + 4);
+      const details = signal.aborted ? [] : await Promise.all(batch.map(({ name }) =>
+        this.readOllamaDetails(name, category, signal).catch(() => undefined),
+      ));
+      for (const [offset, { name, size }] of batch.entries()) {
+        const { capabilities, contextWindow } = details[offset] ?? {};
+        if (capabilities && !capabilities.includes('completion')) continue;
+        catalog.push({
+          id: `ollama/${name}`,
+          name: `Ollama ${name}`,
+          provider: 'ollama',
+          contextWindow,
+          supportsTools: capabilities?.includes('tools'),
+          supportsVision: capabilities?.includes('vision'),
+          supportsReasoning: capabilities?.includes('thinking'),
+          isFree: true,
+          description: typeof size === 'number' && size > 0
+            ? `Ollama model (${(size / (1024 * 1024 * 1024)).toFixed(1)} GB)`
+            : 'Installed Ollama model',
+          configured: true,
+          validated: true,
+        });
+      }
+    }
+    return catalog;
+  }
+
+  public async getOllamaModels(): Promise<{ online: boolean; models: string[] }> {
+    if (process.env.KIN_ISOLATE_OLLAMA === 'true') return { online: false, models: [] };
+    try {
+      const models = await this.readOllamaModels('model_discovery', AbortSignal.timeout(1500));
+      return { online: true, models: models.map(({ name }) => name) };
+    } catch {
+      return { online: false, models: [] };
+    }
+  }
+
+  public async pullOllamaModel(name: string): Promise<string> {
+    const res = await this.fetchOllama('/api/pull', 'model_pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, stream: false }),
+      signal: AbortSignal.timeout(300_000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || typeof data?.error === 'string') {
+      const detail = data?.error || `HTTP ${res.status}`;
+      throw new Error(`Ollama pull failed: ${SecretBroker.getInstance().redactSecrets(detail)}`);
+    }
+    if (data?.status !== 'success') throw new Error('Ollama did not confirm a successful model pull.');
+    this.clearReadinessCache();
+    return data.status;
+  }
+
   public registerCustomProvider(name: string, baseUrl: string, apiKey?: string): void {
     const norm = name.toLowerCase().trim();
-    this.customEndpoints.set(norm, { baseUrl, apiKey });
+    const requiresCredential = apiKey === 'managed';
+    const inlineKey = requiresCredential ? undefined : apiKey;
+    const existing = this.customEndpoints.get(norm);
+    if (existing && existing.baseUrl === baseUrl && existing.requiresCredential === requiresCredential && existing.apiKey === inlineKey) return;
+    this.validatedProviders.delete(norm);
+    this.providerModelCounts.delete(norm);
+    this.customEndpoints.set(norm, { baseUrl, apiKey: inlineKey, requiresCredential });
     this.providerReadinessCache.delete(norm);
     this.providerReadinessCache.delete('custom');
   }
@@ -417,11 +612,17 @@ export class ModelGateway {
   public unregisterCustomProvider(name: string): void {
     const norm = name.toLowerCase().trim();
     this.customEndpoints.delete(norm);
+    this.validatedProviders.delete(norm);
+    this.providerModelCounts.delete(norm);
     this.providerReadinessCache.delete(norm);
     this.providerReadinessCache.delete('custom');
   }
 
   public clearCustomEndpoints(): void {
+    for (const name of this.customEndpoints.keys()) {
+      this.validatedProviders.delete(name);
+      this.providerModelCounts.delete(name);
+    }
     this.customEndpoints.clear();
     this.providerReadinessCache.clear();
   }
@@ -434,11 +635,11 @@ export class ModelGateway {
     return Array.from(this.customEndpoints.keys());
   }
 
-  public getCustomEndpoint(name: string): { baseUrl: string; apiKey?: string } | undefined {
+  public getCustomEndpoint(name: string): CustomModelEndpoint | undefined {
     return this.customEndpoints.get(name.toLowerCase());
   }
 
-  public setApiKeyResolver(resolver: (provider: string, callerAgentId?: string) => string | undefined) {
+  public setApiKeyResolver(resolver: NonNullable<ModelGatewayOptions['apiKeyResolver']>) {
     this.apiKeyResolver = resolver;
   }
 
@@ -446,7 +647,7 @@ export class ModelGateway {
     this.allKeysResolver = resolver;
   }
 
-  public setOnUsage(handler: (provider: string, tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number }) => void) {
+  public setOnUsage(handler: UsageHandler) {
     this.onUsage = handler;
   }
 
@@ -457,7 +658,7 @@ export class ModelGateway {
   private decryptKeyIfNeeded(rawKey?: string): string | undefined {
     if (!rawKey) return undefined;
     const trimmed = rawKey.trim();
-    if (!trimmed) return undefined;
+    if (!trimmed || trimmed === 'managed') return undefined;
     try {
       return SecretVault.getInstance().decrypt(trimmed);
     } catch (err) {
@@ -466,15 +667,15 @@ export class ModelGateway {
     }
   }
 
-  public resolveApiKey(provider: string, callerAgentId?: string): string | undefined {
+  public resolveApiKey(provider: string, callerAgentId?: string, targetBase?: string | null): string | undefined {
     let rawKey: string | undefined;
     if (this.apiKeyResolver) {
-      const resolved = this.apiKeyResolver(provider, callerAgentId);
+      const resolved = this.apiKeyResolver(provider, callerAgentId, targetBase);
       if (resolved) rawKey = resolved;
     }
     const allowEnvFallback = !this.apiKeyResolver;
     if (!rawKey) {
-      if (allowEnvFallback) {
+      if (allowEnvFallback && (targetBase === undefined || modelCredentialMatchesEndpoint(provider, undefined, targetBase))) {
         const norm = provider.toLowerCase().trim();
         if (norm === 'openrouter') rawKey = this.openrouterApiKey;
         else if (norm === 'openai') rawKey = this.openaiApiKey;
@@ -490,7 +691,7 @@ export class ModelGateway {
       }
       if (!rawKey && !this.apiKeyResolver) {
         const custom = this.customEndpoints.get(provider.toLowerCase());
-        if (custom && custom.apiKey && custom.apiKey !== 'managed') {
+        if (custom?.apiKey && (targetBase === undefined || modelCredentialMatchesEndpoint(provider, custom.baseUrl, targetBase))) {
           rawKey = custom.apiKey;
         }
       }
@@ -517,28 +718,35 @@ export class ModelGateway {
           : 'Local Ollama runtime offline or unverified',
       };
     }
-    if (norm === 'custom' || this.customEndpoints.has(norm)) {
-      if (this.customEndpoints.has(norm)) {
-        const custom = this.customEndpoints.get(norm)!;
-        return {
-          provider: norm,
-          configured: true,
-          validated: true,
-          ready: true,
-          keyCount: 1,
-          modelCount: this.providerModelCounts.get(norm) || 1,
-          message: `Custom endpoint "${norm}" registered at ${custom.baseUrl}`,
-        };
+    const custom = this.customEndpoints.get(norm);
+    if (custom) {
+      const keyCount = this.resolveApiKey(norm, 'system', custom.baseUrl) ? 1 : 0;
+      let ready = this.validatedProviders.get(norm) === true && (!custom.requiresCredential || keyCount > 0);
+      if (ready) {
+        try {
+          assertEgressAllowed(custom.baseUrl, 'model_verification', this.egressConsentResolver);
+        } catch (error) {
+          if (!(error instanceof EgressBlockedError)) throw error;
+          ready = false;
+        }
       }
-      const customCount = this.customEndpoints.size;
+      return {
+        provider: norm, configured: true, validated: ready, ready, keyCount,
+        modelCount: ready ? this.providerModelCounts.get(norm) ?? 0 : 0,
+        message: ready ? 'Custom endpoint returned a model list' : 'Custom endpoint registered; connection unverified',
+      };
+    }
+    if (norm === 'custom') {
+      const endpoints = Array.from(this.customEndpoints.keys(), name => this.getProviderReadiness(name));
+      const validated = endpoints.some(endpoint => endpoint.validated);
       return {
         provider: 'custom',
-        configured: customCount > 0,
-        validated: customCount > 0,
-        ready: customCount > 0,
-        keyCount: customCount,
-        modelCount: customCount,
-        message: customCount > 0 ? `${customCount} custom endpoint(s) registered` : 'No custom endpoint configured',
+        configured: endpoints.length > 0,
+        validated,
+        ready: validated,
+        keyCount: endpoints.reduce((count, endpoint) => count + (endpoint.keyCount ?? 0), 0),
+        modelCount: endpoints.reduce((count, endpoint) => count + endpoint.modelCount, 0),
+        message: endpoints.length ? `${endpoints.length} custom endpoint(s) registered` : 'No custom endpoint configured',
       };
     }
     const apiKey = this.resolveApiKey(norm, 'system');
@@ -590,24 +798,23 @@ export class ModelGateway {
           message: 'Local Ollama runtime unreachable (isolated via environment)',
         });
       }
+      let message = 'Ollama runtime unreachable (offline)';
       try {
-        const res = await fetch(`${this.ollamaHost}/api/tags`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
-        if (res && res.ok) {
-          const data: any = await res.json().catch(() => ({}));
-          const models: any[] = data.models || [];
-          this.isOllamaOnlineCached = true;
-          this.ollamaModelCountCached = models.length;
-          return saveAndReturn({
-            provider: norm,
-            configured: true,
-            validated: true,
-            ready: true,
-            keyCount: 1,
-            modelCount: models.length,
-            message: `Local Ollama online (${models.length} model(s) available)`,
-          });
-        }
-      } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+        const models = await this.readOllamaModels('model_discovery', AbortSignal.timeout(3000));
+        this.isOllamaOnlineCached = true;
+        this.ollamaModelCountCached = models.length;
+        return saveAndReturn({
+          provider: norm,
+          configured: true,
+          validated: true,
+          ready: true,
+          keyCount: 1,
+          modelCount: models.length,
+          message: `Ollama online (${models.length} model(s) available)`,
+        });
+      } catch (err) {
+        if (err instanceof EgressBlockedError || err instanceof OllamaConfigurationError) message = err.message;
+      }
       this.isOllamaOnlineCached = false;
       this.ollamaModelCountCached = 0;
       return saveAndReturn({
@@ -617,33 +824,12 @@ export class ModelGateway {
         ready: false,
         keyCount: 1,
         modelCount: 0,
-        message: 'Local Ollama runtime unreachable (offline)',
+        message,
       });
     }
 
     if (norm === 'custom' || this.customEndpoints.has(norm)) {
-      if (this.customEndpoints.has(norm)) {
-        const custom = this.customEndpoints.get(norm)!;
-        return saveAndReturn({
-          provider: norm,
-          configured: true,
-          validated: true,
-          ready: true,
-          keyCount: 1,
-          modelCount: this.providerModelCounts.get(norm) || 1,
-          message: `Custom endpoint "${norm}" registered at ${custom.baseUrl}`,
-        });
-      }
-      const customCount = this.customEndpoints.size;
-      return saveAndReturn({
-        provider: 'custom',
-        configured: customCount > 0,
-        validated: customCount > 0,
-        ready: customCount > 0,
-        keyCount: customCount,
-        modelCount: customCount,
-        message: customCount > 0 ? `${customCount} custom endpoint(s) registered` : 'No custom endpoint configured',
-      });
+      return this.getProviderReadiness(norm);
     }
 
     const apiKey = this.resolveApiKey(norm, 'system');
@@ -701,6 +887,15 @@ export class ModelGateway {
     this.providerReadinessCache.delete(norm);
   }
 
+  private rememberProviderCatalog(provider: string, registered: CustomModelEndpoint | undefined, target: string | null,
+    apiKey: string | undefined, validated: boolean, modelCount: number): void {
+    if (this.customEndpoints.get(provider) !== registered
+        || !modelCredentialMatchesEndpoint(provider, registered?.baseUrl, target)
+        || this.resolveApiKey(provider, 'system', target) !== apiKey) return;
+    this.validatedProviders.set(provider, validated);
+    this.providerModelCounts.set(provider, modelCount);
+  }
+
   /**
    * Performs an authoritative, real network verification of a provider's credentials.
    * Confirms whether the API credentials are valid and functional, returning true models or error details.
@@ -711,70 +906,48 @@ export class ModelGateway {
     customBaseUrl?: string
   ): Promise<{ valid: boolean; working: boolean; message: string; modelCount: number; models: DiscoveredModel[] }> {
     const norm = provider.toLowerCase().trim();
-    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(norm, 'system');
+    const custom = this.customEndpoints.get(norm);
+    const targetBase = customBaseUrl ?? custom?.baseUrl ?? null;
+    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(norm, 'system', targetBase);
 
     if (norm === 'ollama') {
       try {
-        const ollamaUrl = `${this.ollamaHost}/api/tags`;
-        assertEgressAllowed(ollamaUrl, 'model_verification', this.egressConsentResolver, {
-          localOllamaHost: this.ollamaHost,
-        });
-        const res = await fetch(ollamaUrl, { signal: AbortSignal.timeout(4000) }).catch(() => null);
-        if (res && res.ok) {
-          const data: any = await res.json().catch(() => ({}));
-          const rawModels: any[] = data.models || [];
-          const models: DiscoveredModel[] = rawModels
-            .filter((m: any) => !m.name.toLowerCase().includes('embed'))
-            .map((m: any) => ({
-              id: `ollama/${m.name}`,
-              name: `Ollama ${m.name}`,
-              provider: 'ollama',
-              contextWindow: 32768,
-              maxOutputTokens: 8192,
-              supportsTools: true,
-              supportsVision: m.name.includes('vision') || m.name.includes('llava'),
-              isFree: true,
-              description: `Local Ollama model (${m.size ? (m.size / (1024 * 1024 * 1024)).toFixed(1) : 0} GB)`,
-              configured: true,
-              validated: true,
-            }));
-          this.isOllamaOnlineCached = true;
-          this.ollamaModelCountCached = models.length;
-          this.validatedProviders.set('ollama', true);
-          this.providerModelCounts.set('ollama', models.length);
-          return {
-            valid: true,
-            working: true,
-            message: `Local Ollama verified (${models.length} local model(s) available)`,
-            modelCount: models.length,
-            models,
-          };
-        }
+        const signal = AbortSignal.timeout(4000);
+        const installed = await this.readOllamaModels('model_verification', signal);
+        const models = await this.describeOllamaModels(installed, 'model_verification', signal);
+        this.isOllamaOnlineCached = true;
+        this.ollamaModelCountCached = models.length;
+        this.validatedProviders.set('ollama', true);
+        this.providerModelCounts.set('ollama', models.length);
+        return {
+          valid: true,
+          working: true,
+          message: `Ollama verified (${models.length} model(s) available)`,
+          modelCount: models.length,
+          models,
+        };
       } catch (err: any) {
+        this.isOllamaOnlineCached = false;
+        this.ollamaModelCountCached = 0;
+        this.validatedProviders.delete('ollama');
+        this.providerModelCounts.delete('ollama');
         return {
           valid: false,
           working: false,
-          message: `Local Ollama unreachable on port 11434 (${err.message})`,
+          message: `Ollama connection verification failed (${err.message})`,
           modelCount: 0,
           models: [],
         };
       }
-      return {
-        valid: false,
-        working: false,
-        message: 'Local Ollama service is offline',
-        modelCount: 0,
-        models: [],
-      };
     }
 
-    const isZeroAuthPermitted =
+    const isZeroAuthPermitted = !custom?.requiresCredential && (
       Boolean(customBaseUrl) ||
       norm === 'custom' ||
       norm === 'openai_compatible' ||
       norm === 'vllm' ||
       norm === 'lmstudio' ||
-      this.customEndpoints.has(norm);
+      Boolean(custom));
     if (!apiKey && !isZeroAuthPermitted) {
       return {
         valid: false,
@@ -786,51 +959,16 @@ export class ModelGateway {
     }
 
     try {
-      let testUrl = '';
-      const headers: Record<string, string> = {};
-
-      if (norm === 'anthropic') {
-        testUrl = 'https://api.anthropic.com/v1/models';
-        if (apiKey) {
-          headers['x-api-key'] = apiKey;
-          headers['anthropic-version'] = '2023-06-01';
-        }
-      } else if (norm === 'azure') {
-        const endpoint = customBaseUrl || process.env.AZURE_OPENAI_ENDPOINT;
-        if (!endpoint) {
-          return { valid: false, working: false, message: 'Azure OpenAI requires an endpoint URL (e.g. https://YOUR_RESOURCE.openai.azure.com)', modelCount: 0, models: [] };
-        }
-        testUrl = `${endpoint.replace(/\/+$/, '')}/openai/models?api-version=2024-06-01`;
-        if (apiKey) headers['api-key'] = apiKey;
-      } else if (norm === 'gemini') {
-        testUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/models';
-        if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-      } else {
-        const custom = this.customEndpoints.get(norm);
-        const rawBase = customBaseUrl || custom?.baseUrl || DEFAULT_PROVIDER_BASE_URLS[norm] || 'https://api.openai.com/v1';
-        const cleanBase = rawBase.replace(/\/+$/, '');
-        testUrl = cleanBase.endsWith('/models') ? cleanBase : `${cleanBase}/models`;
-        if (apiKey && apiKey !== 'local-no-key') {
-          headers['Authorization'] = `Bearer ${apiKey}`;
-        }
-      }
-      if (norm === 'openrouter') {
-        headers['HTTP-Referer'] = 'https://github.com/abhayzangir1/KIN';
-        headers['X-Title'] = 'KIN Workforce Platform';
-      }
-
-      assertEgressAllowed(testUrl, 'model_verification', this.egressConsentResolver, {
-        localOllamaHost: this.ollamaHost,
-      });
-
-      const res = await fetch(testUrl, { headers, signal: AbortSignal.timeout(8000) }).catch((err) => {
+      const { url: testUrl, headers } = this.getModelListingRequest(norm, apiKey, customBaseUrl ?? custom?.baseUrl);
+      const res = await this.fetchModel(testUrl, 'model_verification', { headers, signal: AbortSignal.timeout(8000) }).catch((err) => {
+        if (err instanceof EgressBlockedError) throw err;
         throw new Error(`Network failure connecting to ${norm}: ${err.message}`);
       });
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         const errMsg = errData.error?.message || errData.message || `HTTP ${res.status}: ${res.statusText}`;
-        this.validatedProviders.set(norm, false);
+        this.rememberProviderCatalog(norm, custom, targetBase, apiKey, false, 0);
         return {
           valid: false,
           working: false,
@@ -840,12 +978,12 @@ export class ModelGateway {
         };
       }
 
-      const data: any = await res.json().catch(() => ({}));
-      const rawList: any[] = data.data || data.models || [];
+      const data: any = await res.json().catch(() => null);
+      const rawList = data?.data ?? data?.models;
+      if (!Array.isArray(rawList)) throw new Error('Provider returned no model list.');
       const models = this.mapRawModelsToDiscovered(norm, rawList);
 
-      this.validatedProviders.set(norm, true);
-      this.providerModelCounts.set(norm, models.length);
+      this.rememberProviderCatalog(norm, custom, targetBase, apiKey, true, models.length);
       return {
         valid: true,
         working: true,
@@ -854,7 +992,7 @@ export class ModelGateway {
         models: models.length > 0 ? models : this.getStandardFallbackModels(norm, customBaseUrl),
       };
     } catch (err: any) {
-      this.validatedProviders.set(norm, false);
+      this.rememberProviderCatalog(norm, custom, targetBase, apiKey, false, 0);
       return {
         valid: false,
         working: false,
@@ -877,7 +1015,9 @@ export class ModelGateway {
     const normProvider = provider.toLowerCase().trim();
     const shouldOmit = typeof options === 'boolean' ? options : Boolean(options?.omitUnconfigured);
     const customBaseUrl = typeof options === 'object' ? options?.baseUrl : undefined;
-    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(normProvider, 'system');
+    const custom = this.customEndpoints.get(normProvider);
+    const targetBase = customBaseUrl ?? custom?.baseUrl;
+    const apiKey = this.decryptKeyIfNeeded(explicitApiKey) || this.resolveApiKey(normProvider, 'system', targetBase ?? null);
 
     if (shouldOmit && normProvider !== 'ollama' && normProvider !== 'custom' && !this.customEndpoints.has(normProvider) && !customBaseUrl && !apiKey) {
       return [];
@@ -885,32 +1025,11 @@ export class ModelGateway {
 
     if (normProvider === 'ollama') {
       try {
-        const ollamaUrl = `${this.ollamaHost}/api/tags`;
-        assertEgressAllowed(ollamaUrl, 'model_discovery', this.egressConsentResolver, {
-          localOllamaHost: this.ollamaHost,
-        });
-        const res = await fetch(ollamaUrl, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-        if (res && res.ok) {
-          const data: any = await res.json().catch(() => ({}));
-          const rawList: any[] = data.models || [];
-          this.isOllamaOnlineCached = true;
-          this.ollamaModelCountCached = rawList.length;
-          return rawList
-            .filter((m: any) => !m.name.toLowerCase().includes('embed'))
-            .map((m: any) => ({
-              id: `ollama/${m.name}`,
-              name: `Ollama ${m.name}`,
-              provider: 'ollama',
-              contextWindow: 32768,
-              maxOutputTokens: 8192,
-              supportsTools: true,
-              supportsVision: m.name.includes('vision') || m.name.includes('llava'),
-              isFree: true,
-              description: `Local Ollama model (${m.size ? (m.size / (1024 * 1024 * 1024)).toFixed(1) : 0} GB)`,
-              configured: true,
-              validated: true,
-            }));
-        }
+        const signal = AbortSignal.timeout(5000);
+        const models = await this.readOllamaModels('model_discovery', signal);
+        this.isOllamaOnlineCached = true;
+        this.ollamaModelCountCached = models.length;
+        return this.describeOllamaModels(models, 'model_discovery', signal);
       } catch (err) {
         console.debug('[model_gateway] Ollama discovery blocked or unreachable:', err);
       }
@@ -921,9 +1040,15 @@ export class ModelGateway {
 
     // Handle custom provider enumeration
     if (normProvider === 'custom') {
+      if (customBaseUrl) {
+        const live = await this.queryLiveModels(normProvider, apiKey, customBaseUrl);
+        return live.length || shouldOmit ? live : this.getStandardFallbackModels(normProvider, customBaseUrl);
+      }
       const result: DiscoveredModel[] = [];
       for (const [name, info] of this.customEndpoints.entries()) {
-        const live = await this.queryLiveModels(name, this.decryptKeyIfNeeded(info.apiKey) || apiKey, info.baseUrl);
+        const key = this.resolveApiKey(name, 'system', info.baseUrl);
+        const live = info.requiresCredential && !key ? [] : await this.queryLiveModels(name, key, info.baseUrl);
+        this.rememberProviderCatalog(name, info, info.baseUrl, key, live.length > 0, live.length);
         if (live.length > 0) result.push(...live);
         else if (!shouldOmit) result.push(...this.getStandardFallbackModels(name, info.baseUrl));
       }
@@ -931,59 +1056,43 @@ export class ModelGateway {
     }
 
     // Live query for cloud/remote provider
-    const custom = this.customEndpoints.get(normProvider);
-    const targetBase = customBaseUrl || custom?.baseUrl || DEFAULT_PROVIDER_BASE_URLS[normProvider];
-    if (apiKey || customBaseUrl || normProvider === 'lmstudio' || normProvider === 'vllm' || normProvider === 'openai_compatible') {
+    if (apiKey || (custom && !custom.requiresCredential) || customBaseUrl || normProvider === 'lmstudio' || normProvider === 'vllm' || normProvider === 'openai_compatible') {
       const live = await this.queryLiveModels(normProvider, apiKey, targetBase);
       if (live.length > 0) {
-        this.validatedProviders.set(normProvider, true);
-        this.providerModelCounts.set(normProvider, live.length);
+        this.rememberProviderCatalog(normProvider, custom, targetBase ?? null, apiKey, true, live.length);
         return live;
       }
     }
 
-    this.validatedProviders.set(normProvider, false);
+    this.rememberProviderCatalog(normProvider, custom, targetBase ?? null, apiKey, false, 0);
     if (shouldOmit) return [];
     return this.getStandardFallbackModels(normProvider, targetBase);
   }
 
+  private getModelListingRequest(provider: string, apiKey?: string, baseUrl?: string) {
+    const headers: Record<string, string> = {};
+    const key = apiKey === 'local-no-key' ? undefined : apiKey;
+    const endpoint = this.getHostedEndpoint(provider, baseUrl, 'models');
+    if (provider === 'anthropic') {
+      headers['anthropic-version'] = '2023-06-01';
+      if (key) headers['x-api-key'] = key;
+    } else if (provider === 'azure') {
+      if (key) headers['api-key'] = key;
+    } else if (key) {
+      headers.Authorization = `Bearer ${key}`;
+    }
+    if (provider === 'openrouter') {
+      headers['HTTP-Referer'] = 'https://github.com/abhayzangir1/KIN';
+      headers['X-Title'] = 'KIN Workforce Platform';
+    }
+    return { url: endpoint, headers };
+  }
+
   private async queryLiveModels(provider: string, apiKey?: string, baseUrl?: string): Promise<DiscoveredModel[]> {
     try {
-      let testUrl = '';
-      const headers: Record<string, string> = {};
-      if (provider === 'anthropic') {
-        testUrl = 'https://api.anthropic.com/v1/models';
-        if (apiKey) {
-          headers['x-api-key'] = apiKey;
-          headers['anthropic-version'] = '2023-06-01';
-        }
-      } else if (provider === 'azure') {
-        const endpoint = baseUrl || process.env.AZURE_OPENAI_ENDPOINT;
-        if (!endpoint) return [];
-        testUrl = `${endpoint.replace(/\/+$/, '')}/openai/models?api-version=2024-06-01`;
-        if (apiKey) headers['api-key'] = apiKey;
-      } else if (provider === 'gemini') {
-        testUrl = apiKey
-          ? `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
-          : 'https://generativelanguage.googleapis.com/v1beta/openai/models';
-      } else {
-        const rawBase = baseUrl || DEFAULT_PROVIDER_BASE_URLS[provider] || 'https://api.openai.com/v1';
-        const cleanBase = rawBase.replace(/\/+$/, '');
-        testUrl = cleanBase.endsWith('/models') ? cleanBase : `${cleanBase}/models`;
-        if (apiKey && apiKey !== 'local-no-key') {
-          headers['Authorization'] = `Bearer ${apiKey}`;
-        }
-      }
-      if (provider === 'openrouter') {
-        headers['HTTP-Referer'] = 'https://github.com/abhayzangir1/KIN';
-        headers['X-Title'] = 'KIN Workforce Platform';
-      }
+      const { url: testUrl, headers } = this.getModelListingRequest(provider, apiKey, baseUrl);
 
-      assertEgressAllowed(testUrl, 'model_discovery', this.egressConsentResolver, {
-        localOllamaHost: this.ollamaHost,
-      });
-
-      const res = await fetch(testUrl, { headers, signal: AbortSignal.timeout(6000) }).catch(() => null);
+      const res = await this.fetchModel(testUrl, 'model_discovery', { headers, signal: AbortSignal.timeout(6000) });
       if (res && res.ok) {
         const data: any = await res.json().catch(() => ({}));
         const rawList: any[] = data.data || data.models || [];
@@ -1068,9 +1177,7 @@ export class ModelGateway {
 
   private getStandardFallbackModels(provider: string, baseUrl?: string): DiscoveredModel[] {
     const norm = provider.toLowerCase().trim();
-    if (FALLBACK_PROVIDER_CATALOGS[norm]) {
-      return FALLBACK_PROVIDER_CATALOGS[norm];
-    }
+    if (FALLBACK_PROVIDER_CATALOGS[norm]) return FALLBACK_PROVIDER_CATALOGS[norm].map(model => ({ ...model, validated: false }));
     return [{
       id: `custom/${norm}`,
       name: `Custom model (${norm})`,
@@ -1082,7 +1189,7 @@ export class ModelGateway {
       isFree: false,
       description: baseUrl ? `Model endpoint at ${baseUrl}` : undefined,
       configured: true,
-      validated: true,
+      validated: false,
     }];
   }
 
@@ -1093,110 +1200,113 @@ export class ModelGateway {
     return this.invoke(params);
   }
 
+  private assertPromptEgress(url: string): void {
+    assertEgressAllowed(url, 'prompt', this.egressConsentResolver);
+  }
+
+  private getHostedEndpoint(provider: string, override: string | undefined, operation: 'models' | 'inference', modelName = ''): string {
+    const nativeAzure = provider === 'azure' && !override;
+    const base = override ?? (nativeAzure ? process.env.AZURE_OPENAI_ENDPOINT : DEFAULT_PROVIDER_BASE_URLS[provider]);
+    if (!base) throw new HostedEndpointConfigurationError(`No model endpoint is configured for ${provider}.`);
+    let endpoint: URL;
+    try {
+      endpoint = new URL(base);
+    } catch {
+      throw new HostedEndpointConfigurationError('Invalid model endpoint URL.');
+    }
+    if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.hash
+        || isMetadataServiceHost(endpoint.hostname)) {
+      throw new HostedEndpointConfigurationError('Model endpoints require an allowed HTTP(S) URL without embedded credentials or fragments.');
+    }
+    const path = endpoint.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|messages|models)$/, '');
+    if (nativeAzure) {
+      const deployment = encodeURIComponent(modelName.replace(/^azure\//, ''));
+      endpoint.pathname = `${path}${operation === 'models' ? '/openai/models' : `/openai/deployments/${deployment}/chat/completions`}`;
+      endpoint.searchParams.set('api-version', '2024-06-01');
+    } else {
+      const suffix = operation === 'models' ? '/models' : provider === 'anthropic' ? '/messages' : '/chat/completions';
+      endpoint.pathname = `${path}${suffix}`;
+    }
+    return endpoint.href;
+  }
+
+  private resolveHostedInference(provider: string, modelName: string, modelId: string, callerAgentId?: string) {
+    const anthropic = provider === 'anthropic';
+    const custom = this.customEndpoints.get(provider) ?? (!anthropic ? this.customEndpoints.get(modelId) : undefined);
+    const url = this.getHostedEndpoint(provider, custom?.baseUrl, 'inference', modelName);
+    this.assertPromptEgress(url);
+
+    const endpointKey = !this.apiKeyResolver ? this.decryptKeyIfNeeded(custom?.apiKey) : undefined;
+    const apiKey = endpointKey || this.resolveApiKey(provider, callerAgentId, custom?.baseUrl ?? null);
+    const allowsKeyless = !custom?.requiresCredential && !custom?.apiKey && (this.customEndpoints.has(provider)
+      || ['custom', 'lmstudio', 'vllm', 'openai_compatible'].includes(provider));
+    if (!apiKey && (anthropic || !allowsKeyless)) {
+      throw new MissingModelCredentialError(anthropic
+        ? 'ANTHROPIC_API_KEY is not set in environment or managed credentials.'
+        : `API key for ${provider.toUpperCase()} is not set in environment or managed credentials.`);
+    }
+    return { url, apiKey };
+  }
+
+  private getRetryCredential(provider: string, modelName: string, currentUrl: string, callerAgentId: string | undefined,
+    attemptedKeys: Set<string>): ManagedKeyInfo | undefined {
+    const defaultBase = provider === 'azure' ? process.env.AZURE_OPENAI_ENDPOINT : DEFAULT_PROVIDER_BASE_URLS[provider];
+    const onDefaultEndpoint = Boolean(defaultBase) && this.getHostedEndpoint(provider, undefined, 'inference', modelName) === currentUrl;
+    return this.allKeysResolver?.(provider, callerAgentId).find(credential =>
+      !attemptedKeys.has(credential.key) && (credential.baseUrl || onDefaultEndpoint));
+  }
+
+  public getModelAccess(modelId: string, callerAgentId: string): 'allowed' | 'egress_blocked' | 'credential_required' | 'unconfigured' {
+    const [provider, modelName] = this.parseModelId(modelId);
+    try {
+      if (provider === 'ollama') this.assertPromptEgress(this.getOllamaUrl('/api/chat'));
+      else this.resolveHostedInference(provider, modelName, modelId, callerAgentId);
+      return 'allowed';
+    } catch (error) {
+      if (error instanceof EgressBlockedError) return 'egress_blocked';
+      if (error instanceof MissingModelCredentialError) return 'credential_required';
+      if (error instanceof OllamaConfigurationError || error instanceof HostedEndpointConfigurationError) return 'unconfigured';
+      throw error;
+    }
+  }
+
   public async invoke(params: ModelInvocationParams): Promise<ModelInvocationResult> {
     const startTime = Date.now();
-    const [provider, modelName] = this.parseModelId(params.modelId);
+    const modelId = resolveConfiguredModelId(params.modelId);
+    if (!modelId) {
+      return {
+        content: 'No model is configured. Select a model before starting work.',
+        modelId: params.modelId,
+        provider: 'unconfigured',
+        tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        durationMs: 0,
+        isError: true,
+      };
+    }
+    const [provider, modelName] = this.parseModelId(modelId);
 
     try {
       if (provider === 'ollama') {
-        const ollamaUrl = `${this.ollamaHost}/api/chat`;
-        try {
-          assertEgressAllowed(ollamaUrl, 'prompt', this.egressConsentResolver, {
-            localOllamaHost: this.ollamaHost,
-          });
-        } catch (err: any) {
-          if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
-            return {
-              content: err.message,
-              modelId: params.modelId,
-              provider,
-              tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-              durationMs: Date.now() - startTime,
-              isError: true,
-            };
-          }
-          throw err;
-        }
         return await this.invokeOllama(modelName, params, startTime);
       }
 
-      // Check Cloud Egress Consent Policy for all external non-local providers
-      const custom = this.customEndpoints.get(provider) || this.customEndpoints.get(params.modelId);
-
-      if (provider === 'anthropic') {
-        const anthropicCustom = this.customEndpoints.get('anthropic');
-        const anthropicUrl = anthropicCustom?.baseUrl
-          ? (anthropicCustom.baseUrl.endsWith('/messages')
-            ? anthropicCustom.baseUrl
-            : `${anthropicCustom.baseUrl.replace(/\/+$/, '')}/messages`)
-          : 'https://api.anthropic.com/v1/messages';
-        try {
-          assertEgressAllowed(anthropicUrl, 'prompt', this.egressConsentResolver, {
-            localOllamaHost: this.ollamaHost,
-          });
-        } catch (err: any) {
-          if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
-            return {
-              content: err.message,
-              modelId: params.modelId,
-              provider,
-              tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-              durationMs: Date.now() - startTime,
-              isError: true,
-            };
-          }
-          throw err;
-        }
-        return await this.invokeAnthropic(modelName, params, startTime);
-      }
-
-      // Determine target URL and API key for universal OpenAI-compatible pipeline
-      let targetUrl: string;
-      const customEndpointKey = !this.apiKeyResolver && custom?.apiKey && custom.apiKey !== 'managed'
-        ? this.decryptKeyIfNeeded(custom.apiKey)
-        : undefined;
-      const apiKey = customEndpointKey || this.resolveApiKey(provider, params.callerAgentId);
-
-      if (custom?.baseUrl) {
-        targetUrl = custom.baseUrl.endsWith('/chat/completions')
-          ? custom.baseUrl
-          : `${custom.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-      } else if (provider === 'azure') {
-        const endpoint = process.env.AZURE_OPENAI_ENDPOINT || 'https://YOUR_RESOURCE.openai.azure.com';
-        const cleanBase = endpoint.replace(/\/+$/, '');
-        const deployment = modelName.replace(/^azure\//, '');
-        targetUrl = `${cleanBase}/openai/deployments/${deployment}/chat/completions?api-version=2024-06-01`;
-      } else if (DEFAULT_PROVIDER_BASE_URLS[provider]) {
-        const base = DEFAULT_PROVIDER_BASE_URLS[provider].replace(/\/+$/, '');
-        targetUrl = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-      } else {
-        targetUrl = 'https://openrouter.ai/api/v1/chat/completions';
-      }
-
-      try {
-        assertEgressAllowed(targetUrl, 'prompt', this.egressConsentResolver, {
-          localOllamaHost: this.ollamaHost,
-        });
-      } catch (err: any) {
-        if (err instanceof EgressBlockedError || err?.code === 'EGRESS_BLOCKED') {
-          return {
-            content: err.message,
-            modelId: params.modelId,
-            provider,
-            tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-            durationMs: Date.now() - startTime,
-            isError: true,
-          };
-        }
-        throw err;
-      }
-
-      return await this.invokeOpenAiCompatible(targetUrl, apiKey, modelName, params, startTime, provider);
+      const { url, apiKey } = this.resolveHostedInference(provider, modelName, modelId, params.callerAgentId);
+      return provider === 'anthropic'
+        ? await this.invokeAnthropic(modelName, params, startTime, apiKey, url)
+        : await this.invokeOpenAiCompatible(url, apiKey, modelName, params, startTime, provider);
     } catch (err: any) {
       if (err?.name === 'AbortError' || params.signal?.aborted) {
         throw err;
       }
-      if (!params.disableFallback && params.fallbackModelId && params.fallbackModelId !== params.modelId) {
+      if (
+        !(err instanceof EgressBlockedError) &&
+        !(err instanceof OllamaConfigurationError) &&
+        !(err instanceof HostedEndpointConfigurationError) &&
+        !params.disableFallback &&
+        params.fallbackModelId &&
+        params.fallbackModelId !== params.modelId &&
+        (provider !== 'ollama' || this.parseModelId(params.fallbackModelId)[0] === 'ollama')
+      ) {
         try {
           const fallbackRes = await this.invoke({
             ...params,
@@ -1218,7 +1328,8 @@ export class ModelGateway {
       }
       const durationMs = Date.now() - startTime;
       const causeText = err?.cause?.message || (err?.cause ? String(err.cause) : '');
-      const errorMsg = `[KIN Model Gateway Error] Failed to reach provider "${provider}" for model "${modelName}": ${err?.message || String(err)}${causeText ? ` (${causeText})` : ''}`;
+      const errorMsg = err instanceof EgressBlockedError ? err.message
+        : `[KIN Model Gateway Error] Failed to reach provider "${provider}" for model "${modelName}": ${err?.message || String(err)}${causeText ? ` (${causeText})` : ''}`;
 
       return {
         content: errorMsg,
@@ -1232,63 +1343,14 @@ export class ModelGateway {
   }
 
   public parseModelId(modelId: string): [string, string] {
-    const colonIdx = modelId.indexOf(':');
-    const slashIdx = modelId.indexOf('/');
-    if (colonIdx !== -1 && (slashIdx === -1 || colonIdx < slashIdx)) {
-      const prefix = modelId.substring(0, colonIdx).toLowerCase();
-      if (
-        ['ollama', 'openai', 'anthropic', 'gemini', 'groq', 'deepseek', 'xai', 'azure', 'nvidia', 'custom', 'openrouter', 'together', 'deepinfra', 'vllm', 'fireworks', 'perplexity', 'cerebras', 'lmstudio', 'openai_compatible'].includes(prefix) ||
-        this.customEndpoints.has(prefix)
-      ) {
-        return [prefix, modelId.substring(colonIdx + 1)];
-      }
-    }
-    if (slashIdx !== -1) {
-      const prefix = modelId.substring(0, slashIdx).toLowerCase();
-      if (prefix === 'nvidia' && modelId.endsWith(':free')) {
-        return ['openrouter', modelId];
-      }
-      if (
-        ['ollama', 'openai', 'anthropic', 'gemini', 'groq', 'deepseek', 'xai', 'azure', 'nvidia', 'custom', 'openrouter', 'together', 'deepinfra', 'vllm', 'fireworks', 'perplexity', 'cerebras', 'lmstudio', 'openai_compatible'].includes(prefix) ||
-        this.customEndpoints.has(prefix)
-      ) {
-        return [prefix, modelId.substring(slashIdx + 1)];
-      }
-      if (this.openrouterApiKey || process.env.OPENROUTER_API_KEY) {
-        return ['openrouter', modelId];
-      }
-      return [prefix, modelId.substring(slashIdx + 1)];
-    }
-    return ['ollama', modelId];
+    return parseModelId(modelId, {
+      isCustomProvider: provider => this.customEndpoints.has(provider),
+      defaultToOpenRouter: Boolean(this.openrouterApiKey || process.env.OPENROUTER_API_KEY),
+    });
   }
 
   public static parseModelId(modelId: string): [string, string] {
-    const colonIdx = modelId.indexOf(':');
-    const slashIdx = modelId.indexOf('/');
-    if (colonIdx !== -1 && (slashIdx === -1 || colonIdx < slashIdx)) {
-      const prefix = modelId.substring(0, colonIdx).toLowerCase();
-      if (
-        ['ollama', 'openai', 'anthropic', 'gemini', 'groq', 'deepseek', 'xai', 'azure', 'nvidia', 'custom', 'openrouter', 'together', 'deepinfra', 'vllm', 'fireworks', 'perplexity', 'cerebras', 'lmstudio', 'openai_compatible'].includes(prefix)
-      ) {
-        return [prefix, modelId.substring(colonIdx + 1)];
-      }
-    }
-    if (slashIdx !== -1) {
-      const prefix = modelId.substring(0, slashIdx).toLowerCase();
-      if (prefix === 'nvidia' && modelId.endsWith(':free')) {
-        return ['openrouter', modelId];
-      }
-      if (
-        ['ollama', 'openai', 'anthropic', 'gemini', 'groq', 'deepseek', 'xai', 'azure', 'nvidia', 'custom', 'openrouter', 'together', 'deepinfra', 'vllm', 'fireworks', 'perplexity', 'cerebras', 'lmstudio', 'openai_compatible'].includes(prefix)
-      ) {
-        return [prefix, modelId.substring(slashIdx + 1)];
-      }
-      if (process.env.OPENROUTER_API_KEY) {
-        return ['openrouter', modelId];
-      }
-      return [prefix, modelId.substring(slashIdx + 1)];
-    }
-    return ['ollama', modelId];
+    return parseModelId(modelId, { defaultToOpenRouter: Boolean(process.env.OPENROUTER_API_KEY) });
   }
 
   private async invokeOllama(
@@ -1296,7 +1358,6 @@ export class ModelGateway {
     params: ModelInvocationParams,
     startTime: number
   ): Promise<ModelInvocationResult> {
-    const endpoint = `${this.ollamaHost}/api/chat`;
     const timeoutMs = process.env.KIN_OLLAMA_TIMEOUT_MS
       ? parseInt(process.env.KIN_OLLAMA_TIMEOUT_MS, 10)
       : 180000;
@@ -1319,10 +1380,6 @@ export class ModelGateway {
         num_ctx: process.env.KIN_OLLAMA_NUM_CTX ? parseInt(process.env.KIN_OLLAMA_NUM_CTX, 10) : 8192,
       },
     };
-    if (params.tools && params.tools.length > 0) {
-      requestBody.tools = params.tools;
-    }
-
     let fullContent = '';
     let fullThinking = '';
     let promptTokens = 0;
@@ -1331,7 +1388,20 @@ export class ModelGateway {
     const seenToolCalls = new Set<string>();
 
     try {
-      const res = await fetch(endpoint, {
+      const requestedModel = normalizeOllamaModelName(modelName);
+      const availableModels = await this.readOllamaModels('prompt', AbortSignal.any([combinedSignal, AbortSignal.timeout(5000)]));
+      const installed = availableModels.find(({ name }) => normalizeOllamaModelName(name) === requestedModel);
+      if (!installed) {
+        throw new Error(`The requested Ollama model "${modelName}" is not available as an installed local model.`);
+      }
+      requestBody.model = installed.name;
+      if (params.tools?.length) {
+        const details = await this.readOllamaDetails(
+          installed.name, 'prompt', AbortSignal.any([combinedSignal, AbortSignal.timeout(5000)])
+        );
+        if (details.capabilities?.includes('tools')) requestBody.tools = params.tools;
+      }
+      const res = await this.fetchOllama('/api/chat', 'prompt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: combinedSignal,
@@ -1363,107 +1433,59 @@ export class ModelGateway {
         }
       };
 
-      if (res.body && typeof (res.body as any).getReader === 'function') {
-        const reader = (res.body as any).getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
+      if (!res.body) throw new Error('Ollama returned no chat response body.');
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let completed = false;
+      let buffer = '';
+      const readFrame = (line: string) => {
+        if (!line.trim()) return;
+        if (completed) throw new Error('Ollama sent data after the chat completed.');
+        let frame;
+        try {
+          frame = JSON.parse(line);
+        } catch {
+          throw new Error('Ollama sent an invalid chat stream record.');
+        }
+        if (typeof frame?.error === 'string') {
+          throw new Error(`Ollama streaming error: ${SecretBroker.getInstance().redactSecrets(frame.error)}`);
+        }
+        if (typeof frame?.done !== 'boolean') throw new Error('Ollama sent an invalid chat stream record.');
+
+        const message = frame.message;
+        processToolCalls(message);
+        if (typeof message?.content === 'string' && message.content) {
+          fullContent += message.content;
+          params.onToken?.(message.content);
+          combinedSignal.throwIfAborted();
+        }
+        const thinking = message?.thinking ?? message?.reasoning;
+        if (typeof thinking === 'string' && thinking) {
+          fullThinking += thinking;
+          params.onThinkingToken?.(thinking);
+          combinedSignal.throwIfAborted();
+        }
+        if (Number.isSafeInteger(frame.prompt_eval_count) && frame.prompt_eval_count >= 0) promptTokens = frame.prompt_eval_count;
+        if (Number.isSafeInteger(frame.eval_count) && frame.eval_count >= 0) completionTokens = frame.eval_count;
+        completed = frame.done;
+      };
+      try {
         while (true) {
-          const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader);
+          combinedSignal.throwIfAborted();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            try {
-              const parsed = JSON.parse(line);
-              if (parsed.message?.tool_calls) {
-                processToolCalls(parsed.message);
-              }
-              if (parsed.message?.content) {
-                const chunk = parsed.message.content;
-                fullContent += chunk;
-                if (params.onToken) {
-                  params.onToken(chunk);
-                }
-              }
-              if (parsed.message?.reasoning || parsed.message?.thinking) {
-                const thinkChunk = parsed.message.reasoning || parsed.message.thinking;
-                fullThinking += thinkChunk;
-                if (params.onThinkingToken) {
-                  params.onThinkingToken(thinkChunk);
-                }
-              }
-              if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
-              if (parsed.eval_count) completionTokens = parsed.eval_count;
-            } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-          }
+          buffer = lines.pop() ?? '';
+          for (const line of lines) readFrame(line);
         }
-        if (buffer.trim()) {
-          try {
-            const parsed = JSON.parse(buffer.trim());
-            if (parsed.message?.tool_calls) {
-              processToolCalls(parsed.message);
-            }
-            if (parsed.message?.content) {
-              const chunk = parsed.message.content;
-              fullContent += chunk;
-              if (params.onToken) {
-                params.onToken(chunk);
-              }
-            }
-            if (parsed.message?.reasoning || parsed.message?.thinking) {
-              const thinkChunk = parsed.message.reasoning || parsed.message.thinking;
-              fullThinking += thinkChunk;
-              if (params.onThinkingToken) {
-                params.onThinkingToken(thinkChunk);
-              }
-            }
-            if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
-            if (parsed.eval_count) completionTokens = parsed.eval_count;
-          } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-        }
-      } else if (typeof res.text === 'function') {
-        const text = await res.text();
-        const lines = text.split('\n');
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const parsed = JSON.parse(trimmed);
-            if (parsed.message?.tool_calls) {
-              processToolCalls(parsed.message);
-            }
-            if (parsed.message?.content) {
-              const chunk = parsed.message.content;
-              fullContent += chunk;
-              if (params.onToken) {
-                params.onToken(chunk);
-              }
-            }
-            if (parsed.message?.reasoning || parsed.message?.thinking) {
-              const thinkChunk = parsed.message.reasoning || parsed.message?.thinking;
-              fullThinking += thinkChunk;
-              if (params.onThinkingToken) {
-                params.onThinkingToken(thinkChunk);
-              }
-            }
-            if (parsed.prompt_eval_count) promptTokens = parsed.prompt_eval_count;
-            if (parsed.eval_count) completionTokens = parsed.eval_count;
-          } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
-        }
-      } else if (typeof res.json === 'function') {
-        const data: any = await res.json();
-        if (data.message?.tool_calls) {
-          processToolCalls(data.message);
-        }
-        fullContent = data.message?.content || '';
-        fullThinking = data.message?.reasoning || data.message?.thinking || '';
-        promptTokens = data.prompt_eval_count || 0;
-        completionTokens = data.eval_count || 0;
-        if (params.onToken && fullContent) {
-          params.onToken(fullContent);
-        }
+        readFrame(buffer + decoder.decode());
+        if (!completed) throw new Error('Ollama chat stream ended before its completion record.');
+      } catch (error) {
+        void reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
       }
     } finally {
       cleanup();
@@ -1475,6 +1497,7 @@ export class ModelGateway {
         fullContent += toolXml;
         if (params.onToken) {
           params.onToken(toolXml);
+          combinedSignal.throwIfAborted();
         }
       }
     }
@@ -1517,11 +1540,6 @@ export class ModelGateway {
     attemptedKeys: Set<string> = new Set(apiKey ? [apiKey] : []),
     attemptedModels: Set<string> = new Set([modelName])
   ): Promise<ModelInvocationResult> {
-    const isCustomEndpoint = provider === 'custom' || this.customEndpoints.has(provider);
-    if (!apiKey && !isCustomEndpoint && provider !== 'lmstudio' && provider !== 'vllm' && provider !== 'openai_compatible') {
-      throw new Error(`API key for ${provider.toUpperCase()} is not set in environment or managed credentials.`);
-    }
-
     const stream = !!params.onToken || !!params.onThinkingToken;
     const reqHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1591,7 +1609,7 @@ export class ModelGateway {
     const collectedToolCalls: Array<{ name: string; parameters: any }> = [];
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchModel(url, 'prompt', {
         method: 'POST',
         headers: reqHeaders,
         signal: effectiveSignal,
@@ -1602,18 +1620,11 @@ export class ModelGateway {
         // 1. If multi-key resolver is available, attempt next key
         if (this.allKeysResolver && apiKey) {
           if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
-          const allKeys = this.allKeysResolver(provider, params.callerAgentId);
-          const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
-          if (untriedKeys.length > 0) {
-            const next = untriedKeys[0];
+          const next = this.getRetryCredential(provider, modelName, url, params.callerAgentId, attemptedKeys);
+          if (next) {
             attemptedKeys.add(next.key);
             console.warn(`[KIN MODEL GATEWAY] 429 rate limit on ${provider.toUpperCase()} key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
-            const nextUrl = next.baseUrl
-              ? (next.baseUrl.endsWith('/chat/completions') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/chat/completions`)
-              : url;
-            assertEgressAllowed(nextUrl, 'prompt', this.egressConsentResolver, {
-              localOllamaHost: this.ollamaHost,
-            });
+            const nextUrl = next.baseUrl ? this.getHostedEndpoint(provider, next.baseUrl, 'inference', modelName) : url;
             cleanup();
             return this.invokeOpenAiCompatible(
               nextUrl,
@@ -1704,11 +1715,13 @@ export class ModelGateway {
         let buffer = '';
         while (true) {
           const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          effectiveSignal.throwIfAborted();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
           for (const line of lines) {
+            effectiveSignal.throwIfAborted();
             const trimmed = line.trim();
             if (!trimmed || !trimmed.startsWith('data:')) continue;
             const dataStr = trimmed.slice(5).trim();
@@ -1726,7 +1739,7 @@ export class ModelGateway {
                   params.onThinkingToken(deltaReasoning);
                 }
               }
-              if (deltaContent) {
+              if (deltaContent && !effectiveSignal.aborted) {
                 content += deltaContent;
                 if (params.onToken) {
                   params.onToken(deltaContent);
@@ -1753,6 +1766,7 @@ export class ModelGateway {
                 totalTokens = parsed.usage.total_tokens || totalTokens;
               }
             } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+            effectiveSignal.throwIfAborted();
           }
         }
 
@@ -1768,7 +1782,7 @@ export class ModelGateway {
                   content += delta.content;
                   if (params.onToken) params.onToken(delta.content);
                 }
-                if (delta?.reasoning || delta?.reasoning_content) {
+                if ((delta?.reasoning || delta?.reasoning_content) && !effectiveSignal.aborted) {
                   const thinkChunk = delta.reasoning || delta.reasoning_content;
                   fullThinking += thinkChunk;
                   if (params.onThinkingToken) params.onThinkingToken(thinkChunk);
@@ -1794,6 +1808,7 @@ export class ModelGateway {
                   }
                 }
               } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
+              effectiveSignal.throwIfAborted();
             }
           }
         }
@@ -1847,8 +1862,10 @@ export class ModelGateway {
         promptTokens = data?.usage?.prompt_tokens || 0;
         completionTokens = data?.usage?.completion_tokens || 0;
         totalTokens = data?.usage?.total_tokens || 0;
+        effectiveSignal.throwIfAborted();
         if (params.onToken && content) {
           params.onToken(content);
+          effectiveSignal.throwIfAborted();
         }
       }
     } finally {
@@ -1861,6 +1878,7 @@ export class ModelGateway {
         content += toolXml;
         if (params.onToken) {
           params.onToken(toolXml);
+          effectiveSignal.throwIfAborted();
         }
       }
     }
@@ -1878,7 +1896,7 @@ export class ModelGateway {
     };
 
     if (this.onUsage) {
-      this.onUsage(provider, tokensUsed);
+      this.onUsage(provider, tokensUsed, fingerprintModelKey(apiKey));
     }
 
     return {
@@ -1896,16 +1914,11 @@ export class ModelGateway {
     modelName: string,
     params: ModelInvocationParams,
     startTime: number,
+    apiKey: string | undefined,
+    url: string,
     retryCount: number = 0,
-    explicitApiKey?: string,
-    overrideUrl?: string,
-    attemptedKeys: Set<string> = new Set(explicitApiKey ? [explicitApiKey] : [])
+    attemptedKeys: Set<string> = new Set(apiKey ? [apiKey] : [])
   ): Promise<ModelInvocationResult> {
-    const custom = this.customEndpoints.get('anthropic');
-    const customEndpointKey = !this.apiKeyResolver && custom?.apiKey && custom.apiKey !== 'managed'
-      ? this.decryptKeyIfNeeded(custom.apiKey)
-      : undefined;
-    const apiKey = explicitApiKey || customEndpointKey || this.resolveApiKey('anthropic', params.callerAgentId);
     if (!apiKey) {
       throw new Error('ANTHROPIC_API_KEY is not set in environment or managed credentials.');
     }
@@ -1944,10 +1957,6 @@ export class ModelGateway {
       }
     }
 
-    const url = overrideUrl || (custom?.baseUrl
-      ? (custom.baseUrl.endsWith('/messages') ? custom.baseUrl : `${custom.baseUrl.replace(/\/+$/, '')}/messages`)
-      : 'https://api.anthropic.com/v1/messages');
-
     const stream = !!params.onToken || !!params.onThinkingToken;
     const { signal: effectiveSignal, cleanup } = createEffectiveSignal(
       params.signal,
@@ -1984,7 +1993,7 @@ export class ModelGateway {
     const collectedToolCalls: Array<{ name: string; parameters: any }> = [];
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchModel(url, 'prompt', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1998,26 +2007,19 @@ export class ModelGateway {
       if (res.status === 429) {
         if (this.allKeysResolver && apiKey) {
           if (!attemptedKeys.has(apiKey)) attemptedKeys.add(apiKey);
-          const allKeys = this.allKeysResolver('anthropic', params.callerAgentId);
-          const untriedKeys = allKeys.filter((k) => !attemptedKeys.has(k.key));
-          if (untriedKeys.length > 0) {
-            const next = untriedKeys[0];
+          const next = this.getRetryCredential('anthropic', modelName, url, params.callerAgentId, attemptedKeys);
+          if (next) {
             attemptedKeys.add(next.key);
             console.warn(`[KIN MODEL GATEWAY] 429 rate limit on Anthropic key. Seamlessly rotating to secondary key (${next.keyAlias || next.id}).`);
-            const nextUrl = next.baseUrl
-              ? (next.baseUrl.endsWith('/messages') ? next.baseUrl : `${next.baseUrl.replace(/\/+$/, '')}/messages`)
-              : url;
-            assertEgressAllowed(nextUrl, 'prompt', this.egressConsentResolver, {
-              localOllamaHost: this.ollamaHost,
-            });
+            const nextUrl = next.baseUrl ? this.getHostedEndpoint('anthropic', next.baseUrl, 'inference', modelName) : url;
             cleanup();
             return this.invokeAnthropic(
               modelName,
               params,
               startTime,
-              retryCount,
               this.decryptKeyIfNeeded(next.key) || next.key,
               nextUrl,
+              retryCount,
               attemptedKeys
             );
           }
@@ -2041,7 +2043,7 @@ export class ModelGateway {
             }, backoffMs);
             params.signal?.addEventListener('abort', onAbort, { once: true });
           });
-          return this.invokeAnthropic(modelName, params, startTime, retryCount + 1, apiKey, url, attemptedKeys);
+          return this.invokeAnthropic(modelName, params, startTime, apiKey, url, retryCount + 1, attemptedKeys);
         }
         const rawErrText = await res.text().catch(() => res.statusText);
         const errText = SecretBroker.getInstance().redactSecrets(rawErrText);
@@ -2060,11 +2062,13 @@ export class ModelGateway {
         let buffer = '';
         while (true) {
           const { done, value } = await StreamingInferenceClient.readChunkWithTimeout(reader, 30000);
+          effectiveSignal.throwIfAborted();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
           for (const line of lines) {
+            effectiveSignal.throwIfAborted();
             const trimmed = line.trim();
             if (!trimmed || !trimmed.startsWith('data:')) continue;
             const dataStr = trimmed.slice(5).trim();
@@ -2113,6 +2117,7 @@ export class ModelGateway {
                 if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
               }
             } catch (err) { console.debug("[model_gateway] Suppressed exception in catch block:", err); }
+            effectiveSignal.throwIfAborted();
           }
         }
 
@@ -2149,6 +2154,7 @@ export class ModelGateway {
                 if (parsed.usage.cache_creation_input_tokens) cacheCreationInputTokens = parsed.usage.cache_creation_input_tokens;
               }
             } catch (err) { console.debug("[model_gateway] Suppressed exception in trailing buffer flush:", err); }
+            effectiveSignal.throwIfAborted();
           }
         }
 
@@ -2185,8 +2191,10 @@ export class ModelGateway {
         completionTokens = data?.usage?.output_tokens || 0;
         cacheReadInputTokens = data?.usage?.cache_read_input_tokens || 0;
         cacheCreationInputTokens = data?.usage?.cache_creation_input_tokens || 0;
+        effectiveSignal.throwIfAborted();
         if (params.onToken && content) {
           params.onToken(content);
+          effectiveSignal.throwIfAborted();
         }
       }
     } finally {
@@ -2204,7 +2212,7 @@ export class ModelGateway {
     };
 
     if (this.onUsage) {
-      this.onUsage('anthropic', tokensUsed);
+      this.onUsage('anthropic', tokensUsed, fingerprintModelKey(apiKey));
     }
 
     return {

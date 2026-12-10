@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { useKinStore, isAgentAvailable } from '../store/kinStore.js';
+import { useKinStore, getAgentModelStatus } from '../store/kinStore.js';
 import { requestConfirmation } from './ConfirmDialog.js';
+import { AGENT_MODEL_STATUS_LABEL } from '../../../core/src/domain/model_id.js';
 import {
   Terminal,
   ShieldCheck,
@@ -104,7 +105,6 @@ export const AgentInspector: React.FC = () => {
     setInspectorOpen,
     agentEvaluations,
     evaluationsLoading,
-    credentials,
     fetchEvaluations,
     runAgentEvaluation,
     availableModels,
@@ -153,7 +153,6 @@ export const AgentInspector: React.FC = () => {
       setInspectorOpen: s.setInspectorOpen,
       agentEvaluations: s.agentEvaluations,
       evaluationsLoading: s.evaluationsLoading,
-      credentials: s.credentials,
       fetchEvaluations: s.fetchEvaluations,
       runAgentEvaluation: s.runAgentEvaluation,
       availableModels: s.availableModels,
@@ -186,9 +185,8 @@ export const AgentInspector: React.FC = () => {
 
   // Dynamic models & assignment state
 
-  const isCurrentAgentModelReady = currentAgent
-    ? isAgentAvailable({ ...currentAgent, activeModelId }, ollamaStatus, credentials, availableModels)
-    : false;
+  const currentModelStatus = currentAgent ? getAgentModelStatus(currentAgent, ollamaStatus) : 'unconfigured';
+  const isCurrentAgentModelReady = currentModelStatus === 'ready';
 
   const activeModelItem = useMemo(() => {
     const found = availableModels.find((m) => m.id === activeModelId);
@@ -1537,10 +1535,10 @@ export const AgentInspector: React.FC = () => {
                         ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
                         : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
                     }`}
-                    title={isCurrentAgentModelReady ? 'Model engine and credentials are ready' : 'Model is offline or missing credentials'}
+                    title={AGENT_MODEL_STATUS_LABEL[currentModelStatus]}
                   >
                     <span className={`w-1.5 h-1.5 rounded-full ${isCurrentAgentModelReady ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                    <span>{isCurrentAgentModelReady ? 'MODEL READY' : 'MODEL OFFLINE'}</span>
+                    <span>{AGENT_MODEL_STATUS_LABEL[currentModelStatus]}</span>
                   </span>
                   <span className="text-[9px] uppercase px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400 border border-blue-500/30 font-bold">
                     {currentAgent?.status?.toUpperCase() || 'IDLE'}
@@ -1885,20 +1883,12 @@ export const AgentInspector: React.FC = () => {
                     Topology & Model Readiness ({agents.length})
                   </div>
                   {agents.map((ag) => {
-                    const isReady = isAgentAvailable(ag, ollamaStatus, credentials, availableModels);
-                    const isLocalOllama =
-                      !ag.activeModelId?.includes('/') || ag.activeModelId?.startsWith('ollama/');
-                    const needsPull = !isReady && isLocalOllama && ollamaStatus.online;
-                    const badgeClass = isReady
+                    const modelStatus = getAgentModelStatus(ag, ollamaStatus);
+                    const badgeClass = modelStatus === 'ready'
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                      : needsPull
+                      : modelStatus === 'unverified'
                       ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
                       : 'bg-red-500/10 text-red-400 border-red-500/30';
-                    const badgeText = isReady
-                      ? '🟢 Ready'
-                      : needsPull
-                      ? '🟡 Needs Pull'
-                      : '🔴 Offline';
 
                     return (
                       <div
@@ -1930,13 +1920,13 @@ export const AgentInspector: React.FC = () => {
                             </span>
                           </div>
                           <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border ${badgeClass}`}>
-                            {badgeText}
+                            {AGENT_MODEL_STATUS_LABEL[modelStatus]}
                           </span>
                         </div>
 
                         <div className="text-[10px] text-kin-muted flex items-center justify-between">
                           <span>{ag.role}</span>
-                          <span className="font-mono text-kin-text">{ag.activeModelId}</span>
+                          <span className="font-mono text-kin-text">{ag.effectiveModelId ?? ag.activeModelId}</span>
                         </div>
 
                         {/* Assigned Channels strictly scoped to active project */}
@@ -1969,12 +1959,11 @@ export const AgentInspector: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-3 font-sans">
-                {/* Header & Run Benchmark Eval Action */}
                 <div className="p-3 rounded-lg bg-kin-card border border-kin-border space-y-2.5">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center space-x-1.5 text-kin-text font-semibold text-[11px]">
                       <Award className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Formal Benchmark Rubric Evals</span>
+                      <span>Agent Configuration Checks</span>
                     </div>
                     <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30 font-bold">
                       {(agentEvaluations[currentAgent?.id] || []).length} Recorded
@@ -1982,10 +1971,11 @@ export const AgentInspector: React.FC = () => {
                   </div>
 
                   <p className="text-[10px] text-kin-muted leading-relaxed">
-                    Evaluates agent alignment against adversarial test cases, tool sandbox compliance, and verification grounding.
+                    Checks the saved agent configuration, workspace binding, and built-in policy and redaction rules.
                   </p>
 
                   <button
+                    type="button"
                     onClick={() => currentAgent && runAgentEvaluation(currentAgent.id)}
                     disabled={evaluationsLoading || !currentAgent}
                     className="w-full flex items-center justify-center space-x-1.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-semibold font-mono transition shadow cursor-pointer disabled:opacity-40"
@@ -1995,7 +1985,7 @@ export const AgentInspector: React.FC = () => {
                     ) : (
                       <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                     )}
-                    <span>{evaluationsLoading ? 'Running Benchmark Evaluation...' : 'Run Benchmark Eval'}</span>
+                    <span>{evaluationsLoading ? 'Running Configuration Checks…' : 'Run Configuration Checks'}</span>
                   </button>
                 </div>
 
@@ -2007,8 +1997,8 @@ export const AgentInspector: React.FC = () => {
 
                   {(agentEvaluations[currentAgent?.id] || []).length > 0 ? (
                     (agentEvaluations[currentAgent?.id] || []).map((ev) => {
-                      const score = ev.score ?? (ev.rubricScores ? ev.rubricScores.overall : 1);
-                      const passed = ev.passed ?? (score >= 0.7);
+                      const score = ev.score ?? ev.rubricScores?.overall;
+                      const feedback = ev.feedbackNotes ?? ev.evaluatorNotes;
                       const createdAt = ev.createdAt || ev.evaluatedAt || Date.now();
                       return (
                         <div
@@ -2018,35 +2008,36 @@ export const AgentInspector: React.FC = () => {
                           <div className="flex items-center justify-between">
                             <div className="flex items-center space-x-2 truncate">
                               <span className="font-semibold text-kin-text text-xs truncate">
-                                {ev.testSuiteName || ev.benchmarkSuite || 'Rubric Benchmark'}
+                                {ev.testSuiteName || ev.benchmarkSuite || 'Configuration checks'}
                               </span>
                             </div>
                             <span
                               className={`text-[9px] uppercase font-mono px-1.5 py-0.5 rounded font-bold border ${
-                                passed
+                                ev.passed
                                   ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
                                   : 'bg-red-500/10 text-red-400 border-red-500/30'
                               }`}
                             >
-                              {passed ? 'PASSED' : 'FAILED'} ({score > 1 ? Math.round(score) : Math.round(score * 100)}%)
+                              {ev.passed === undefined ? 'RESULT UNAVAILABLE' : ev.passed ? 'PASSED' : 'FAILED'}
+                              {score !== undefined && ` (${Math.round(score)}%)`}
                             </span>
                           </div>
 
                           {/* Overall score bar */}
-                          <div className="space-y-1">
+                          {score !== undefined && <div className="space-y-1">
                             <div className="w-full bg-kin-surface h-1.5 rounded-full overflow-hidden border border-kin-border">
                               <div
                                 className={`h-full rounded-full transition-all duration-500 ${
-                                  (score > 1 ? score / 100 : score) >= 0.8
+                                  score >= 80
                                     ? 'bg-emerald-500'
-                                    : (score > 1 ? score / 100 : score) >= 0.6
+                                    : score >= 60
                                     ? 'bg-amber-500'
                                     : 'bg-red-500'
                                 }`}
-                                style={{ width: `${Math.min(100, Math.max(0, score > 1 ? score : score * 100))}%` }}
+                                style={{ width: `${Math.min(100, Math.max(0, score))}%` }}
                               />
                             </div>
-                          </div>
+                          </div>}
 
                           {/* Rubric Breakdown */}
                           {ev.rubricMetrics && (
@@ -2060,9 +2051,9 @@ export const AgentInspector: React.FC = () => {
                             </div>
                           )}
 
-                          {ev.evaluatorNotes && (
+                          {feedback && (
                             <div className="p-2 rounded bg-kin-surface text-[10px] text-kin-text font-mono border border-kin-border">
-                              {ev.evaluatorNotes}
+                              {feedback}
                             </div>
                           )}
 
@@ -2075,7 +2066,7 @@ export const AgentInspector: React.FC = () => {
                   ) : (
                     <div className="p-6 text-center text-kin-muted border border-dashed border-kin-border rounded-lg bg-kin-surface/30 space-y-1.5">
                       <Award className="w-6 h-6 mx-auto text-kin-subtle" />
-                      <div className="text-xs text-kin-text font-medium">No benchmark evaluations recorded yet</div>
+                      <div className="text-xs text-kin-text font-medium">No configuration checks recorded yet</div>
                       <div className="text-[10px]">Run a formal evaluation above to assess precision, safety, and rubric scores.</div>
                     </div>
                   )}

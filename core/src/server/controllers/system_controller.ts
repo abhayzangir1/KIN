@@ -1,16 +1,23 @@
 import * as http from 'node:http';
 import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import * as childProcess from 'node:child_process';
+import { pipeline } from 'node:stream/promises';
 import { OAuthHandler } from '../../api/oauth_handler.js';
+import { DesktopCaptureError } from '../../computer/desktop_controller.js';
 import { CredentialScanner } from '../../security/credential_scanner.js';
 import { ToolGateway } from '../../execution/tool_gateway.js';
+import { OllamaConfigurationError } from '../../execution/model_gateway.js';
+import { assertEgressAllowed, EgressBlockedError } from '../../security/egress_policy.js';
 import { Sentinel } from '../../security/sentinel.js';
 import { EventLedger } from '../../security/event_ledger.js';
 import { OCCConflictError } from '../../domain/memory_repository.js';
+import { credentialMonthStart, getCredentialQuota } from '../../domain/credential_quota.js';
 import { SecretVault } from '../../security/secret_vault.js';
 import { HardwareProfiler } from '../../evaluation/hardware_profiler.js';
+import { maxRestoreBytes, RestoreUploadError, stageRestoreSnapshot } from '../../storage/database_backup.js';
 import { BaseController } from './base_controller.js';
 
 export class SystemController extends BaseController {
@@ -46,6 +53,25 @@ export class SystemController extends BaseController {
   }>();
 
   private credentialMutationSeq = new Map<string, number>();
+  private startingGitHubDeviceFlow = false;
+  private githubDeviceFlow?: {
+    id: string;
+    code: string;
+    clientId?: string;
+    expiresAt: number;
+    nextPollAt: number;
+    interval: number;
+    polling: boolean;
+  };
+
+  private sendScheduleCancellationConflict(res: http.ServerResponse, id: string): boolean {
+    const schedule = this.scheduler.getSchedule(id);
+    if (!schedule) return this.sendJson(res, 404, { error: "Schedule not found." });
+    const error = schedule.dispatchInProgress
+      ? 'The schedule is already dispatching.'
+      : `A schedule with status '${schedule.status}' cannot be cancelled.`;
+    return this.sendJson(res, 409, { error });
+  }
 
   private bumpCredentialMutationSeq(credId: string): number {
     const next = (this.credentialMutationSeq.get(credId) ?? 0) + 1;
@@ -55,6 +81,7 @@ export class SystemController extends BaseController {
 
   public clearSensitiveCaches(): void {
     this.scannedHostCredCache.clear();
+    this.githubDeviceFlow = undefined;
   }
 
   private static isMaskedApiKey(rawKey?: string): boolean {
@@ -152,6 +179,7 @@ export class SystemController extends BaseController {
     credId?: string,
     expectedSeq?: number
   ): void {
+    if (provider === 'mcp') return;
     const discoveryPromise = (async () => {
       try {
         if (this.db.closed || this.isStopping) return;
@@ -302,21 +330,9 @@ export class SystemController extends BaseController {
         const modelMap = new Map<string, any>();
         
         // 1. Ollama models
-        if (ollamaInfo.online && ollamaInfo.models) {
-          for (const m of ollamaInfo.models) {
-            if (!m.toLowerCase().includes('embed')) {
-              modelMap.set(`ollama/${m}`, {
-                id: `ollama/${m}`,
-                name: `Ollama ${m}`,
-                provider: 'ollama',
-                contextWindow: 32768,
-                isFree: true,
-                isInstalled: true,
-                configured: true,
-                validated: true,
-              });
-            }
-          }
+        if (ollamaInfo.online) {
+          const installed = await this.modelGateway.describeOllamaModels(ollamaInfo.models.map(name => ({ name })));
+          for (const model of installed) modelMap.set(model.id, { ...model, isInstalled: true });
         }
         
         const standardProvidersList = [
@@ -358,15 +374,15 @@ export class SystemController extends BaseController {
 
         // 2. Stored / discovered provider models
         for (const sm of storedModels) {
-          const isCustom = sm.provider_id === 'custom' || !standardProviderSet.has(sm.provider_id);
-          const provReadiness = isCustom
-            ? { configured: true, validated: true }
-            : (providerReadiness[sm.provider_id] || { configured: false, validated: false });
+          if (sm.provider_id === 'ollama' || sm.id.startsWith('ollama/')) continue;
+          const isCustom = sm.provider_id === 'custom' || !standardProviderSet.has(sm.provider_id)
+            || Boolean(this.modelGateway.getCustomEndpoint(sm.provider_id));
+          const provReadiness = providerReadiness[sm.provider_id] || { configured: false, validated: false };
           const isProvConfigured = Boolean(provReadiness.configured);
           const isProvValidated = Boolean(provReadiness.validated);
-          const isConfigured = sm.is_active !== 0 && (isCustom || isProvConfigured);
-          const isValidated = sm.is_active !== 0 && (isCustom || isProvValidated);
-          if (omitUnconfigured && (!isConfigured || !isValidated)) {
+          const isConfigured = sm.is_active !== 0 && isProvConfigured;
+          const isValidated = sm.is_active !== 0 && !isCustom && isProvValidated;
+          if (omitUnconfigured && (!isConfigured || (!isCustom && !isValidated))) {
             continue;
           }
           const isReasoning = Boolean(
@@ -402,7 +418,7 @@ export class SystemController extends BaseController {
           ...allProvidersToCheck,
         ]);
         for (const provName of candidateProviders) {
-          if (provName === 'ollama' || provName === 'custom') continue;
+          if (provName === 'ollama' || provName === 'custom' || this.modelGateway.getCustomEndpoint(provName)) continue;
           const provReadiness = providerReadiness[provName] || await this.modelGateway.checkProviderReadiness(provName);
           if (provReadiness && provReadiness.validated) {
             const providerModels = await this.modelGateway.fetchProviderModels(provName, undefined, { omitUnconfigured });
@@ -428,12 +444,15 @@ export class SystemController extends BaseController {
           }
         }
 
-        if (providerReadiness['custom']?.validated) {
+        if (customEndpoints.length > 0) {
           const customModels = await this.modelGateway.fetchProviderModels('custom', undefined, { omitUnconfigured });
           for (const cm of customModels) {
-            if (!modelMap.has(cm.id)) {
-              modelMap.set(cm.id, cm);
-            }
+            const registered = modelMap.get(cm.id);
+            if (!registered) modelMap.set(cm.id, cm);
+            else if (cm.validated) modelMap.set(cm.id, { ...registered, validated: true });
+          }
+          for (const name of [...customEndpoints, 'custom']) {
+            providerReadiness[name] = this.modelGateway.getProviderReadiness(name);
           }
         }
 
@@ -462,7 +481,7 @@ export class SystemController extends BaseController {
 
         let modelsList = Array.from(modelMap.values());
         if (omitUnconfigured) {
-          modelsList = modelsList.filter((m) => m.configured !== false && m.validated !== false);
+          modelsList = modelsList.filter((m) => m.configured !== false && (m.isCustom || m.validated !== false));
         }
         if (freeOnly) {
           modelsList = modelsList.filter((m) => Boolean(m.isFree));
@@ -506,8 +525,8 @@ export class SystemController extends BaseController {
           return this.sendJson(res, 400, { error: 'provider is required' });
         }
         const normProvider = String(body.provider).trim().toLowerCase();
-        const existingProv = this.db.queryOne<any>(
-          'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
+        const existingProv = this.db.queryOne<{ id: string; api_key_ref: string | null }>(
+          'SELECT id, api_key_ref FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
           normProvider
         );
         const effectiveProviderId = existingProv?.id || normProvider;
@@ -525,13 +544,6 @@ export class SystemController extends BaseController {
             }
           } catch (urlErr) {
             return this.sendJson(res, 400, { error: 'Invalid baseUrl URL format' });
-          }
-          this.modelGateway.registerCustomProvider(effectiveProviderId, body.baseUrl, undefined);
-          if (effectiveProviderId !== normProvider) {
-            this.modelGateway.registerCustomProvider(normProvider, body.baseUrl, undefined);
-          }
-          if (body.keyAlias && body.keyAlias.trim() && body.keyAlias.trim().toLowerCase() !== normProvider) {
-            this.modelGateway.registerCustomProvider(body.keyAlias.trim(), body.baseUrl, undefined);
           }
         }
         const discovered = await this.modelGateway.fetchProviderModels(normProvider, effectiveApiKey, body.baseUrl ? { baseUrl: body.baseUrl } : undefined);
@@ -562,6 +574,13 @@ export class SystemController extends BaseController {
             );
           }
         } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
+
+        if (body.baseUrl) {
+          const credentialMode = effectiveApiKey || existingProv?.api_key_ref === 'managed' ? 'managed' : undefined;
+          const alias = body.keyAlias?.trim().toLowerCase();
+          const names = new Set(alias ? [effectiveProviderId, normProvider, alias] : [effectiveProviderId, normProvider]);
+          for (const name of names) this.modelGateway.registerCustomProvider(name, body.baseUrl, credentialMode);
+        }
 
         for (const m of discovered) {
           try {
@@ -635,79 +654,6 @@ export class SystemController extends BaseController {
           }
         }
         const verification = await this.modelGateway.verifyProviderConnection(normProvider, effectiveApiKey, body.baseUrl);
-        if (verification.working && verification.models.length > 0) {
-          const now = Date.now();
-          if (!existingProv) {
-            const pType = SystemController.VALID_PROVIDER_TYPES.has(normProvider)
-              ? normProvider
-              : (body.baseUrl ? 'openai_compatible' : 'custom');
-            try {
-              this.db.execute(
-                `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-                 VALUES (?, ?, ?, ?, ?, 1, ?)`,
-                effectiveProviderId,
-                effectiveProviderId,
-                pType,
-                body.baseUrl || null,
-                effectiveApiKey ? 'managed' : null,
-                now
-              );
-            } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-          }
-          for (const m of verification.models) {
-            try {
-              const rawModelProv = m.provider ? String(m.provider).trim().toLowerCase() : normProvider;
-              let modelProviderId = effectiveProviderId;
-              if (rawModelProv && rawModelProv !== normProvider) {
-                const existingModelProv = this.db.queryOne<any>(
-                  'SELECT id FROM providers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))',
-                  rawModelProv
-                );
-                modelProviderId = existingModelProv?.id || rawModelProv;
-                if (!existingModelProv) {
-                  this.db.execute(
-                    `INSERT OR IGNORE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
-                     VALUES (?, ?, ?, ?, ?, 1, ?)`,
-                    modelProviderId,
-                    modelProviderId,
-                    'openai_compatible',
-                    body.baseUrl || null,
-                    effectiveApiKey ? 'managed' : null,
-                    now
-                  );
-                }
-              }
-              this.db.execute(
-                `INSERT OR REPLACE INTO models (id, provider_id, name, context_window, max_output_tokens, supports_tools, supports_vision, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                m.id,
-                modelProviderId,
-                m.name || m.id,
-                m.contextWindow || 128000,
-                m.maxOutputTokens || 4096,
-                m.supportsTools ? 1 : 0,
-                m.supportsVision ? 1 : 0,
-                now
-              );
-            } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-          }
-          this.broadcastEvent('models:updated', { provider: effectiveProviderId, count: verification.models.length });
-        } else if (!verification.working) {
-          try {
-            const remainingActive = this.db.queryOne<any>(
-              'SELECT COUNT(*) as count FROM managed_credentials WHERE LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND is_active = 1',
-              normProvider
-            );
-            if (!remainingActive || remainingActive.count === 0) {
-              this.db.execute('DELETE FROM models WHERE LOWER(TRIM(provider_id)) = LOWER(TRIM(?))', normProvider);
-              this.modelGateway.invalidateProvider(normProvider);
-              if (effectiveProviderId !== normProvider) {
-                this.modelGateway.invalidateProvider(effectiveProviderId);
-              }
-              this.broadcastEvent('models:updated', { provider: effectiveProviderId, count: 0 });
-            }
-          } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
-        }
         return this.sendJson(res, 200, {
           success: verification.working,
           working: verification.working,
@@ -826,11 +772,13 @@ export class SystemController extends BaseController {
         if (body.baseUrl) {
           this.syncModelGatewayProviders();
           const endpointName = detectedProvider === 'custom' ? (slashIdx !== -1 ? trimmed.substring(slashIdx + 1) : modelName) : effectiveProviderId;
-          this.modelGateway.registerCustomProvider(endpointName, body.baseUrl, undefined);
-          this.modelGateway.registerCustomProvider('custom', body.baseUrl, undefined);
-          this.modelGateway.registerCustomProvider(effectiveProviderId, body.baseUrl, undefined);
+          const registeredEndpoint = this.modelGateway.getCustomEndpoint(effectiveProviderId);
+          const credentialMode = registeredEndpoint?.requiresCredential ? 'managed' : registeredEndpoint?.apiKey;
+          this.modelGateway.registerCustomProvider(endpointName, body.baseUrl, credentialMode);
+          this.modelGateway.registerCustomProvider('custom', body.baseUrl, credentialMode);
+          this.modelGateway.registerCustomProvider(effectiveProviderId, body.baseUrl, credentialMode);
           if (effectiveProviderId !== detectedProvider) {
-            this.modelGateway.registerCustomProvider(detectedProvider, body.baseUrl, undefined);
+            this.modelGateway.registerCustomProvider(detectedProvider, body.baseUrl, credentialMode);
           }
         }
         const customModel = {
@@ -839,8 +787,8 @@ export class SystemController extends BaseController {
           provider: effectiveProviderId,
           contextWindow: body.contextWindow || 128000,
           isCustom: true,
-          configured: true,
-          validated: true,
+          configured: Boolean(this.modelGateway.getCustomEndpoint(effectiveProviderId) || this.modelGateway.resolveApiKey(effectiveProviderId, 'system')),
+          validated: false,
         };
         this.broadcastEvent('models:updated', { customModel });
         return this.sendJson(res, 201, { success: true, model: customModel });
@@ -922,69 +870,29 @@ export class SystemController extends BaseController {
           });
         }
 
-        const configuredEnv = (process.env.OLLAMA_HOST || process.env.OLLAMA_BASE_URL || '').trim();
-        const rawBase = configuredEnv || 'http://127.0.0.1:11434';
-        const withScheme = /^https?:\/\//i.test(rawBase) ? rawBase : `http://${rawBase}`;
-
-        let parsedBase: URL;
         try {
-          parsedBase = new URL(withScheme);
-        } catch {
-          return this.sendJson(res, 400, { ok: false, error: 'Invalid Ollama base URL configuration.' });
-        }
-
-        if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
-          return this.sendJson(res, 400, { ok: false, error: 'Invalid Ollama base URL protocol.' });
-        }
-
-        const hostLower = parsedBase.hostname.toLowerCase();
-        const isLoopback =
-          hostLower === '127.0.0.1' ||
-          hostLower === 'localhost' ||
-          hostLower === '::1' ||
-          hostLower === '[::1]' ||
-          hostLower.startsWith('127.');
-        if (ToolGateway.isMetadataService(hostLower) || (!isLoopback && !configuredEnv)) {
-          return this.sendJson(res, 400, { ok: false, error: 'SSRF_BLOCKED: Disallowed Ollama host.' });
-        }
-
-        const ollamaBase = parsedBase.origin;
-        try {
-          const upstreamRes = await fetch(`${ollamaBase}/api/pull`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: pullModel, stream: false }),
-            signal: AbortSignal.timeout(300_000),
-          });
-
-          if (!upstreamRes.ok) {
-            const errText = await upstreamRes.text().catch(() => '');
-            return this.sendJson(res, 502, {
-              ok: false,
-              model: pullModel,
-              error: errText || `Ollama pull failed with HTTP ${upstreamRes.status}`,
-            });
-          }
-
-          const data: any = await upstreamRes.json().catch(() => ({}));
-          if (data && typeof data.error === 'string' && data.error) {
-            return this.sendJson(res, 502, {
-              ok: false,
-              model: pullModel,
-              error: data.error,
-            });
-          }
-
+          const status = await this.modelGateway.pullOllamaModel(pullModel);
           const ollamaInfo = await this.getLocalOllamaModels();
           this.broadcastEvent('ollama:status', { success: ollamaInfo.online, ...ollamaInfo });
 
           return this.sendJson(res, 200, {
             ok: true,
             model: pullModel,
-            status: typeof data?.status === 'string' ? data.status : 'success',
+            status,
             models: ollamaInfo.models,
           });
         } catch (err: any) {
+          if (err instanceof EgressBlockedError) {
+            return this.sendJson(res, 403, {
+              ok: false,
+              model: pullModel,
+              code: err.code,
+              error: 'Model pulls download files from a registry. Enable external network access under Settings → Cloud Egress Consent and try again.',
+            });
+          }
+          if (err instanceof OllamaConfigurationError) {
+            return this.sendJson(res, 400, { ok: false, model: pullModel, error: err.message });
+          }
           const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
           return this.sendJson(res, isTimeout ? 504 : 502, {
             ok: false,
@@ -1154,7 +1062,7 @@ export class SystemController extends BaseController {
       const scheduleDeleteMatch = pathname.match(/^\/api\/schedules\/([^/]+)$/);
       if (req.method === 'DELETE' && scheduleDeleteMatch) {
         const scheduleId = scheduleDeleteMatch[1];
-        this.scheduler.cancelSchedule(scheduleId);
+        if (!this.scheduler.cancelSchedule(scheduleId)) return this.sendScheduleCancellationConflict(res, scheduleId);
         this.broadcastEvent('schedule:cancelled', { scheduleId });
         return this.sendJson(res, 200, { ok: true, scheduleId });
       }
@@ -1168,7 +1076,6 @@ export class SystemController extends BaseController {
           if (!triggered) {
             return this.sendJson(res, 404, { error: `Schedule '${scheduleId}' not found` });
           }
-          this.broadcastEvent('schedule:fired', triggered);
           return this.sendJson(res, 200, { success: true, schedule: triggered });
         } catch (err: any) {
           return this.sendJson(res, 400, { error: err.message });
@@ -1184,7 +1091,6 @@ export class SystemController extends BaseController {
           if (!retried) {
             return this.sendJson(res, 404, { error: `Schedule '${scheduleId}' not found` });
           }
-          this.broadcastEvent('schedule:fired', retried);
           return this.sendJson(res, 200, { success: true, schedule: retried });
         } catch (err: any) {
           return this.sendJson(res, 400, { error: err.message });
@@ -1712,8 +1618,23 @@ export class SystemController extends BaseController {
           return this.sendJson(res, 428, { error: 'Precondition Required: Action requires operator approval', approvalId, reason: decision.reason, requiresApproval: true });
         }
         if (!decision.allowed) return this.sendJson(res, 403, { error: decision.reason });
-        const result = await this.desktopController.captureScreen(body);
-        return this.sendJson(res, 200, result);
+        if (res.destroyed) return true;
+        res.setHeader('Cache-Control', 'no-store');
+        const cancellation = new AbortController();
+        const abort = () => cancellation.abort();
+        res.once('close', abort);
+        try {
+          const result = await this.desktopController.captureScreen(body ?? {}, cancellation.signal);
+          return res.destroyed ? true : this.sendJson(res, 200, result);
+        } catch (err) {
+          if (res.destroyed) return true;
+          if (err instanceof DesktopCaptureError) {
+            return this.sendJson(res, 503, { error: err.message });
+          }
+          throw err;
+        } finally {
+          res.off('close', abort);
+        }
       }
 
       // 42. POST /api/system/desktop/interact — Mouse and keyboard interaction
@@ -1985,7 +1906,7 @@ export class SystemController extends BaseController {
       const routineDeleteMatch = pathname.match(/^\/api\/routines\/([^/]+)$/);
       if (req.method === 'DELETE' && routineDeleteMatch) {
         const routineId = routineDeleteMatch[1];
-        this.scheduler.cancelSchedule(routineId);
+        if (!this.scheduler.cancelSchedule(routineId)) return this.sendScheduleCancellationConflict(res, routineId);
         this.broadcastEvent('routine:cancelled', { routineId });
         this.broadcastEvent('schedule:cancelled', { scheduleId: routineId });
         return this.sendJson(res, 200, { success: true, routineId });
@@ -2212,18 +2133,17 @@ export class SystemController extends BaseController {
           if (!triggered) {
             return this.sendJson(res, 404, { error: `Automation schedule '${scheduleId}' not found.` });
           }
-          this.broadcastEvent('schedule:fired', triggered);
           return this.sendJson(res, 200, { success: true, scheduleId, schedule: triggered, message: 'Automation triggered immediately.' });
         } catch (err: any) {
           return this.sendJson(res, 400, { error: err.message });
         }
       }
 
-      // 61. DELETE /api/automations/:id or /api/schedules/:id — Cancel automation / schedule
-      const cancelMatch = pathname.match(/^\/api\/(?:automations|schedules)\/([^/]+)$/);
+      // 61. DELETE /api/automations/:id — Cancel automation
+      const cancelMatch = pathname.match(/^\/api\/automations\/([^/]+)$/);
       if (req.method === 'DELETE' && cancelMatch) {
         const scheduleId = cancelMatch[1];
-        this.scheduler.cancelSchedule(scheduleId);
+        if (!this.scheduler.cancelSchedule(scheduleId)) return this.sendScheduleCancellationConflict(res, scheduleId);
         this.broadcastEvent('schedule:cancelled', { scheduleId });
         return this.sendJson(res, 200, { success: true, scheduleId, message: 'Automation cancelled.' });
       }
@@ -2321,14 +2241,16 @@ export class SystemController extends BaseController {
       // 69. GET /api/settings/credentials — List managed credentials (BYOK)
       if (req.method === 'GET' && pathname === '/api/settings/credentials') {
         const rows = this.db.query<any>(
-          'SELECT id, provider, key_alias, secret_hash, masked_key, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, is_active, created_at, updated_at FROM managed_credentials ORDER BY created_at DESC'
+          'SELECT id, provider, key_alias, masked_key, base_url, scoped_grants_json, max_spend_tokens, current_spend_tokens, usage_month_start, is_active, created_at, updated_at FROM managed_credentials ORDER BY created_at DESC'
         );
+        const monthStart = credentialMonthStart();
         const credentials = rows.map((r) => {
           let scopedAgentIds: string[] = [];
           try {
             if (r.scoped_grants_json) scopedAgentIds = JSON.parse(r.scoped_grants_json);
           } catch (err) { console.debug("[system_controller] Suppressed exception in catch block:", err); }
           const maskedKey = r.masked_key || '****...****';
+          const { usedTokens, exhausted } = getCredentialQuota(r, monthStart);
           return {
             id: r.id,
             provider: r.provider,
@@ -2339,10 +2261,10 @@ export class SystemController extends BaseController {
             endpointUrl: r.base_url || undefined,
             monthlyQuotaTokens: r.max_spend_tokens,
             maxSpendTokens: r.max_spend_tokens,
-            usedTokens: r.current_spend_tokens,
-            currentSpendTokens: r.current_spend_tokens,
+            usedTokens,
+            currentSpendTokens: usedTokens,
             quotaResetDay: 1,
-            status: r.is_active ? 'active' : 'revoked',
+            status: !r.is_active ? 'revoked' : exhausted ? 'quota_exhausted' : 'active',
             scopedAgentIds,
             scopedGrants: scopedAgentIds,
             createdAt: r.created_at,
@@ -2358,6 +2280,7 @@ export class SystemController extends BaseController {
         const provider = typeof body.provider === 'string'
           ? body.provider.trim().toLowerCase()
           : String(body.provider ?? '').trim().toLowerCase();
+        if (provider === 'mcp-oauth') return this.sendJson(res, 400, { error: 'Use the connector sign-in to create an MCP OAuth credential.' });
         const keyName = body.keyName || body.keyAlias || body.key;
         let apiKey = body.apiKey || body.secret || body.value;
         const rawBaseUrl = body.baseUrl ?? body.endpointUrl ?? body.base_url;
@@ -2497,6 +2420,9 @@ export class SystemController extends BaseController {
         const prevProvider = String(existing.provider || '').trim().toLowerCase();
         const rawProvider = body.provider ? String(body.provider).trim().toLowerCase() : '';
         const provider = rawProvider || prevProvider;
+        if (provider === 'mcp-oauth' || prevProvider === 'mcp-oauth') {
+          return this.sendJson(res, 400, { error: 'Use the connector sign-in to replace an MCP OAuth credential.' });
+        }
         const keyName = body.keyName || body.keyAlias || body.key || existing.key_alias;
         const hasExplicitBaseUrl =
           body.baseUrl !== undefined || body.endpointUrl !== undefined || body.base_url !== undefined;
@@ -2608,6 +2534,7 @@ export class SystemController extends BaseController {
         }
         this.syncModelGatewayProviders();
 
+        const { usedTokens, exhausted } = getCredentialQuota({ ...existing, max_spend_tokens: monthlyQuotaTokens });
         const updatedCred = {
           id: credId,
           provider,
@@ -2618,10 +2545,10 @@ export class SystemController extends BaseController {
           endpointUrl: baseUrl || undefined,
           monthlyQuotaTokens,
           maxSpendTokens: monthlyQuotaTokens,
-          usedTokens: existing.current_spend_tokens || 0,
-          currentSpendTokens: existing.current_spend_tokens || 0,
+          usedTokens,
+          currentSpendTokens: usedTokens,
           quotaResetDay: 1,
-          status: existing.is_active ? 'active' : 'revoked',
+          status: !existing.is_active ? 'revoked' : exhausted ? 'quota_exhausted' : 'active',
           scopedAgentIds,
           scopedGrants: scopedAgentIds,
           createdAt: existing.created_at,
@@ -2763,101 +2690,185 @@ export class SystemController extends BaseController {
             sanitized[key] = body[key];
           }
         }
-        this.server.egressConsent = {
+        const nextConsent = {
           ...this.server.egressConsent,
           ...sanitized,
         };
         try {
           const now = Date.now();
-          const existing = this.db.queryOne<{ id: string }>(
-            "SELECT id FROM memories WHERE scope = 'global' AND scope_id = 'system' AND key = 'egress_consent'"
+          this.db.execute(
+            `INSERT INTO memories (id, scope, scope_id, type, key, value_json, created_at, updated_at)
+             VALUES (?, 'global', 'system', 'preference', 'egress_consent', ?, ?, ?)
+             ON CONFLICT(scope, scope_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+            `mem-egress-${crypto.randomUUID()}`,
+            JSON.stringify(nextConsent),
+            now,
+            now,
           );
-          if (existing) {
-            this.db.execute(
-              "UPDATE memories SET value_json = ?, updated_at = ? WHERE scope = 'global' AND scope_id = 'system' AND key = 'egress_consent'",
-              JSON.stringify(this.server.egressConsent),
-              now
-            );
-          } else {
-            this.db.execute(
-              "INSERT INTO memories (id, scope, scope_id, type, key, value_json, created_at, updated_at) VALUES (?, 'global', 'system', 'preference', 'egress_consent', ?, ?, ?)",
-              `mem-egress-${now}`,
-              JSON.stringify(this.server.egressConsent),
-              now,
-              now
-            );
-          }
         } catch (e) {
           console.warn('[system_controller] Failed persisting egress consent:', e);
+          const revoking = sanitized.masterEgressEnabled === false;
+          if (revoking) {
+            // Honor revocation in this process even when the disk is unwritable.
+            this.server.egressConsent = { ...this.server.egressConsent, masterEgressEnabled: false };
+            this.modelGateway.clearReadinessCache();
+            this.broadcastEvent('settings:egress_updated', { consent: this.server.egressConsent });
+          }
+          return this.sendJson(res, 500, {
+            success: false,
+            error: revoking
+              ? 'Cloud egress is disabled for this session. KIN could not save the revocation. Select Revoke All to retry before restarting KIN.'
+              : 'KIN could not save the cloud egress policy.',
+            consent: this.server.egressConsent,
+          });
         }
+        this.server.egressConsent = nextConsent;
+        this.modelGateway.clearReadinessCache();
         this.broadcastEvent('settings:egress_updated', { consent: this.server.egressConsent });
         return this.sendJson(res, 200, { success: true, consent: this.server.egressConsent });
       }
 
       // 71d-2. POST /api/oauth/github/device & /api/oauth/github/device/poll — GitHub Device Flow (RFC 8628)
       if (req.method === 'POST' && pathname === '/api/oauth/github/device') {
-        const body = await this.parseJsonBody<{ clientId?: string; scope?: string }>(req).catch(() => ({} as any));
+        const body = await this.parseJsonBody<{ clientId?: string; scope?: string }>(req);
+        if ((body?.clientId !== undefined && typeof body.clientId !== 'string') ||
+            (body?.scope !== undefined && typeof body.scope !== 'string')) {
+          return this.sendJson(res, 400, { success: false, error: 'clientId and scope must be strings.' });
+        }
+        if (this.startingGitHubDeviceFlow) {
+          return this.sendJson(res, 409, { success: false, error: 'GitHub sign-in is already starting.' });
+        }
+        const clientId = body?.clientId || process.env.KIN_GITHUB_CLIENT_ID;
+        if (!clientId) {
+          return this.sendJson(res, 400, { success: false, error: 'Set KIN_GITHUB_CLIENT_ID to start GitHub device sign-in.' });
+        }
+        this.startingGitHubDeviceFlow = true;
         try {
-          const data = await OAuthHandler.startGitHubDeviceFlow(body?.clientId, body?.scope, {
+          const data = await OAuthHandler.startGitHubDeviceFlow(clientId, body?.scope, {
             egressConsentResolver: () => this.server.egressConsent,
           });
-          return this.sendJson(res, 200, { success: true, ...data });
-        } catch (err: any) {
-          return this.sendJson(res, 400, { success: false, error: err?.message || String(err) });
+          if (this.isStopping) {
+            return this.sendJson(res, 503, { success: false, error: 'KIN is shutting down.' });
+          }
+          assertEgressAllowed('https://github.com/login/device/code', 'oauth', this.server.egressConsent);
+          const now = Date.now();
+          this.githubDeviceFlow = {
+            id: crypto.randomUUID(), code: data.device_code, clientId, interval: data.interval,
+            nextPollAt: now + data.interval * 1000, expiresAt: now + data.expires_in * 1000, polling: false,
+          };
+          res.setHeader('Cache-Control', 'no-store');
+          return this.sendJson(res, 200, {
+            success: true, sessionId: this.githubDeviceFlow.id, user_code: data.user_code,
+            verification_uri: data.verification_uri, expires_in: data.expires_in,
+          });
+        } catch (err) {
+          return this.sendJson(res, err instanceof EgressBlockedError ? 403 : 400, {
+            success: false, error: err instanceof EgressBlockedError ? err.message : 'GitHub sign-in could not start. Check that Device Flow is enabled for this client.',
+          });
+        } finally {
+          this.startingGitHubDeviceFlow = false;
         }
       }
-      if (req.method === 'POST' && pathname === '/api/oauth/github/device/poll') {
-        const body = await this.parseJsonBody<{ deviceCode: string; clientId?: string }>(req).catch(() => ({} as any));
-        if (!body?.deviceCode) {
-          return this.sendJson(res, 400, { success: false, error: 'deviceCode is required' });
+      if (req.method === 'POST' && (pathname === '/api/oauth/github/device/poll' || pathname === '/api/oauth/github/device/cancel')) {
+        const body = await this.parseJsonBody<{ sessionId: string }>(req);
+        const session = this.githubDeviceFlow;
+        if (!session || session.id !== body?.sessionId) {
+          return this.sendJson(res, 404, { success: false, error: 'GitHub sign-in is no longer active.' });
         }
+        if (pathname.endsWith('/cancel')) {
+          this.githubDeviceFlow = undefined;
+          return this.sendJson(res, 200, { success: true });
+        }
+        const now = Date.now();
+        if (now >= session.expiresAt) {
+          this.githubDeviceFlow = undefined;
+          return this.sendJson(res, 410, { success: false, error: 'GitHub sign-in expired. Start a new sign-in.' });
+        }
+        if (session.polling || now < session.nextPollAt) {
+          return this.sendJson(res, 429, {
+            success: false, error: 'Wait before checking GitHub again.',
+            retryAfter: Math.max(1, Math.ceil((session.nextPollAt - now) / 1000)),
+          });
+        }
+        session.polling = true;
+        session.nextPollAt = now + session.interval * 1000;
         try {
-          const data = await OAuthHandler.pollGitHubDeviceToken(body.deviceCode, body.clientId, {
+          const data = await OAuthHandler.pollGitHubDeviceToken(session.code, session.clientId, {
             egressConsentResolver: () => this.server.egressConsent,
           });
-          if (data?.access_token && this.db) {
-            const { CredentialScanner } = await import('../../security/credential_scanner.js');
+          if (this.isStopping || this.githubDeviceFlow !== session) {
+            return this.sendJson(res, 404, { success: false, error: 'GitHub sign-in is no longer active.' });
+          }
+          if (Date.now() >= session.expiresAt) {
+            this.githubDeviceFlow = undefined;
+            return this.sendJson(res, 410, { success: false, error: 'GitHub sign-in expired. Start a new sign-in.' });
+          }
+          assertEgressAllowed('https://github.com/login/oauth/access_token', 'oauth', this.server.egressConsent);
+          if (typeof data?.access_token === 'string' && data.access_token.trim() && !data.error) {
+            this.githubDeviceFlow = undefined;
             const imported = CredentialScanner.importCredential(this.db, {
               provider: 'github',
-              keyAlias: 'github-device-oauth',
+              keyAlias: `github-device-oauth-${session.id}`,
               token: data.access_token,
             });
-            if (!imported?.success) {
-              return this.sendJson(res, 500, { success: false, error: imported?.error || 'Failed to store GitHub credential' });
+            if (!imported.success) {
+              return this.sendJson(res, 500, { success: false, error: 'Failed to store GitHub credential. Start a new sign-in.' });
             }
+            this.broadcastEvent('credentials:updated', { id: imported.id, provider: 'github' });
+            return this.sendJson(res, 200, { success: true, status: 'authorized', credentialId: imported.id });
           }
-          return this.sendJson(res, 200, { success: !data?.error, ...data });
-        } catch (err: any) {
-          return this.sendJson(res, 400, { success: false, error: err?.message || String(err) });
+          if (data?.error === 'slow_down') {
+            const providerInterval = data.interval ?? 0;
+            session.interval = Math.max(session.interval + 5, Number.isSafeInteger(providerInterval) ? providerInterval : 0);
+            session.nextPollAt = Date.now() + session.interval * 1000;
+          }
+          if (data?.error === 'authorization_pending' || data?.error === 'slow_down') {
+            return this.sendJson(res, 200, {
+              success: true, status: 'pending',
+              retryAfter: Math.max(1, Math.ceil((session.nextPollAt - Date.now()) / 1000)),
+            });
+          }
+          this.githubDeviceFlow = undefined;
+          const expired = data?.error === 'expired_token' || data?.error === 'token_expired';
+          return this.sendJson(res, expired ? 410 : 400, {
+            success: false, error: expired ? 'GitHub sign-in expired. Start a new sign-in.' : 'GitHub did not authorize this sign-in. Start a new sign-in.',
+          });
+        } catch (err) {
+          return this.sendJson(res, err instanceof EgressBlockedError ? 403 : 502, {
+            success: false, error: err instanceof EgressBlockedError ? err.message : 'Unable to check GitHub sign-in. Try again.',
+          });
+        } finally {
+          session.polling = false;
         }
       }
 
-      // 71d-3. POST /api/oauth/mcp/discover — RFC 9728/8414/8707 + CIMD OAuth 2.1 metadata discovery
+      // 71d-3. POST /api/oauth/mcp/discover — protected resource and authorization server metadata
       if (req.method === 'POST' && pathname === '/api/oauth/mcp/discover') {
-        const body = await this.parseJsonBody<{ resourceUrl: string; clientIdMetadataUrl?: string; scope?: string }>(req).catch(() => ({} as any));
-        if (!body?.resourceUrl) {
+        const body = await this.parseJsonBody<{ resourceUrl?: unknown; clientIdMetadataUrl?: unknown; scope?: unknown }>(req).catch(() => undefined);
+        if (typeof body?.resourceUrl !== 'string' || !body.resourceUrl.trim()) {
           return this.sendJson(res, 400, { success: false, error: 'resourceUrl is required' });
+        }
+        if (body.clientIdMetadataUrl !== undefined || body.scope !== undefined) {
+          return this.sendJson(res, 501, {
+            success: false, code: 'MCP_OAUTH_SIGN_IN_UNAVAILABLE',
+            error: 'This endpoint discovers metadata. Start sign-in from a saved connector.',
+          });
         }
         try {
           const meta = await OAuthHandler.discoverOAuthMetadata(body.resourceUrl, {
             egressConsentResolver: () => this.server.egressConsent,
           });
-          const auth = meta.authorizationEndpoint && body.clientIdMetadataUrl
-            ? OAuthHandler.buildMcpOAuth21AuthUrl({
-                authorizationEndpoint: meta.authorizationEndpoint,
-                clientIdMetadataUrl: body.clientIdMetadataUrl,
-                redirectUri: `http://127.0.0.1:${this.port || 54321}/api/oauth/callback`,
-                resource: body.resourceUrl,
-                scope: body.scope,
-              })
-            : undefined;
-          return this.sendJson(res, 200, { success: true, metadata: meta, ...(auth ? { auth } : {}) });
-        } catch (err: any) {
-          return this.sendJson(res, 400, { success: false, error: err?.message || String(err) });
+          return this.sendJson(res, 200, { success: true, metadata: meta });
+        } catch (error) {
+          const blocked = error instanceof EgressBlockedError;
+          return this.sendJson(res, blocked ? 403 : 400, {
+            success: false, error: error instanceof Error ? error.message : String(error),
+            ...(blocked ? { code: error.code } : {}),
+          });
         }
       }
 
-      // 71d. POST /api/oauth/authorize/:provider — Initiate 1-click OAuth flow
+      // 71d. POST /api/oauth/authorize/:provider — Initiate provider authorization
       const oauthAuthMatch = pathname.match(/^\/api\/oauth\/authorize\/([^/]+)$/);
       if (req.method === 'POST' && oauthAuthMatch) {
         const provider = oauthAuthMatch[1].toLowerCase() as 'github' | 'google' | 'slack';
@@ -2865,10 +2876,17 @@ export class SystemController extends BaseController {
           return this.sendJson(res, 400, { error: `Unsupported OAuth provider: ${provider}` });
         }
         try {
-          const authData = OAuthHandler.startAuthFlow(provider, this.port || 54321);
+          const body = await this.parseJsonBody<{ openInSystemBrowser?: boolean }>(req).catch(() => undefined);
+          const authData = OAuthHandler.startAuthFlow(
+            provider, this.db, this.port, () => this.server.egressConsent, body?.openInSystemBrowser === true,
+          );
+          res.setHeader('Cache-Control', 'no-store');
           return this.sendJson(res, 200, { success: true, ...authData });
         } catch (err: any) {
-          return this.sendJson(res, 400, { success: false, error: err.message || String(err) });
+          return this.sendJson(res, err instanceof EgressBlockedError ? 403 : 400, {
+            success: false, error: err.message || String(err),
+            ...(err instanceof EgressBlockedError ? { code: err.code } : {}),
+          });
         }
       }
 
@@ -2939,119 +2957,65 @@ export class SystemController extends BaseController {
         }
       }
 
-      // GET /api/system/backup — Consistent online SQLite snapshot via VACUUM INTO (streamed to avoid heap OOM)
+      // GET /api/system/backup — Download a standalone SQLite snapshot.
       if (req.method === 'GET' && pathname === '/api/system/backup') {
-        const osMod = await import('node:os');
-        const tmpBackup = path.join(osMod.tmpdir(), `kin-backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
-        const cleanupTmp = () => { try { if (fs.existsSync(tmpBackup)) fs.unlinkSync(tmpBackup); } catch {} };
+        let scratch: string | undefined;
         try {
-          const escaped = tmpBackup.replace(/'/g, "''");
-          this.db.exec(`VACUUM INTO '${escaped}';`);
-          const stat = fs.statSync(tmpBackup);
+          scratch = fs.mkdtempSync(path.join(tmpdir(), 'kin-backup-'));
+          const snapshot = path.join(scratch, 'snapshot.sqlite');
+          this.db.execute('VACUUM INTO ?', snapshot);
+          if (process.platform !== 'win32') fs.chmodSync(snapshot, 0o600);
+          const stat = fs.statSync(snapshot);
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Disposition': `attachment; filename="kin-backup-${new Date().toISOString().slice(0, 10)}.sqlite"`,
             'Content-Length': String(stat.size),
             'X-Content-Type-Options': 'nosniff',
           });
-          await new Promise<void>((resolve, reject) => {
-            const stream = fs.createReadStream(tmpBackup);
-            stream.on('error', (err) => { cleanupTmp(); reject(err); });
-            stream.on('close', () => { cleanupTmp(); resolve(); });
-            stream.pipe(res);
-          });
+          await pipeline(fs.createReadStream(snapshot), res);
           return true;
-        } catch (err: any) {
-          cleanupTmp();
-          if (!res.headersSent) {
-            return this.sendJson(res, 500, { error: err?.message || 'Database backup failed' });
+        } catch {
+          if (!res.headersSent && !res.destroyed) return this.sendJson(res, 500, { error: 'Database backup failed' });
+          return true;
+        } finally {
+          if (scratch) {
+            try {
+              fs.rmSync(path.join(scratch, 'snapshot.sqlite'), { force: true });
+              fs.rmdirSync(scratch);
+            } catch (err) {
+              console.warn('[backup] Could not remove temporary snapshot:', err);
+            }
           }
-          return true;
         }
       }
 
-      // POST /api/system/restore — Streamed SQLite snapshot validation (schema + integrity) and staging
+      // POST /api/system/restore — Validate and stage a snapshot for restart.
       if (req.method === 'POST' && pathname === '/api/system/restore') {
-        const hasIntentHeader = Boolean(req.headers['x-kin-restore'] || req.headers['x-kin-auth'] || req.headers['authorization']);
-        if (!hasIntentHeader) {
+        if (!(req.headers['x-kin-restore'] || req.headers['x-kin-auth'] || req.headers.authorization)) {
           return this.sendJson(res, 403, { error: 'Forbidden: Missing x-kin-restore or auth header for database restore' });
         }
-        const osMod = await import('node:os');
-        const stagingPath = path.join(osMod.tmpdir(), `kin-restore-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
-        const cleanupStaging = () => { try { if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath); } catch {} };
+        const dbPath = this.db.databasePath;
+        if (dbPath === ':memory:') {
+          return this.sendJson(res, 400, { error: 'Cannot restore over an in-memory database' });
+        }
         try {
-          let totalBytes = 0;
-          const maxBytes = 256 * 1024 * 1024;
-          const headerChunks: Buffer[] = [];
-          let headerLen = 0;
-          const ws = fs.createWriteStream(stagingPath);
-          try {
-            for await (const chunk of req) {
-              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              totalBytes += b.length;
-              if (totalBytes > maxBytes) {
-                ws.destroy();
-                cleanupStaging();
-                return this.sendJson(res, 413, { error: 'Backup file exceeds 256MB limit' });
-              }
-              if (headerLen < 16) {
-                headerChunks.push(b);
-                headerLen += b.length;
-              }
-              if (!ws.write(b)) {
-                await new Promise<void>((r) => ws.once('drain', r));
-              }
-            }
-            await new Promise<void>((resolve, reject) => {
-              ws.end(() => resolve());
-              ws.on('error', reject);
-            });
-          } catch (streamErr) {
-            ws.destroy();
-            cleanupStaging();
-            throw streamErr;
+          if (Number(req.headers['content-length']) > maxRestoreBytes) {
+            throw new RestoreUploadError('Backup file exceeds 256MB limit', 413);
           }
-          const headerBuf = Buffer.concat(headerChunks);
-          if (totalBytes < 100 || headerBuf.subarray(0, 16).toString('utf8') !== 'SQLite format 3\0') {
-            cleanupStaging();
-            return this.sendJson(res, 400, { error: 'Invalid SQLite database file header' });
+          await stageRestoreSnapshot(dbPath, req.iterator({ destroyOnReturn: false }));
+          return this.sendJson(res, 200, {
+            success: true,
+            pendingRestorePath: dbPath + '.pending_restore',
+            message: 'Verified SQLite backup staged. Restart KIN to complete restore.',
+          });
+        } catch (err) {
+          if (res.destroyed) return true;
+          if (err instanceof RestoreUploadError) {
+            if (err.status === 413) res.setHeader('Connection', 'close');
+            return this.sendJson(res, err.status, { error: err.message });
           }
-          try {
-            const { KinDatabase } = await import('../../storage/db.js');
-            const verifyDb = new KinDatabase({ dbPath: stagingPath });
-            const check = verifyDb.queryOne<{ integrity_check: string }>('PRAGMA integrity_check(5);');
-            const tables = verifyDb.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table';").map((t) => t.name);
-            verifyDb.close();
-            if (check?.integrity_check !== 'ok') {
-              cleanupStaging();
-              return this.sendJson(res, 400, { error: `SQLite integrity check failed: ${check?.integrity_check || 'unknown'}` });
-            }
-            for (const reqTable of ['workspaces', 'projects', 'agent_runs']) {
-              if (!tables.includes(reqTable)) {
-                cleanupStaging();
-                return this.sendJson(res, 400, { error: `Incompatible SQLite database: missing required KIN table '${reqTable}'` });
-              }
-            }
-            const dbPath = (this.db as any).dbPath || (this.db as any).getDbPath?.();
-            if (!dbPath || dbPath === ':memory:') {
-              cleanupStaging();
-              return this.sendJson(res, 400, { error: 'Cannot restore over an in-memory database' });
-            }
-            const pendingRestorePath = `${dbPath}.pending_restore`;
-            fs.copyFileSync(stagingPath, pendingRestorePath);
-            cleanupStaging();
-            return this.sendJson(res, 200, {
-              success: true,
-              pendingRestorePath,
-              message: 'Verified SQLite backup staged. Restart KIN to complete restore.',
-            });
-          } catch (innerErr: any) {
-            cleanupStaging();
-            return this.sendJson(res, 400, { error: innerErr?.message || 'Backup verification failed' });
-          }
-        } catch (err: any) {
-          cleanupStaging();
-          return this.sendJson(res, 500, { error: err?.message || 'Database restore failed' });
+          console.error('[restore] Could not stage SQLite backup:', err);
+          return this.sendJson(res, 500, { error: 'Could not stage the database backup' });
         }
       }
 
