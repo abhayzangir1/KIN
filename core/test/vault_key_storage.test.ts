@@ -44,6 +44,15 @@ describe('Account-protected vault key persistence', () => {
     const reopened = new SecretVault({ keyFilePath: file });
     expect(reopened.decrypt(token)).toBe('credential fixture');
     expect(fs.readFileSync(file, 'utf8')).toBe(stored);
+    if (process.platform === 'win32') {
+      const wrapped = `${stored.slice(0, 32)}\r\n${stored.slice(32)}`;
+      fs.writeFileSync(file, wrapped);
+      expect(new SecretVault({ keyFilePath: file }).decrypt(token)).toBe('credential fixture');
+      const damaged = `${stored}\r\n!`;
+      fs.writeFileSync(file, damaged);
+      expect(() => new SecretVault({ keyFilePath: file })).toThrow('Windows could not unlock the vault key');
+      expect(fs.readFileSync(file, 'utf8')).toBe(damaged);
+    }
   });
 
   it('preserves existing AES credentials and ledger signatures through legacy-key migration', () => {

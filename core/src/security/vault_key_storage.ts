@@ -6,18 +6,13 @@ import * as path from 'node:path';
 const dpapiPrefix = 'kin-dpapi:v1:';
 const maxFileBytes = 128 * 1024;
 
-function windowsPowerShell(script: string, input: unknown): string {
+function windowsPowerShell(script: string, input: string): string {
   const windows = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  const source = `
-    [Console]::Error.WriteLine('KIN_DPAPI_STAGE=input')
-    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
-    ${script}
-  `;
   return execFileSync(
     path.join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')],
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
     {
-      input: `${Buffer.from(JSON.stringify(input), 'utf8').toString('base64')}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+      input: `${input}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, timeout: 10_000, maxBuffer: maxFileBytes * 2,
     }
   ).trim();
@@ -25,13 +20,15 @@ function windowsPowerShell(script: string, input: unknown): string {
 
 function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
   try {
+    const record = data.replace(/[\t\n\r ]/g, '');
     const output = windowsPowerShell(`
       $ErrorActionPreference = 'Stop'
-      $ProgressPreference = 'SilentlyContinue'
       try {
+        [Console]::Error.WriteLine('KIN_DPAPI_STAGE=input')
+        $payload = [Convert]::FromBase64String([Console]::In.ReadLine())
         [Console]::Error.WriteLine('KIN_DPAPI_STAGE=assembly')
-        Add-Type -AssemblyName System.Security
-        $payload = [Convert]::FromBase64String(($json | ConvertFrom-Json).data)
+        # Load the Windows PowerShell framework assembly without autoloading modules.
+        [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
         $purpose = [Text.Encoding]::UTF8.GetBytes('KIN/vault-key/v1')
         $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
         [Console]::Error.WriteLine('KIN_DPAPI_STAGE=protection')
@@ -42,7 +39,7 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
         [Console]::Error.WriteLine(('KIN_DPAPI_HRESULT={0:X8}' -f $_.Exception.GetBaseException().HResult))
         exit 1
       }
-    `, { data });
+    `, record);
     if (!output || Buffer.from(output, 'base64').toString('base64') !== output) throw new Error();
     return output;
   } catch (error) {
@@ -123,33 +120,44 @@ export function publishVaultKeyFile(file: string, record: string, expected?: Buf
     }
     if (process.platform === 'win32') {
       const identity = createHash('sha256').update(path.resolve(file).toLowerCase()).digest('hex');
+      const request = [
+        identity,
+        Buffer.from(file, 'utf8').toString('base64'),
+        Buffer.from(temporary, 'utf8').toString('base64'),
+        expected?.toString('base64') ?? '-',
+      ].join('|');
       const result = windowsPowerShell(`
         $ErrorActionPreference = 'Stop'
-        $request = $json | ConvertFrom-Json
-        $mutex = [Threading.Mutex]::new($false, 'Global\\KIN-vault-key-' + $request.identity)
+        $fields = [Console]::In.ReadLine().Split('|')
+        $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($fields[1]))
+        $temporary = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($fields[2]))
+        $expected = $fields[3]
+        $mutex = [Threading.Mutex]::new($false, 'Global\\KIN-vault-key-' + $fields[0])
         $held = $false
         try {
           try { $held = $mutex.WaitOne(4000) } catch [Threading.AbandonedMutexException] { $held = $true }
           if (-not $held) { throw 'Vault key update timed out.' }
-          $entry = Get-Item -LiteralPath $request.file -Force -ErrorAction SilentlyContinue
-          if ($null -ne $entry -and ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+          $attributes = $null
+          try { $attributes = [IO.File]::GetAttributes($file) }
+          catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {}
+          if ($null -ne $attributes -and ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))) {
             throw 'Vault key destination is not a regular file.'
           }
-          if ($null -eq $request.expected) {
-            if ($null -ne $entry) { [Console]::Write('changed'); return }
-            [IO.File]::Move($request.temporary, $request.file)
+          if ($expected -ceq '-') {
+            if ($null -ne $attributes) { [Console]::Write('changed'); return }
+            [IO.File]::Move($temporary, $file)
           } else {
-            if ($null -eq $entry -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($request.file)) -cne $request.expected) {
+            if ($null -eq $attributes -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -cne $expected) {
               [Console]::Write('changed'); return
             }
-            [IO.File]::Replace($request.temporary, $request.file, [NullString]::Value)
+            [IO.File]::Replace($temporary, $file, [NullString]::Value)
           }
           [Console]::Write('saved')
         } finally {
           if ($held) { $mutex.ReleaseMutex() }
           $mutex.Dispose()
         }
-      `, { identity, file: path.resolve(file), temporary: path.resolve(temporary), expected: expected?.toString('base64') ?? null });
+      `, request);
       if (result === 'saved') return true;
       if (result === 'changed') return false;
       throw new Error();
