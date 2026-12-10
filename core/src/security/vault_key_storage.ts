@@ -8,7 +8,11 @@ const maxFileBytes = 128 * 1024;
 
 function windowsPowerShell(script: string, input: unknown): string {
   const windows = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  const source = `$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))\n${script}`;
+  const source = `
+    [Console]::Error.WriteLine('KIN_DPAPI_STAGE=input')
+    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
+    ${script}
+  `;
   return execFileSync(
     path.join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')],
@@ -25,11 +29,14 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
       $ErrorActionPreference = 'Stop'
       $ProgressPreference = 'SilentlyContinue'
       try {
+        [Console]::Error.WriteLine('KIN_DPAPI_STAGE=assembly')
         Add-Type -AssemblyName System.Security
         $payload = [Convert]::FromBase64String(($json | ConvertFrom-Json).data)
         $purpose = [Text.Encoding]::UTF8.GetBytes('KIN/vault-key/v1')
         $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+        [Console]::Error.WriteLine('KIN_DPAPI_STAGE=protection')
         $result = [Security.Cryptography.ProtectedData]::${operation}($payload, $purpose, $scope)
+        [Console]::Error.WriteLine('KIN_DPAPI_STAGE=output')
         [Console]::Write([Convert]::ToBase64String($result))
       } catch {
         [Console]::Error.WriteLine(('KIN_DPAPI_HRESULT={0:X8}' -f $_.Exception.GetBaseException().HResult))
@@ -40,10 +47,14 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
     return output;
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string | Buffer };
-    // Report only a numeric status or a known spawn error. Process output may contain key material.
-    const hresult = /^KIN_DPAPI_HRESULT=([0-9A-F]{8})\s*$/m.exec(failure.stderr?.toString() ?? '')?.[1];
+    // Extract only allowlisted markers. Raw process output may contain key material.
+    const stderr = failure.stderr?.toString() ?? '';
+    const hresult = /^KIN_DPAPI_HRESULT=([0-9A-F]{8})\s*$/m.exec(stderr)?.[1];
+    const phase = Array.from(stderr.matchAll(/^KIN_DPAPI_STAGE=(input|assembly|protection|output)\s*$/gm)).at(-1)?.[1];
     const diagnostic = hresult ? ` DPAPI status: 0x${hresult}.`
-      : /^(ETIMEDOUT|ENOENT|EACCES)$/.test(failure.code ?? '') ? ` PowerShell process error: ${failure.code}.` : '';
+      : /^(ETIMEDOUT|ENOENT|EACCES)$/.test(failure.code ?? '')
+        ? ` PowerShell process error: ${failure.code}.${phase ? ` Last helper phase: ${phase}.` : ''}`
+        : '';
     const message = operation === 'Unprotect'
       ? 'Windows could not unlock the vault key. Start KIN with the Windows account that protected it.'
       : 'Windows could not protect the vault key. The existing key file was preserved.';
