@@ -659,9 +659,14 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
   it('POST /api/projects/:id/git/review triggers AI code review of changed files', async () => {
     const tracked = path.join(testProjectDir, 'README.md');
     const original = fs.readFileSync(tracked);
-    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockResolvedValue({
-      provider: 'ollama', modelId: 'ollama/fixture', durationMs: 1,
-      content: 'NEEDS CHANGES', tokensUsed: { promptTokens: 10, completionTokens: 2, totalTokens: 12 },
+    const originalInvoke = server.modelGateway.invoke.bind(server.modelGateway);
+    const isReview = (content?: string) => content?.includes('Review the following git diff for file `README.md`');
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async params => {
+      if (!isReview(params.messages[0]?.content)) return originalInvoke(params);
+      return {
+        provider: 'ollama', modelId: 'ollama/fixture', durationMs: 1,
+        content: 'NEEDS CHANGES', tokensUsed: { promptTokens: 10, completionTokens: 2, totalTokens: 12 },
+      };
     });
     try {
       fs.unlinkSync(tracked);
@@ -672,10 +677,11 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
       });
       expect(reviewRes.status).toBe(200);
       expect(await reviewRes.json()).toMatchObject({ review: 'NEEDS CHANGES', verdict: 'CHANGES_REQUESTED' });
-      expect(invoke).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      const reviewCalls = invoke.mock.calls.filter(([params]) => isReview(params.messages[0]?.content));
+      expect(reviewCalls).toEqual([[expect.objectContaining({
         disableFallback: true,
         messages: [expect.objectContaining({ content: expect.stringContaining('deleted file mode') })],
-      }));
+      })]]);
     } finally {
       invoke.mockRestore();
       fs.writeFileSync(tracked, original);

@@ -5,6 +5,7 @@
 // ============================================================================
 
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -447,54 +448,87 @@ export class WorktreeManager {
     return path.join(resolved, '.kin-redo-stack.json');
   }
 
-  public async undoLastTurn(worktreeDir: string): Promise<{ success: boolean; previousSha?: string; currentSha?: string; error?: string }> {
-    const cwd = path.resolve(worktreeDir);
-    if (!(await this.checkIsGitRepo(cwd))) {
-      return { success: false, error: 'Workspace is not a git repository or worktree.' };
-    }
+  private readRedoStack(redoPath: string, currentSha: string): string[] {
     try {
-      const currentSha = await WorktreeManager.getHeadSha(cwd);
-      if (!currentSha) return { success: false, error: 'Unable to resolve HEAD commit.' };
-      const { stdout: parentOut } = await execFileAsync('git', ['rev-parse', 'HEAD~1'], { cwd });
-      const parentSha = parentOut.trim();
-      if (!parentSha) return { success: false, error: 'No parent commit available to undo.' };
-
-      const redoPath = this.getRedoStackPath(cwd);
-      let stack: string[] = [];
-      try {
-        if (fs.existsSync(redoPath)) stack = JSON.parse(fs.readFileSync(redoPath, 'utf-8'));
-      } catch { stack = []; }
-      stack.push(currentSha);
-      try { fs.writeFileSync(redoPath, JSON.stringify(stack.slice(-20)), 'utf-8'); } catch {}
-
-      await execFileAsync('git', ['reset', '--hard', parentSha], { cwd });
-      return { success: true, previousSha: currentSha, currentSha: parentSha };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Git undo failed' };
+      const stack: unknown = JSON.parse(fs.readFileSync(redoPath, 'utf-8'));
+      if (!Array.isArray(stack) || !stack.every(sha => typeof sha === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha))) {
+        throw new Error('KIN redo history contains an invalid commit ID.');
+      }
+      while (stack.at(-1) === currentSha) stack.pop();
+      return stack;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
   }
 
+  private writeRedoStack(redoPath: string, stack: string[]): void {
+    const temporary = `${redoPath}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(stack), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temporary, redoPath);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+
+  private async assertHistoryMoveAllowed(cwd: string, expectedHead: string): Promise<void> {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '--untracked-files=no'], { cwd });
+    if (stdout.trim()) throw new Error('Commit or stash staged and unstaged changes before changing turn history.');
+    if (await WorktreeManager.getHeadSha(cwd) !== expectedHead) throw new Error('HEAD changed before the history move. Retry from the current commit.');
+  }
+
+  public async undoLastTurn(worktreeDir: string): Promise<{ success: boolean; previousSha?: string; currentSha?: string; error?: string }> {
+    return WorktreeManager.mergeMutex.runExclusive(async () => {
+      const cwd = path.resolve(worktreeDir);
+      if (!(await this.checkIsGitRepo(cwd))) {
+        return { success: false, error: 'Workspace is not a git repository or worktree.' };
+      }
+      try {
+        const currentSha = await WorktreeManager.getHeadSha(cwd);
+        if (!currentSha) return { success: false, error: 'Unable to resolve HEAD commit.' };
+        await this.assertHistoryMoveAllowed(cwd, currentSha);
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', `${currentSha}^`], { cwd });
+        const parentSha = stdout.trim();
+        const redoPath = this.getRedoStackPath(cwd);
+        const stack = this.readRedoStack(redoPath, currentSha);
+        this.writeRedoStack(redoPath, [...stack, currentSha].slice(-20));
+        try {
+          await execFileAsync('git', ['reset', '--keep', parentSha], { cwd });
+        } catch (error) {
+          this.writeRedoStack(redoPath, stack);
+          throw error;
+        }
+        return { success: true, previousSha: currentSha, currentSha: parentSha };
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Git undo failed' };
+      }
+    });
+  }
+
   public async redoLastTurn(worktreeDir: string): Promise<{ success: boolean; currentSha?: string; error?: string }> {
-    const cwd = path.resolve(worktreeDir);
-    if (!(await this.checkIsGitRepo(cwd))) {
-      return { success: false, error: 'Workspace is not a git repository or worktree.' };
-    }
-    const redoPath = this.getRedoStackPath(cwd);
-    let stack: string[] = [];
-    try {
-      if (fs.existsSync(redoPath)) stack = JSON.parse(fs.readFileSync(redoPath, 'utf-8'));
-    } catch { stack = []; }
-    const targetSha = stack.pop();
-    if (!targetSha) {
-      return { success: false, error: 'Nothing to redo.' };
-    }
-    try {
-      await execFileAsync('git', ['reset', '--hard', targetSha], { cwd });
-      try { fs.writeFileSync(redoPath, JSON.stringify(stack), 'utf-8'); } catch {}
-      return { success: true, currentSha: targetSha };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Git redo failed' };
-    }
+    return WorktreeManager.mergeMutex.runExclusive(async () => {
+      const cwd = path.resolve(worktreeDir);
+      if (!(await this.checkIsGitRepo(cwd))) {
+        return { success: false, error: 'Workspace is not a git repository or worktree.' };
+      }
+      try {
+        const currentSha = await WorktreeManager.getHeadSha(cwd);
+        if (!currentSha) return { success: false, error: 'Unable to resolve HEAD commit.' };
+        const redoPath = this.getRedoStackPath(cwd);
+        const stack = this.readRedoStack(redoPath, currentSha);
+        const targetSha = stack.at(-1);
+        if (!targetSha) return { success: false, error: 'Nothing to redo.' };
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', `${targetSha}^`], { cwd });
+        if (stdout.trim() !== currentSha) throw new Error('Redo no longer follows the current commit. The saved commit was left available.');
+        await this.assertHistoryMoveAllowed(cwd, currentSha);
+        await execFileAsync('git', ['reset', '--keep', targetSha], { cwd });
+        this.writeRedoStack(redoPath, stack.slice(0, -1));
+        return { success: true, currentSha: targetSha };
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Git redo failed' };
+      }
+    });
   }
 
   public async forkWorktree(worktreeDir: string, branchSlug?: string): Promise<{ success: boolean; branch?: string; worktreePath?: string; baseSha?: string; error?: string }> {

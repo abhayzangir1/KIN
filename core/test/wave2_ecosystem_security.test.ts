@@ -216,10 +216,25 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     const sha2 = await WorktreeManager.getHeadSha(repoDir);
 
     const wm = new WorktreeManager(repoDir);
+    const file = path.join(repoDir, 'a.txt');
+    fs.writeFileSync(file, 'operator edit');
+    expect(await wm.undoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('Commit or stash') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(sha2);
+    expect(fs.readFileSync(file, 'utf8')).toBe('operator edit');
+    fs.writeFileSync(file, 'v2');
+
     const undoRes = await wm.undoLastTurn(repoDir);
     expect(undoRes.success).toBe(true);
     expect(undoRes.currentSha).toBe(sha1);
     expect(fs.readFileSync(path.join(repoDir, 'a.txt'), 'utf-8')).toBe('v1');
+
+    fs.writeFileSync(file, 'staged operator edit');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+    expect(await wm.redoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('Commit or stash') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(sha1);
+    expect(execFileSync('git', ['show', ':a.txt'], { cwd: repoDir, encoding: 'utf8' })).toBe('staged operator edit');
+    fs.writeFileSync(file, 'v1');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
 
     const redoRes = await wm.redoLastTurn(repoDir);
     expect(redoRes.success).toBe(true);
@@ -231,6 +246,15 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     expect(forkRes.branch).toBe('fork/exp-branch');
     expect(fs.existsSync(forkRes.worktreePath!)).toBe(true);
     await wm.removeWorktree(forkRes.worktreePath!);
+
+    expect(await wm.undoLastTurn(repoDir)).toMatchObject({ success: true, currentSha: sha1 });
+    fs.writeFileSync(file, 'new project history');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'operator choice'], { cwd: repoDir });
+    const operatorHead = await WorktreeManager.getHeadSha(repoDir);
+    expect(await wm.redoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('no longer follows') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(operatorHead);
+    expect(fs.readFileSync(file, 'utf8')).toBe('new project history');
   });
 
   it('runQuickJSWorker executes isolated JS with zero Node globals and supports callTool PTC', async () => {

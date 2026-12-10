@@ -246,7 +246,7 @@ Controls or queries the persistent headless/headed browser instance. Running `/b
 ---
 
 ### 11b. Worktree & UI Commands (`/undo`, `/redo`, `/fork`, `/mcp`, `/connectors`, `/clear`, `/skill:<slug>`)
-- `/undo` / `/redo` — Reverts or restores the project git worktree commit.
+- `/undo` moves the project Git worktree to the previous commit. `/redo` restores the saved next commit when it still follows the current commit. Commit or stash staged and unstaged changes before using either command.
 - `/fork [branch-slug]` — Creates an isolated forked git worktree branch.
 - `/mcp` / `/mcp reload` (alias `refresh`) / `/mcp inspect <toolName>` (alias `tool`) — Lists live MCP tools and server status, reloads MCP connectors, or inspects a specific MCP tool schema.
 - `/connectors` — Opens the MCP Connectors modal in the UI.

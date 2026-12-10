@@ -252,38 +252,42 @@ describe('Message Queuing & Mid-Execution Steering Convergence', () => {
     });
 
     it('deduplicates identical steer directives sent in rapid succession within 2000ms', async () => {
+      let monotonicNow = performance.now();
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => monotonicNow);
       (server as any).activeAgentExecutions.set('agent-boss', {
         agentId: 'agent-boss',
         channelId: defaultChannelId,
         startedAt: Date.now(),
       });
 
+      const events = vi.spyOn(server, 'broadcastEvent');
       try {
         const directiveText = '@Boss rapid double click test directive';
-
-        // Fire two rapid consecutive requests concurrently
-        const [res1, res2] = await Promise.all([
-          fetch(`http://127.0.0.1:${port}/api/channels/${defaultChannelId}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: directiveText, isSteer: true }),
-          }),
-          fetch(`http://127.0.0.1:${port}/api/channels/${defaultChannelId}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: directiveText, isSteer: true }),
-          }),
-        ]);
-
-        expect(res1.status).toBe(201);
-        expect(res2.status).toBe(201);
-
-        const steersWithDirective = ((server as any).pendingSteers as any[]).filter(
-          (s) => s.directive === directiveText
+        const postSteer = () => fetch(`http://127.0.0.1:${port}/api/channels/${defaultChannelId}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: directiveText, isSteer: true }),
+        });
+        const received = () => events.mock.calls.filter(([name, data]) =>
+          name === 'steer:received' && data.directive === directiveText
         );
-        // Must be exactly 1 entry in pendingSteers, not 2
-        expect(steersWithDirective.length).toBe(1);
+
+        const responses = await Promise.all([postSteer(), postSteer()]);
+        expect(responses.map(response => response.status)).toEqual([201, 201]);
+        expect(received()).toHaveLength(1);
+
+        // A running agent may consume the accepted directive before the browser retries.
+        (server as any).pendingSteers = (server as any).pendingSteers.filter((s: any) => s.directive !== directiveText);
+        monotonicNow += 1999;
+        expect((await postSteer()).status).toBe(201);
+        expect(received()).toHaveLength(1);
+
+        monotonicNow += 1;
+        expect((await postSteer()).status).toBe(201);
+        expect(received()).toHaveLength(2);
       } finally {
+        events.mockRestore();
+        clock.mockRestore();
         (server as any).activeAgentExecutions.delete('agent-boss');
       }
     });

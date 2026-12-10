@@ -12,6 +12,7 @@ import { BaseController } from './base_controller.js';
 
 export class ChannelController extends BaseController {
   private activeBtwAbortControllers: Set<AbortController> = new Set();
+  private readonly recentSteers = new Map<string, number>();
 
   public clearActiveControllers(): void {
     for (const ctrl of Array.from(this.activeBtwAbortControllers)) {
@@ -20,6 +21,19 @@ export class ChannelController extends BaseController {
       } catch {}
     }
     this.activeBtwAbortControllers.clear();
+    this.recentSteers.clear();
+  }
+
+  private acceptSteer(channelId: string, directive: string): boolean {
+    const now = performance.now();
+    for (const [key, expiresAt] of this.recentSteers) {
+      if (expiresAt > now) break;
+      this.recentSteers.delete(key);
+    }
+    const key = JSON.stringify([channelId, directive]);
+    if (this.recentSteers.has(key)) return false;
+    this.recentSteers.set(key, now + 2000);
+    return true;
   }
 
   private resolveUploadedAttachmentPath(projectId: string, rawFilename: string): string | null {
@@ -772,13 +786,7 @@ export class ChannelController extends BaseController {
 
           const trimmedDirective = body.content.trim();
           const now = Date.now();
-          const isDuplicate = this.pendingSteers.some((s) =>
-            s.channelId === channelId &&
-            s.directive === trimmedDirective &&
-            (now - s.timestamp) < 2000
-          );
-
-          if (!isDuplicate) {
+          if (this.acceptSteer(channelId, trimmedDirective)) {
             this.pendingSteers.push({
               id: `steer-${now}-${Math.random().toString(36).slice(2, 6)}`,
               channelId,
@@ -801,28 +809,24 @@ export class ChannelController extends BaseController {
                 }
               }
             }
-          }
 
-          // Dynamically update active tasks in project DAG for this channel and target agent
-          try {
-            const activeTasks = this.taskRepo.listTasksByProject(channel.projectId || this.activeProjectId).filter((t) => t.status === 'running');
-            for (const t of activeTasks) {
-              if (t.assignedAgentId && !activeAgentIds.includes(t.assignedAgentId)) continue;
-              if (targetAgentId && t.assignedAgentId && t.assignedAgentId !== targetAgentId) continue;
-              const updatedDesc = `${t.description}\n[STEER DIRECTIVE]: ${body.content.trim()}`;
-              this.db.execute('UPDATE tasks SET description = ?, updated_at = ? WHERE id = ?', updatedDesc, Date.now(), t.id);
-              this.broadcastEvent('task:updated', { taskId: t.id, status: 'running', description: updatedDesc });
+            // Dynamically update active tasks in project DAG for this channel and target agent
+            try {
+              const activeTasks = this.taskRepo.listTasksByProject(channel.projectId || this.activeProjectId).filter((t) => t.status === 'running');
+              for (const t of activeTasks) {
+                if (t.assignedAgentId && !activeAgentIds.includes(t.assignedAgentId)) continue;
+                if (targetAgentId && t.assignedAgentId && t.assignedAgentId !== targetAgentId) continue;
+                const updatedDesc = `${t.description}\n[STEER DIRECTIVE]: ${trimmedDirective}`;
+                this.db.execute('UPDATE tasks SET description = ?, updated_at = ? WHERE id = ?', updatedDesc, now, t.id);
+                this.broadcastEvent('task:updated', { taskId: t.id, status: 'running', description: updatedDesc });
+              }
+            } catch (err: unknown) {
+              const message = err instanceof Error ? err.message : String(err);
+              console.warn('[KIN CORE] Steer directive update failed:', message);
             }
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.warn('[KIN CORE] Steer directive update failed:', message);
-          }
 
-          this.broadcastEvent('steer:received', {
-            channelId,
-            directive: body.content.trim(),
-            timestamp: Date.now(),
-          });
+            this.broadcastEvent('steer:received', { channelId, directive: trimmedDirective, timestamp: now });
+          }
         }
 
         const formattedUserMsg = {
