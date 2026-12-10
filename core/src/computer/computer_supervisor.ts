@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import { totalmem, freemem } from 'node:os';
 import puppeteer, { Browser, BrowserContext, Page } from 'puppeteer-core';
 import { BrowserController, WebStepResult } from '../browser/browser_controller.js';
+import { closeOwnedBrowser } from '../browser/close_browser.js';
 import { SecretVault } from '../security/secret_vault.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 
@@ -591,7 +592,7 @@ export class ComputerSupervisor {
 
     if (this.masterBrowser) {
       try {
-        await this.masterBrowser.close();
+        await closeOwnedBrowser(this.masterBrowser);
       } catch (err) { console.debug("[computer_supervisor] Suppressed exception in catch block:", err); }
       this.masterBrowser = null;
     }

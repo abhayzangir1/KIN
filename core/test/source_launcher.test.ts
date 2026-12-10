@@ -53,7 +53,11 @@ Server.prototype.listen = function(port, ...options) {
   const env = {
     PATH: windows ? [profile, process.env.PATH].filter(Boolean).join(path.delimiter) : process.env.PATH,
     KIN_TEST_NODE_EXE: process.execPath, SystemRoot: process.env.SystemRoot,
-    TEMP: profile, TMP: profile, HOME: profile, USERPROFILE: profile, APPDATA: profile, LOCALAPPDATA: profile,
+    TEMP: profile, TMP: profile, HOME: profile,
+    // DPAPI uses the real account profile. KIN state is isolated by the explicit data directory.
+    USERPROFILE: windows ? process.env.USERPROFILE : profile,
+    APPDATA: windows ? process.env.APPDATA : profile,
+    LOCALAPPDATA: windows ? process.env.LOCALAPPDATA : profile,
     KIN_DATA_DIR: profile, KIN_DEFAULT_REPO_PATH: profile, KIN_PORT: '0', KIN_HEADLESS: 'true',
     KIN_ISOLATE_OLLAMA: 'true', KIN_ISOLATE_GLOBAL_MCP: 'true',
     KIN_DEV_UI_PORT: String(collisionPort),

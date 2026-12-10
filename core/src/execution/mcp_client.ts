@@ -4,7 +4,7 @@
 // Dynamically discovers tools and registers them into ToolGateway.
 // ============================================================================
 
-import { spawn, execFile, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import * as fs from 'node:fs';
@@ -28,6 +28,7 @@ import { WorkspaceTrustManager } from '../policy/workspace_trust.js';
 import { assertEgressAllowed, type EgressConsentSettings } from '../security/egress_policy.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 import { STANDARD_CONNECTOR_FILE, STANDARD_CONNECTOR_FLAG, STANDARD_CONNECTOR_SOURCE } from './standard_connector_source.js';
+import { terminateOwnedProcessTree } from './owned_process.js';
 
 export interface WindowsSpawnResolution {
   command: string;
@@ -43,26 +44,6 @@ const LEGACY_STANDARD_CONNECTOR_HASHES = new Set([
   // Before using prepared statement metadata to return SQLite rows.
   'b46429b611aa4249b3981b3f29cc2e522809a722a256815085707e3c27ae165c',
 ]);
-
-async function terminateStdioProcess(proc: ChildProcess): Promise<void> {
-  const pid = proc.pid;
-  if (pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
-  if (process.platform === 'win32') {
-    const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-    await new Promise<void>(resolve => {
-      execFile(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => {
-        if (error && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
-        resolve();
-      });
-    });
-    return;
-  }
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {
-    proc.kill('SIGKILL');
-  }
-}
 
 function tryUnwrapNpmCmdShim(cmdFilePath: string): string | null {
   try {
@@ -1443,7 +1424,7 @@ export class McpClientManager {
           this.lastServerErrors.set(config.name, reason);
           cleanupServer(reason);
           proc.stdout?.pause();
-          this.trackTransportClose(terminateStdioProcess(proc));
+          this.trackTransportClose(terminateOwnedProcessTree(proc));
           return;
         }
         buffer += chunk.slice(offset, end);
@@ -1506,7 +1487,7 @@ export class McpClientManager {
       }
       console.warn(`[KIN MCP] Handshake with '${config.name}' failed or timed out:`, err);
       cleanupServer(err?.message || 'Handshake failed');
-      this.trackTransportClose(terminateStdioProcess(proc));
+      this.trackTransportClose(terminateOwnedProcessTree(proc));
       return [];
     }
   }
@@ -1876,7 +1857,7 @@ export class McpClientManager {
           req.reject(new Error(`MCP server '${actualName}' stopped`));
         }
       }
-      if (entry.process) this.trackTransportClose(terminateStdioProcess(entry.process));
+      if (entry.process) this.trackTransportClose(terminateOwnedProcessTree(entry.process));
     } else {
       this.lastServerErrors.delete(name);
     }

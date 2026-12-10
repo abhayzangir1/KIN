@@ -132,7 +132,8 @@ try {
     windowsHide: true,
     env: {
       PATH: path.join(systemRoot, 'System32'), SystemRoot: systemRoot,
-      USERPROFILE: fixture, HOME: fixture, APPDATA: fixture, LOCALAPPDATA: fixture, TEMP: fixture, TMP: fixture,
+      USERPROFILE: process.env.USERPROFILE, APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA,
+      HOME: fixture, TEMP: fixture, TMP: fixture,
       KIN_DATA_DIR: profile, KIN_DEFAULT_REPO_PATH: workspace, KIN_PORT: String(port),
       KIN_HEADLESS: 'true', KIN_ISOLATE_OLLAMA: 'true',
       WEBVIEW2_USER_DATA_FOLDER: path.join(fixture, 'webview'),

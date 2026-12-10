@@ -14,6 +14,7 @@ import puppeteer, { Browser, BrowserContext, Page } from 'puppeteer-core';
 import { CoreServer } from '../src/server/core_server.js';
 import { SecretVault } from '../src/security/secret_vault.js';
 import { CredentialScanner } from '../src/security/credential_scanner.js';
+import { closeOwnedBrowser } from '../src/browser/close_browser.js';
 
 describe('KIN End-to-End Browser Application Smoke Test', () => {
   const tempRoot = fs.realpathSync(process.env.KIN_BROWSER_FIXTURE_ROOT || os.tmpdir());
@@ -105,7 +106,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
   });
 
   afterAll(async () => {
-    if (browser) await browser.close();
+    if (browser) await closeOwnedBrowser(browser);
   });
 
   it('renders compiled production UI in real browser and hydrates initial state', async () => {

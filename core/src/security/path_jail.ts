@@ -15,7 +15,7 @@ function resolveCanonicalForJail(p: string): string | undefined {
   try {
     for (;;) {
       if (fs.lstatSync(current, { throwIfNoEntry: false })) {
-        return normalizeFsPath(path.join(fs.realpathSync(current), ...missingSegments.reverse()));
+        return normalizeFsPath(path.join(fs.realpathSync.native(current), ...missingSegments.reverse()));
       }
       const parent = path.dirname(current);
       if (parent === current) return undefined;

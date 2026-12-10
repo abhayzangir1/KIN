@@ -38,15 +38,18 @@ describe('Embedded Schema Packaging & Migration Fallback', () => {
     'managed_credentials',
     'custom_tools',
     'harness_improvements',
+    'wakeup_outbox',
+    'exception_queue',
+    'artifacts',
   ];
 
-  it('EMBEDDED_SCHEMA_SQL contains authoritative definitions for all 31 tables', () => {
-    expect(EMBEDDED_SCHEMA_SQL).toBeDefined();
-    expect(EMBEDDED_SCHEMA_SQL.length).toBeGreaterThan(1000);
-
-    for (const table of REQUIRED_TABLES) {
-      expect(EMBEDDED_SCHEMA_SQL).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
-    }
+  it('embeds the same SQL as schema.sql, including all 34 base tables and both FTS tables', () => {
+    const authoritative = fs.readFileSync(new URL('../src/storage/schema.sql', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    expect(EMBEDDED_SCHEMA_SQL).toBe(authoritative);
+    const baseTables = [...authoritative.matchAll(/^\s*CREATE TABLE IF NOT EXISTS (\w+)/gm)].map(match => match[1]);
+    const virtualTables = [...authoritative.matchAll(/^\s*CREATE VIRTUAL TABLE IF NOT EXISTS (\w+)/gm)].map(match => match[1]);
+    expect(baseTables.sort()).toEqual([...REQUIRED_TABLES].sort());
+    expect(virtualTables.sort()).toEqual(['memories_fts', 'messages_fts']);
   });
 
   it('EMBEDDED_SCHEMA_SQL includes queued_messages, agent_runs.model_id, and provider CHECK constraint', () => {

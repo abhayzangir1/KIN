@@ -9,6 +9,7 @@ import * as dns from 'node:dns';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import puppeteer, { Browser, Page } from 'puppeteer-core';
+import { closeOwnedBrowser } from './close_browser.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 import {
   assertEgressAllowed,
@@ -1144,17 +1145,12 @@ export class BrowserController {
       return;
     }
     if (this.browser) {
-      const proc = typeof (this.browser as any).process === 'function' ? (this.browser as any).process() : null;
-      try {
-        await this.browser.close();
-      } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
-      if (proc && !proc.killed) {
-        try {
-          proc.kill('SIGKILL');
-        } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
-      }
+      const ownedBrowser = this.browser;
       this.browser = null;
       this.activePage = null;
+      try {
+        await closeOwnedBrowser(ownedBrowser);
+      } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
     }
   }
 

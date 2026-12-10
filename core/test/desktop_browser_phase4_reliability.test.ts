@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { DesktopCaptureError, DesktopController } from '../src/computer/desktop_controller.js';
 import { ComputerSupervisor } from '../src/computer/computer_supervisor.js';
 import { BrowserController } from '../src/browser/browser_controller.js';
+import { closeOwnedBrowser } from '../src/browser/close_browser.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -26,6 +29,21 @@ describe('Phase 4 Desktop & Browser Automation Reliability', () => {
       fs.rmSync(testProfileDir, { recursive: true, force: true });
     } catch {}
   });
+
+  it('terminates the owned browser process if graceful shutdown stalls', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: process.platform !== 'win32', stdio: 'ignore', windowsHide: true,
+    });
+    try {
+      await once(child, 'spawn');
+      const close = vi.fn(() => new Promise<void>(() => {}));
+      await closeOwnedBrowser({ process: () => child, close }, 50);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }, 15_000);
 
   describe('DesktopController Coordinate Hardening & Boundaries', () => {
     it('rejects non-finite, NaN, and invalid coordinate types gracefully', async () => {

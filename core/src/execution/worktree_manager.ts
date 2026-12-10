@@ -51,7 +51,7 @@ export class WorktreeManager {
   private readonly worktreesDir: string;
 
   constructor(projectRoot: string) {
-    this.projectRoot = fs.realpathSync(projectRoot);
+    this.projectRoot = fs.realpathSync.native(projectRoot);
     this.worktreesDir = path.join(this.projectRoot, '.kin', 'worktrees');
 
     if (!fs.existsSync(this.worktreesDir)) {
@@ -343,7 +343,7 @@ export class WorktreeManager {
   private async checkIsGitRepo(dir: string): Promise<boolean> {
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
-      return isSameFsPath(fs.realpathSync(stdout.trim()), fs.realpathSync(dir));
+      return isSameFsPath(fs.realpathSync.native(stdout.trim()), fs.realpathSync.native(dir));
     } catch {
       return false;
     }
