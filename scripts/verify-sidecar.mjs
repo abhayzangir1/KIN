@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { windowsAccountEnvironment } from './lib/windows-account-environment.mjs';
 
 const basename = process.platform === 'win32' ? 'kin-core.exe' : 'kin-core';
 const source = path.resolve(process.argv[2] || `src-tauri/binaries/${basename}`);
@@ -67,11 +68,10 @@ function spawnSidecarProcess({ profile = data, dbPath } = {}) {
     windowsHide: true,
     env: {
       PATH: emptyPath,
-      SystemRoot: process.env.SystemRoot,
+      ...(process.platform === 'win32' ? windowsAccountEnvironment() : {
+        USERPROFILE: cwd, APPDATA: cwd, LOCALAPPDATA: cwd,
+      }),
       HOME: cwd,
-      USERPROFILE: process.platform === 'win32' ? process.env.USERPROFILE : cwd,
-      APPDATA: process.platform === 'win32' ? process.env.APPDATA : cwd,
-      LOCALAPPDATA: process.platform === 'win32' ? process.env.LOCALAPPDATA : cwd,
       XDG_DATA_HOME: cwd,
       TEMP: sandbox,
       TMPDIR: sandbox,

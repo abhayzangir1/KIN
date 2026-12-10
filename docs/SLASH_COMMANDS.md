@@ -21,9 +21,9 @@ All slash commands are parsed by `ChannelController` (`core/src/server/controlle
 | [`/grill-me`](#9-grill-me) | Socratic Interview | Interactive architecture inquiry and stress-testing | `/grill-me Database schema migration strategy` |
 | [`/compact`](#10-compact) | Context Management | Compact channel history into Tier 2 Channel Memory | `/compact` |
 | [`/browser`](#11-browser) | Web & Navigation | Inspect status or navigate the dedicated browser session | `/browser https://docs.github.com` |
-| [`/mcp`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | MCP Connectors | List tools/servers, reload, or inspect MCP tool schemas | `/mcp`, `/mcp reload`, `/mcp inspect <toolName>` |
-| [`/undo` / `/redo` / `/fork`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | Git Worktree | Revert, restore, or fork the active git worktree branch | `/fork feature-x` |
-| [`/connectors` / `/clear`](#11b-worktree--ui-commands-undo-redo-fork-mcp-connectors-clear-skillslug) | UI Composer Shortcuts | Open the Connectors modal or clear the active composer | `/connectors` |
+| [`/mcp`](#11b-worktree-and-ui-commands) | MCP Connectors | List tools/servers, reload, or inspect MCP tool schemas | `/mcp`, `/mcp reload`, `/mcp inspect <toolName>` |
+| [`/undo` / `/redo` / `/fork`](#11b-worktree-and-ui-commands) | Git Worktree | Revert, restore, or fork the active Git worktree branch | `/fork feature-x` |
+| [`/connectors` / `/clear`](#11b-worktree-and-ui-commands) | UI Composer Shortcuts | Open the Connectors modal or clear the active composer | `/connectors` |
 | [`/learn`](#12-learn) | Knowledge Retention | Store rules/patterns in Tier 1 Project-Shared Memory | `/learn Always verify tests before committing` |
 | [`/hire`](#13-hire--14-assign) | Workforce Hiring | Hire and configure a new specialist agent | `/hire @SecurityExpert` |
 | [`/assign`](#13-hire--14-assign) | Task Delegation | Enroll and route tasks to a named specialist | `/assign @SecurityExpert Review auth headers` |
@@ -245,7 +245,7 @@ Controls or queries the persistent headless/headed browser instance. Running `/b
 
 ---
 
-### 11b. Worktree & UI Commands (`/undo`, `/redo`, `/fork`, `/mcp`, `/connectors`, `/clear`, `/skill:<slug>`)
+### 11b. Worktree and UI commands
 - `/undo` moves the project Git worktree to the previous commit. `/redo` restores the saved next commit when it still follows the current commit. Commit or stash staged and unstaged changes before using either command.
 - `/fork [branch-slug]` — Creates an isolated forked git worktree branch.
 - `/mcp` / `/mcp reload` (alias `refresh`) / `/mcp inspect <toolName>` (alias `tool`) — Lists live MCP tools and server status, reloads MCP connectors, or inspects a specific MCP tool schema.

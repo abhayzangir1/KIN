@@ -85,7 +85,9 @@ describe('Account-protected vault key persistence', () => {
     const dbPath = path.join(path.dirname(file), 'kin_storage.sqlite');
     vi.stubEnv('KIN_DATA_DIR', path.dirname(file));
     expect(() => new CoreServer({ port: 0, dbPath })).toThrow(
-      process.platform === 'win32' ? 'could not unlock the vault key' : 'Windows data protection provider'
+      process.platform === 'win32'
+        ? /could not unlock the vault key\..*DPAPI status: 0x[0-9A-F]{8}\.$/
+        : 'Windows data protection provider'
     );
     expect(fs.existsSync(dbPath)).toBe(false);
     expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);

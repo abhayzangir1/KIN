@@ -13,16 +13,34 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/release-assets.sh"
 REPO="abhayzangir1/KIN"
 INSTALL_DIR="${HOME}/.local/bin"
 DESKTOP_DIR="${HOME}/.local/share/applications"
-TEMP_DIR="$(mktemp -d /tmp/kin-installer-XXXXXX)"
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kin-installer-XXXXXX")"
 STAGED_EXECUTABLE=""
-STAGED_LAUNCHER=""
+LAUNCHER_STAGE=""
+LAUNCHER_REPLACING=0
 
 cleanup() {
+    local preserve_launcher_stage=0
+    # The executable rename is the commit point. Its staged file is on the same filesystem.
+    if [[ "$LAUNCHER_REPLACING" == 1 && -e "$STAGED_EXECUTABLE" ]]; then
+        if [[ -e "$LAUNCHER_STAGE/previous.desktop" || -L "$LAUNCHER_STAGE/previous.desktop" ]]; then
+            if ! mv -fT -- "$LAUNCHER_STAGE/previous.desktop" "$LAUNCHER"; then
+                echo "Previous launcher preserved at $LAUNCHER_STAGE/previous.desktop" >&2
+                preserve_launcher_stage=1
+            fi
+        else
+            rm -f -- "$LAUNCHER"
+        fi
+    fi
     if [[ -n "$STAGED_EXECUTABLE" ]]; then rm -f -- "$STAGED_EXECUTABLE"; fi
-    if [[ -n "$STAGED_LAUNCHER" ]]; then rm -f -- "$STAGED_LAUNCHER"; fi
+    if [[ -n "$LAUNCHER_STAGE" && "$preserve_launcher_stage" == 0 ]]; then
+        rm -f -- "$LAUNCHER_STAGE/kin.desktop" "$LAUNCHER_STAGE/previous.desktop"
+        rmdir -- "$LAUNCHER_STAGE"
+    fi
     rm -rf -- "$TEMP_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo -e "\033[1;36m====================================================\033[0m"
 echo -e "\033[1;36m       KIN — Local-First AI Workforce Platform       \033[0m"
@@ -50,44 +68,31 @@ fi
 FILE_NAME="${DOWNLOAD_URL##*/}"
 DEST_FILE="$TEMP_DIR/$FILE_NAME"
 CHECKSUM_URL="$(select_asset SHA256SUMS.txt)"
-if [[ -z "$CHECKSUM_URL" && "${KIN_ALLOW_UNVERIFIED:-0}" != "1" ]]; then
+if [[ -z "$CHECKSUM_URL" ]]; then
     echo "Release $TAG_NAME is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup." >&2
     exit 1
 fi
 
-echo -e "\033[1;33m[2/4] Downloading ${FILE_NAME}...\033[0m"
-curl -fsSL --proto '=https' --proto-redir '=https' -o "${DEST_FILE}" "${DOWNLOAD_URL}"
-
-if [ -n "${CHECKSUM_URL}" ]; then
-    echo -e "\033[1;33m[3/4] Verifying SHA-256 checksum...\033[0m"
-    curl -fsSL --proto '=https' --proto-redir '=https' -o "${TEMP_DIR}/SHA256SUMS.txt" "${CHECKSUM_URL}"
-    if ! EXPECTED_HASH="$(awk -v f="${FILE_NAME}" '
-        $2 == f { count++; hash = $1 }
-        END {
-            if (count > 1 || (count == 1 && (length(hash) != 64 || hash !~ /^[0-9A-Fa-f]+$/))) exit 1
-            if (count == 1) print tolower(hash)
-        }
-    ' "${TEMP_DIR}/SHA256SUMS.txt")"; then
-        echo "Release contains an ambiguous or malformed installer checksum." >&2
-        exit 1
-    fi
-    if [ -n "${EXPECTED_HASH}" ]; then
-        ACTUAL_HASH="$(sha256sum "${DEST_FILE}" | awk '{print $1}')"
-        if [ "${EXPECTED_HASH}" != "${ACTUAL_HASH}" ]; then
-            echo -e "\033[1;31mError: Checksum mismatch!\033[0m Expected: ${EXPECTED_HASH}, Computed: ${ACTUAL_HASH}"
-            exit 1
-        fi
-        echo -e "      SHA-256 Verified: \033[1;32m${ACTUAL_HASH}\033[0m"
-    else
-        if [ "${KIN_ALLOW_UNVERIFIED:-0}" != "1" ]; then
-            echo -e "\033[1;31mError: SHA256SUMS.txt does not contain an entry for ${FILE_NAME}. Refusing unverified install (set KIN_ALLOW_UNVERIFIED=1 to override).\033[0m"
-            exit 1
-        fi
-        echo -e "\033[1;33m[3/4] Skipping missing checksum entry via KIN_ALLOW_UNVERIFIED=1.\033[0m"
-    fi
-else
-    echo -e "\033[1;33m[3/4] Skipping checksum verification via KIN_ALLOW_UNVERIFIED=1.\033[0m"
+echo -e "\033[1;33m[2/4] Reading SHA-256 checksum...\033[0m"
+curl -fsSL --proto '=https' --proto-redir '=https' -o "${TEMP_DIR}/SHA256SUMS.txt" "${CHECKSUM_URL}"
+if ! EXPECTED_HASH="$(awk -v f="${FILE_NAME}" '
+    $2 == f { count++; hash = $1; fields = NF }
+    END {
+        if (count != 1 || fields != 2 || length(hash) != 64 || hash !~ /^[0-9A-Fa-f]+$/) exit 1
+        print tolower(hash)
+    }
+' "${TEMP_DIR}/SHA256SUMS.txt")"; then
+    echo "Release must contain one valid SHA-256 checksum for ${FILE_NAME}." >&2
+    exit 1
 fi
+echo -e "\033[1;33m[3/4] Downloading and verifying ${FILE_NAME}...\033[0m"
+curl -fsSL --proto '=https' --proto-redir '=https' -o "${DEST_FILE}" "${DOWNLOAD_URL}"
+ACTUAL_HASH="$(sha256sum < "${DEST_FILE}" | awk '{print $1}')"
+if [[ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]]; then
+    echo -e "\033[1;31mError: Checksum mismatch!\033[0m Expected: ${EXPECTED_HASH}, Computed: ${ACTUAL_HASH}"
+    exit 1
+fi
+echo -e "      SHA-256 Verified: \033[1;32m${ACTUAL_HASH}\033[0m"
 
 echo -e "\033[1;33m[4/4] Installing KIN...\033[0m"
 if [[ "${FILE_NAME}" == *.AppImage ]]; then
@@ -100,14 +105,22 @@ if [[ "${FILE_NAME}" == *.AppImage ]]; then
     # A Desktop Entry string is decoded before its command-line quoting is interpreted.
     EXEC_FIELD="$(printf '%s' "$EXECUTABLE" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
     mkdir -p -- "$INSTALL_DIR" "$DESKTOP_DIR"
+    exec {INSTALL_LOCK_FD}<"$INSTALL_DIR"
+    if ! flock -n "$INSTALL_LOCK_FD"; then
+        echo "Could not acquire the KIN installation lock for $INSTALL_DIR." >&2
+        exit 1
+    fi
     if [[ -d "$EXECUTABLE" || -d "$LAUNCHER" ]]; then
         echo 'The executable or launcher destination is already a directory.' >&2
         exit 1
     fi
     STAGED_EXECUTABLE="$(mktemp "$INSTALL_DIR/.kin-install-XXXXXX")"
-    STAGED_LAUNCHER="$(mktemp "$DESKTOP_DIR/.kin-install-XXXXXX")"
+    LAUNCHER_STAGE="$(mktemp -d "$DESKTOP_DIR/.kin-install-XXXXXX")"
     install -m 0755 -- "$DEST_FILE" "$STAGED_EXECUTABLE"
-    cat <<EOF > "$STAGED_LAUNCHER"
+    if [[ -e "$LAUNCHER" || -L "$LAUNCHER" ]]; then
+        cp -a -- "$LAUNCHER" "$LAUNCHER_STAGE/previous.desktop"
+    fi
+    cat <<EOF > "$LAUNCHER_STAGE/kin.desktop"
 [Desktop Entry]
 Name=KIN
 Comment=Local-first workspace for AI chats, projects, and agent workflows
@@ -116,9 +129,10 @@ Terminal=false
 Type=Application
 Categories=Development;Utility;
 EOF
-    chmod 0644 -- "$STAGED_LAUNCHER"
+    chmod 0644 -- "$LAUNCHER_STAGE/kin.desktop"
+    LAUNCHER_REPLACING=1
+    mv -fT -- "$LAUNCHER_STAGE/kin.desktop" "$LAUNCHER"
     mv -fT -- "$STAGED_EXECUTABLE" "$EXECUTABLE"
-    mv -fT -- "$STAGED_LAUNCHER" "$LAUNCHER"
 
     echo -e "      Installed executable to: \033[1;32m${INSTALL_DIR}/kin\033[0m"
     echo -e "      Created desktop entry in: \033[1;32m${DESKTOP_DIR}/kin.desktop\033[0m"

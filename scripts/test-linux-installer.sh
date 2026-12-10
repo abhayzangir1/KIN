@@ -6,6 +6,7 @@ FIXTURE="$(mktemp -d)"
 trap 'rm -rf -- "$FIXTURE"' EXIT
 export FIXTURE HOME="$FIXTURE/home with % spaces"
 export REAL_INSTALL="$(command -v install)"
+export REAL_MV="$(command -v mv)"
 export PATH="$FIXTURE/bin:$PATH"
 mkdir -p "$FIXTURE/bin" "$HOME"
 
@@ -25,7 +26,10 @@ done
 case "$url" in
     https://api.github.com/repos/abhayzangir1/KIN/releases/latest) cat "$FIXTURE/release.json" ;;
     https://github.com/abhayzangir1/KIN/releases/download/v0.1.5/SHA256SUMS.txt) cp "$FIXTURE/manifest" "$output" ;;
-    https://github.com/abhayzangir1/KIN/releases/download/v0.1.5/KIN_0.1.5_amd64.AppImage) cp "$FIXTURE/payload" "$output" ;;
+    https://github.com/abhayzangir1/KIN/releases/download/v0.1.5/KIN_0.1.5_amd64.AppImage)
+        touch "$FIXTURE/installer-downloaded"
+        cp "$FIXTURE/payload" "$output"
+        ;;
     *) printf 'Unexpected fixture URL: %s\n' "$url" >&2; exit 1 ;;
 esac
 EOF
@@ -39,6 +43,12 @@ if [[ "${FAIL_STAGING:-0}" == 1 ]]; then
 fi
 exec "$REAL_INSTALL" "$@"
 EOF
+cat > "$FIXTURE/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${FAIL_PUBLISH:-}" == "${@: -1}" ]]; then exit 1; fi
+exec "$REAL_MV" "$@"
+EOF
 chmod +x "$FIXTURE/bin/"*
 
 BASE='https://github.com/abhayzangir1/KIN/releases/download/v0.1.5'
@@ -48,9 +58,16 @@ printf '%s  %s\n' "$(sha256sum "$FIXTURE/payload" | awk '{print $1}')" "$IMAGE" 
 printf '{"tag_name":"v0.1.5","assets":[{"browser_download_url":"%s/KIN_0.1.4_amd64.AppImage"},{"browser_download_url":"%s/%s"},{"browser_download_url":"%s/SHA256SUMS.txt"}]}\n' "$BASE" "$BASE" "$IMAGE" "$BASE" > "$FIXTURE/release.json"
 
 unset KIN_ALLOW_UNVERIFIED
-bash "$SCRIPT_DIR/install.sh"
 EXECUTABLE="$HOME/.local/bin/kin"
 LAUNCHER="$HOME/.local/share/applications/kin.desktop"
+if FAIL_PUBLISH="$EXECUTABLE" bash "$SCRIPT_DIR/install.sh"; then
+    echo 'A failed first install should fail without leaving a launcher.' >&2
+    exit 1
+fi
+test ! -e "$EXECUTABLE"
+test ! -e "$LAUNCHER"
+test -z "$(find "$HOME" -name '.kin-install-*' -print -quit)"
+bash "$SCRIPT_DIR/install.sh"
 cmp "$FIXTURE/payload" "$EXECUTABLE"
 test -x "$EXECUTABLE"
 grep -Fx "Exec=\"${HOME//%/%%}/.local/bin/kin\"" "$LAUNCHER"
@@ -66,6 +83,29 @@ fi
 cmp "$FIXTURE/previous" "$EXECUTABLE"
 cmp "$FIXTURE/previous.desktop" "$LAUNCHER"
 test -z "$(find "$HOME" -name '.kin-install-*' -print -quit)"
+
+printf '# previous launcher customization\n' >> "$LAUNCHER"
+cp "$LAUNCHER" "$FIXTURE/custom.desktop"
+if FAIL_PUBLISH="$EXECUTABLE" bash "$SCRIPT_DIR/install.sh"; then
+    echo 'An executable publish failure should fail the installation.' >&2
+    exit 1
+fi
+cmp "$FIXTURE/previous" "$EXECUTABLE"
+cmp "$FIXTURE/custom.desktop" "$LAUNCHER"
+test -z "$(find "$HOME" -name '.kin-install-*' -print -quit)"
+
+(
+    exec {LOCK_FD}<"$(dirname -- "$EXECUTABLE")"
+    flock -n "$LOCK_FD"
+    if bash "$SCRIPT_DIR/install.sh" > "$FIXTURE/error.log" 2>&1; then
+        echo 'An overlapping installation should fail without replacing files.' >&2
+        exit 1
+    fi
+    grep -F 'Could not acquire the KIN installation lock' "$FIXTURE/error.log"
+    cmp "$FIXTURE/previous" "$EXECUTABLE"
+    cmp "$FIXTURE/custom.desktop" "$LAUNCHER"
+)
+
 bash "$SCRIPT_DIR/install.sh"
 cmp "$FIXTURE/payload" "$EXECUTABLE"
 
@@ -77,6 +117,25 @@ fi
 grep -F 'Checksum mismatch' "$FIXTURE/error.log"
 cmp "$FIXTURE/payload" "$EXECUTABLE"
 cmp "$FIXTURE/previous.desktop" "$LAUNCHER"
+
+printf '%s  %s.extra\n' "$(sha256sum "$FIXTURE/payload" | awk '{print $1}')" "$IMAGE" > "$FIXTURE/manifest"
+rm -- "$FIXTURE/installer-downloaded"
+if KIN_ALLOW_UNVERIFIED=1 bash "$SCRIPT_DIR/install.sh" > "$FIXTURE/error.log" 2>&1; then
+    echo 'A checksum for a different filename should fail the installation.' >&2
+    exit 1
+fi
+grep -F "one valid SHA-256 checksum for $IMAGE" "$FIXTURE/error.log"
+test ! -e "$FIXTURE/installer-downloaded"
+cmp "$FIXTURE/payload" "$EXECUTABLE"
+
+printf '{"tag_name":"v0.1.5","assets":[{"browser_download_url":"%s/%s"}]}\n' "$BASE" "$IMAGE" > "$FIXTURE/release.json"
+if KIN_ALLOW_UNVERIFIED=1 bash "$SCRIPT_DIR/install.sh" > "$FIXTURE/error.log" 2>&1; then
+    echo 'A release without a manifest should fail the installation.' >&2
+    exit 1
+fi
+grep -F 'missing SHA256SUMS.txt. No installer was downloaded' "$FIXTURE/error.log"
+test ! -e "$FIXTURE/installer-downloaded"
+cmp "$FIXTURE/payload" "$EXECUTABLE"
 
 printf '{"tag_name":"v0.1.5","assets":[{"browser_download_url":"%s/%s"},{"browser_download_url":"%s/kin_0.1.5_amd64.AppImage"}]}\n' "$BASE" "$IMAGE" "$BASE" > "$FIXTURE/release.json"
 if bash "$SCRIPT_DIR/install.sh" > "$FIXTURE/error.log" 2>&1; then

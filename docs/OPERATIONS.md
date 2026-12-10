@@ -83,7 +83,7 @@ A fresh workspace starts with a default project, the `#general` channel, and `@B
 
 ### Linux release installer
 
-The Linux installer selects an exact version and architecture from the release. An AppImage install places the executable in `~/.local/bin/kin` and adds a KIN entry to the application menu. The installer stages the executable and launcher before replacing the existing files. If a Debian package is selected, the system package manager installs it. Run `bash scripts/test-linux-installer.sh` on Linux to exercise asset selection, checksums, and interrupted-copy recovery with a temporary profile.
+The Linux installer selects an exact version and architecture and requires a matching SHA-256 entry in the release manifest. An AppImage install uses `flock` from util-linux to prevent overlapping installs. It stages the executable and launcher, then restores the prior launcher if publishing the executable fails. Open KIN from the application menu or run `~/.local/bin/kin`. If a Debian package is selected, the system package manager installs it. Run `bash scripts/test-linux-installer.sh` on Linux to check asset selection, checksums, concurrent installation, and recovery in a temporary profile.
 
 ### macOS release installer
 

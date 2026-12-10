@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { windowsAccountEnvironment } from './lib/windows-account-environment.mjs';
 import { promisify } from 'node:util';
 
 assert.equal(process.platform, 'win32', 'This check needs Windows and the installed WebView2 runtime.');
@@ -131,8 +132,7 @@ try {
     cwd: workspace,
     windowsHide: true,
     env: {
-      PATH: path.join(systemRoot, 'System32'), SystemRoot: systemRoot,
-      USERPROFILE: process.env.USERPROFILE, APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA,
+      ...windowsAccountEnvironment(), PATH: path.join(systemRoot, 'System32'),
       HOME: fixture, TEMP: fixture, TMP: fixture,
       KIN_DATA_DIR: profile, KIN_DEFAULT_REPO_PATH: workspace, KIN_PORT: String(port),
       KIN_HEADLESS: 'true', KIN_ISOLATE_OLLAMA: 'true',

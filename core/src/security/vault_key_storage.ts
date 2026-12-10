@@ -24,20 +24,30 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
     const output = windowsPowerShell(`
       $ErrorActionPreference = 'Stop'
       $ProgressPreference = 'SilentlyContinue'
-      Add-Type -AssemblyName System.Security
-      $payload = [Convert]::FromBase64String(($json | ConvertFrom-Json).data)
-      $purpose = [Text.Encoding]::UTF8.GetBytes('KIN/vault-key/v1')
-      $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
-      $result = [Security.Cryptography.ProtectedData]::${operation}($payload, $purpose, $scope)
-      [Console]::Write([Convert]::ToBase64String($result))
+      try {
+        Add-Type -AssemblyName System.Security
+        $payload = [Convert]::FromBase64String(($json | ConvertFrom-Json).data)
+        $purpose = [Text.Encoding]::UTF8.GetBytes('KIN/vault-key/v1')
+        $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+        $result = [Security.Cryptography.ProtectedData]::${operation}($payload, $purpose, $scope)
+        [Console]::Write([Convert]::ToBase64String($result))
+      } catch {
+        [Console]::Error.WriteLine(('KIN_DPAPI_HRESULT={0:X8}' -f $_.Exception.GetBaseException().HResult))
+        exit 1
+      }
     `, { data });
     if (!output || Buffer.from(output, 'base64').toString('base64') !== output) throw new Error();
     return output;
-  } catch {
-    // Process output may contain protected or clear key material.
-    throw new Error(operation === 'Unprotect'
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string | Buffer };
+    // Report only a numeric status or a known spawn error. Process output may contain key material.
+    const hresult = /^KIN_DPAPI_HRESULT=([0-9A-F]{8})\s*$/m.exec(failure.stderr?.toString() ?? '')?.[1];
+    const diagnostic = hresult ? ` DPAPI status: 0x${hresult}.`
+      : /^(ETIMEDOUT|ENOENT|EACCES)$/.test(failure.code ?? '') ? ` PowerShell process error: ${failure.code}.` : '';
+    const message = operation === 'Unprotect'
       ? 'Windows could not unlock the vault key. Start KIN with the Windows account that protected it.'
-      : 'Windows could not protect the vault key. The existing key file was preserved.');
+      : 'Windows could not protect the vault key. The existing key file was preserved.';
+    throw new Error(message + diagnostic);
   }
 }
 
