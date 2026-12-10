@@ -8,12 +8,12 @@ const maxFileBytes = 128 * 1024;
 
 function windowsPowerShell(script: string, input: unknown): string {
   const windows = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  const source = `$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))\n${script}`;
+  const source = `$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))\n${script}`;
   return execFileSync(
     path.join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')],
     {
-      input: Buffer.from(JSON.stringify(input), 'utf8').toString('base64'), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+      input: `${Buffer.from(JSON.stringify(input), 'utf8').toString('base64')}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, timeout: 10_000, maxBuffer: maxFileBytes * 2,
     }
   ).trim();
