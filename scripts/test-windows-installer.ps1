@@ -9,7 +9,7 @@ if ($Scenario) {
     $env:TEMP = $Fixture
     $env:TMP = $Fixture
     Remove-Item Env:KIN_ALLOW_UNVERIFIED -ErrorAction SilentlyContinue
-    if ($Scenario -in @('legacy-override', 'legacy-unsigned', 'checksum-mismatch')) { $env:KIN_ALLOW_UNVERIFIED = '1' }
+    if ($Scenario -in @('missing-manifest-with-override', 'missing-exact-checksum-with-override', 'checksum-mismatch')) { $env:KIN_ALLOW_UNVERIFIED = '1' }
     $tracePath = Join-Path $Fixture 'trace.txt'
     $payloadPath = Join-Path $Fixture 'payload.bin'
     [IO.File]::WriteAllText($payloadPath, 'disposable installer content')
@@ -35,7 +35,7 @@ if ($Scenario) {
         if ($Scenario -eq 'duplicate-installers') {
             $fixtureAssets += @{ name = 'kin_0.1.4_x64-setup.exe'; browser_download_url = "$base/kin_0.1.4_x64-setup.exe" }
         }
-        if ($Scenario -notin @('missing-manifest', 'legacy-override', 'legacy-unsigned')) {
+        if ($Scenario -notin @('missing-manifest', 'missing-manifest-with-override')) {
             $manifestUrl = if ($Scenario -eq 'wrong-manifest-url') { 'https://example.invalid/SHA256SUMS.txt' } else { "$base/SHA256SUMS.txt" }
             $fixtureAssets += @{ name = 'SHA256SUMS.txt'; browser_download_url = $manifestUrl }
         }
@@ -50,7 +50,9 @@ if ($Scenario) {
                 'checksum-mismatch' { "$(-join ('0' * 64))  $name" }
                 'malformed-checksum' { "not-a-hash  $name" }
                 'missing-exact-checksum' { "$hash  $name.backup" }
+                'missing-exact-checksum-with-override' { "$hash  $name.backup" }
                 'duplicate-checksums' { "$hash  $name"; "$hash  $name" }
+                'checksum-extra-field' { "$hash  $name unexpected" }
                 default { "$hash  $name" }
             }
             Set-Content -LiteralPath $OutFile -Value $line
@@ -65,7 +67,7 @@ if ($Scenario) {
     function Get-AuthenticodeSignature($LiteralPath) {
         if ((Get-FileHash -LiteralPath $LiteralPath).Hash -cne $hash) { throw 'Wrong payload reached signature validation.' }
         Add-Content -LiteralPath $tracePath -Value 'signature'
-        $status = if ($Scenario -in @('unsigned', 'legacy-unsigned')) { 'NotSigned' } else { 'Valid' }
+        $status = if ($Scenario -eq 'unsigned') { 'NotSigned' } else { 'Valid' }
         $timestamp = if ($Scenario -eq 'missing-timestamp') { $null } else { 'fixture timestamp' }
         return [pscustomobject]@{ Status = $status; TimeStamperCertificate = $timestamp }
     }
@@ -96,11 +98,12 @@ $cases = @(
     @{ Name = 'wrong-installer-url'; ExitCode = 1; Message = 'installer URL does not match'; Trace = 'metadata' },
     @{ Name = 'wrong-manifest-url'; ExitCode = 1; Message = 'checksum URL does not match'; Trace = 'metadata' },
     @{ Name = 'missing-manifest'; ExitCode = 1; Message = 'missing SHA256SUMS.txt'; Trace = 'metadata' },
-    @{ Name = 'legacy-override'; ExitCode = 0; Message = 'completed successfully'; Trace = 'metadata,installer,signature,launch' },
-    @{ Name = 'legacy-unsigned'; ExitCode = 1; Message = 'requires a valid, timestamped Authenticode signature'; Trace = 'metadata,installer,signature' },
+    @{ Name = 'missing-manifest-with-override'; ExitCode = 1; Message = 'missing SHA256SUMS.txt'; Trace = 'metadata' },
+    @{ Name = 'missing-exact-checksum-with-override'; ExitCode = 1; Message = 'not found in SHA256SUMS.txt'; Trace = 'metadata,manifest' },
     @{ Name = 'missing-exact-checksum'; ExitCode = 1; Message = 'not found in SHA256SUMS.txt'; Trace = 'metadata,manifest' },
     @{ Name = 'duplicate-checksums'; ExitCode = 1; Message = 'multiple checksums'; Trace = 'metadata,manifest' },
     @{ Name = 'malformed-checksum'; ExitCode = 1; Message = 'malformed installer checksum'; Trace = 'metadata,manifest' },
+    @{ Name = 'checksum-extra-field'; ExitCode = 1; Message = 'malformed installer checksum'; Trace = 'metadata,manifest' },
     @{ Name = 'checksum-mismatch'; ExitCode = 1; Message = 'SHA-256 verification failed'; Trace = 'metadata,manifest,installer' },
     @{ Name = 'unsigned'; ExitCode = 1; Message = 'requires a valid, timestamped Authenticode signature'; Trace = 'metadata,manifest,installer,signature' },
     @{ Name = 'missing-timestamp'; ExitCode = 1; Message = 'requires a valid, timestamped Authenticode signature'; Trace = 'metadata,manifest,installer,signature' },

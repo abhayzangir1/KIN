@@ -59,11 +59,11 @@ try {
     $ChecksumAssets = @($Release.assets | Where-Object { $_.name -ceq "SHA256SUMS.txt" })
     if ($ChecksumAssets.Count -gt 1) { throw 'Release contains multiple checksum manifests.' }
     $ChecksumAsset = $ChecksumAssets | Select-Object -First 1
-    if (-not $ChecksumAsset -and $env:KIN_ALLOW_UNVERIFIED -cne '1') {
+    if (-not $ChecksumAsset) {
         throw "Release $TagName is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup."
     }
     $ChecksumUrl = "$ReleaseBase/SHA256SUMS.txt"
-    if ($ChecksumAsset -and $ChecksumAsset.browser_download_url -cne $ChecksumUrl) {
+    if ($ChecksumAsset.browser_download_url -cne $ChecksumUrl) {
         throw 'The checksum URL does not match the requested GitHub release asset.'
     }
 
@@ -71,35 +71,27 @@ try {
     New-Item -ItemType Directory -Path $TempDir | Out-Null
     $InstallerFile = Join-Path $TempDir $InstallerAsset.name
     Write-Host '[2/4] Checking the release checksum manifest...' -ForegroundColor Yellow
-    $ExpectedHash = $null
-    if ($ChecksumAsset) {
-        $ChecksumFile = Join-Path $TempDir "SHA256SUMS.txt"
-        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumFile -TimeoutSec 30 -UseBasicParsing
-
-        $ExpectedLines = @(Get-Content -LiteralPath $ChecksumFile | Where-Object { ($_ -split '\s+', 2)[1] -ceq $InstallerAsset.name })
-        if ($ExpectedLines.Count -gt 1) { throw 'Release contains multiple checksums for this installer.' }
-        if ($ExpectedLines.Count -eq 1) {
-            $ExpectedHash = ($ExpectedLines[0] -split '\s+', 2)[0].ToLowerInvariant()
-            if ($ExpectedHash -notmatch '^[0-9a-f]{64}$') { throw 'Release contains a malformed installer checksum.' }
-        } else {
-            if ($env:KIN_ALLOW_UNVERIFIED -cne '1') {
-                throw "Checksum entry for '$($InstallerAsset.name)' not found in SHA256SUMS.txt. Set KIN_ALLOW_UNVERIFIED=1 to override."
-            }
-            Write-Host "      Checksum entry not found in SHA256SUMS.txt. Proceeding via KIN_ALLOW_UNVERIFIED." -ForegroundColor DarkYellow
-        }
-    } else {
-        Write-Host 'No checksum manifest. Proceeding via KIN_ALLOW_UNVERIFIED.' -ForegroundColor DarkYellow
+    $ChecksumFile = Join-Path $TempDir "SHA256SUMS.txt"
+    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumFile -TimeoutSec 30 -UseBasicParsing
+    $AssetPattern = [regex]::Escape($InstallerAsset.name)
+    $ExpectedLines = @(Get-Content -LiteralPath $ChecksumFile | Where-Object { $_ -cmatch "^\s*\S+\s+$AssetPattern(?:\s|$)" })
+    if ($ExpectedLines.Count -gt 1) { throw 'Release contains multiple checksums for this installer.' }
+    if ($ExpectedLines.Count -eq 0) {
+        throw "Checksum entry for '$($InstallerAsset.name)' not found in SHA256SUMS.txt."
     }
+    $ChecksumMatch = [regex]::Match($ExpectedLines[0], "^\s*([0-9A-Fa-f]{64})\s+$AssetPattern\s*$")
+    if (-not $ChecksumMatch.Success) {
+        throw 'Release contains a malformed installer checksum.'
+    }
+    $ExpectedHash = $ChecksumMatch.Groups[1].Value.ToLowerInvariant()
 
     Write-Host "[3/4] Downloading and verifying $($InstallerAsset.name)..." -ForegroundColor Yellow
     Invoke-WebRequest -Uri $InstallerUrl -OutFile $InstallerFile -TimeoutSec 300 -UseBasicParsing
-    if ($ExpectedHash) {
-        $ActualHash = (Get-FileHash -LiteralPath $InstallerFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ExpectedHash -cne $ActualHash) {
-            throw "SHA-256 verification failed. Expected: $ExpectedHash, computed: $ActualHash."
-        }
-        Write-Host "      SHA-256 verified: $ActualHash" -ForegroundColor Green
+    $ActualHash = (Get-FileHash -LiteralPath $InstallerFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ExpectedHash -cne $ActualHash) {
+        throw "SHA-256 verification failed. Expected: $ExpectedHash, computed: $ActualHash."
     }
+    Write-Host "      SHA-256 verified: $ActualHash" -ForegroundColor Green
 
     $Signature = Get-AuthenticodeSignature -LiteralPath $InstallerFile
     if ($Signature.Status -ne 'Valid' -or -not $Signature.TimeStamperCertificate) {

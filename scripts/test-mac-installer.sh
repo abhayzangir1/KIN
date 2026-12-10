@@ -58,7 +58,8 @@ unset KIN_ALLOW_UNVERIFIED
 BASE='https://github.com/abhayzangir1/KIN/releases/download/v0.1.5'
 DMG='KIN_0.1.5_aarch64.dmg'
 printf 'fixture image\n' > "$FIXTURE/image.dmg"
-printf '%s  %s\n' "$(shasum -a 256 "$FIXTURE/image.dmg" | awk '{print $1}')" "$DMG" > "$FIXTURE/checksums"
+hash="$(shasum -a 256 "$FIXTURE/image.dmg" | awk '{print $1}')"
+printf '%s  %s\n' "$hash" "$DMG" > "$FIXTURE/checksums"
 curl() {
     local output='' url="${@: -1}"
     while (($#)); do
@@ -67,9 +68,17 @@ curl() {
     done
     case "$url" in
         */releases/latest)
-            printf '{"tag_name":"v0.1.5","assets":[{"browser_download_url":"%s/KIN_0.1.4_aarch64.dmg"},{"browser_download_url":"%s/%s"},{"browser_download_url":"%s/SHA256SUMS.txt"}]}\n' "$BASE" "$BASE" "$DMG" "$BASE" ;;
-        "$BASE/$DMG") cp "$FIXTURE/image.dmg" "$output" ;;
-        "$BASE/SHA256SUMS.txt") cp "$FIXTURE/checksums" "$output" ;;
+            printf '{"tag_name":"v0.1.5","assets":[{"browser_download_url":"%s/KIN_0.1.4_aarch64.dmg"},{"browser_download_url":"%s/%s"}' "$BASE" "$BASE" "$DMG"
+            if [[ "${MISSING_MANIFEST:-0}" == 0 ]]; then
+                printf ',{"browser_download_url":"%s/SHA256SUMS.txt"}' "$BASE"
+            fi
+            printf ']}\n' ;;
+        "$BASE/$DMG")
+            printf 'image\n' >> "$FIXTURE/downloads"
+            cp "$FIXTURE/image.dmg" "$output" ;;
+        "$BASE/SHA256SUMS.txt")
+            printf 'manifest\n' >> "$FIXTURE/downloads"
+            cp "$FIXTURE/checksums" "$output" ;;
         *) echo "Unexpected fixture URL: $url" >&2; return 1 ;;
     esac
 }
@@ -95,7 +104,33 @@ install_app_bundle() {
     touch "$FIXTURE/deployed"
 }
 main
+test "$(paste -sd , "$FIXTURE/downloads")" = manifest,image
 test -f "$FIXTURE/deployed"
 test -f "$FIXTURE/detached"
 test ! -e "$(cat "$FIXTURE/mounted")"
+
+assert_rejected_image() {
+    local message="$1" downloads="$2"
+    rm -f "$FIXTURE/downloads" "$FIXTURE/mounted" "$FIXTURE/deployed"
+    touch "$FIXTURE/downloads"
+    if KIN_ALLOW_UNVERIFIED=1 main > "$FIXTURE/error.log" 2>&1; then
+        echo "Expected installer rejection: $message" >&2
+        return 1
+    fi
+    grep -F "$message" "$FIXTURE/error.log"
+    test "$(paste -sd , "$FIXTURE/downloads")" = "$downloads"
+    test ! -e "$FIXTURE/mounted"
+    test ! -e "$FIXTURE/deployed"
+}
+
+MISSING_MANIFEST=1 assert_rejected_image 'missing SHA256SUMS.txt. No installer was downloaded' ''
+printf '%s  %s.backup\n' "$hash" "$DMG" > "$FIXTURE/checksums"
+assert_rejected_image "one valid SHA-256 checksum for $DMG" manifest
+printf '%s  %s\n%s  %s\n' "$hash" "$DMG" "$hash" "$DMG" > "$FIXTURE/checksums"
+assert_rejected_image "one valid SHA-256 checksum for $DMG" manifest
+printf '%s  %s extra\n' "$hash" "$DMG" > "$FIXTURE/checksums"
+assert_rejected_image "one valid SHA-256 checksum for $DMG" manifest
+printf '%064d  %s\n' 0 "$DMG" > "$FIXTURE/checksums"
+assert_rejected_image 'SHA-256 verification failed for the macOS disk image' manifest,image
+
 echo 'macOS installer bundle fixture passed.'

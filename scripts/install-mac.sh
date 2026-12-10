@@ -63,7 +63,6 @@ main() (
     set -euo pipefail
     repo='abhayzangir1/KIN'
     mount_point=''
-    expected_hash=''
     temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/kin-mac-installer-XXXXXX")"
 
     cleanup_image() {
@@ -86,53 +85,39 @@ main() (
     fi
 
     echo '[1/4] Fetching latest release from GitHub…'
-    load_release_assets "$repo"
-    download_url="$(select_asset "KIN_${VERSION}_aarch64.dmg" "kin_${VERSION}_aarch64.dmg")"
+    load_release_assets "$repo" || return
+    download_url="$(select_asset "KIN_${VERSION}_aarch64.dmg" "kin_${VERSION}_aarch64.dmg")" || return
     if [[ -z "$download_url" ]]; then
         echo "No matching Apple Silicon DMG in release $TAG_NAME." >&2
         return 1
     fi
-    checksum_url="$(select_asset SHA256SUMS.txt)"
-    if [[ -z "$checksum_url" && "${KIN_ALLOW_UNVERIFIED:-0}" != 1 ]]; then
-        echo "Release $TAG_NAME is missing SHA256SUMS.txt. See the repository Quick Start for source setup." >&2
+    checksum_url="$(select_asset SHA256SUMS.txt)" || return
+    if [[ -z "$checksum_url" ]]; then
+        echo "Release $TAG_NAME is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup." >&2
         return 1
     fi
 
-    dmg="$temp_dir/${download_url##*/}"
-    echo "[2/4] Downloading ${download_url##*/}…"
-    curl -fsSL --proto '=https' --proto-redir '=https' -o "$dmg" "$download_url"
-    echo '[3/4] Checking release integrity…'
-    if [[ -n "$checksum_url" ]]; then
-        curl -fsSL --proto '=https' --proto-redir '=https' -o "$temp_dir/SHA256SUMS.txt" "$checksum_url"
-        if ! expected_hash="$(awk -v f="${download_url##*/}" '
-            $2 == f { count++; hash = $1 }
-            END {
-                if (count > 1 || (count == 1 && (length(hash) != 64 || hash !~ /^[0-9A-Fa-f]+$/))) exit 1
-                if (count == 1) print tolower(hash)
-            }
-        ' "$temp_dir/SHA256SUMS.txt")"; then
-            echo 'Release contains an ambiguous or malformed installer checksum.' >&2
-            return 1
-        fi
+    filename="${download_url##*/}"
+    echo '[2/4] Reading SHA-256 checksum…'
+    curl -fsSL --proto '=https' --proto-redir '=https' -o "$temp_dir/SHA256SUMS.txt" "$checksum_url" || return
+    if ! expected_hash="$(release_asset_sha256 "$temp_dir/SHA256SUMS.txt" "$filename")"; then
+        echo "Release must contain one valid SHA-256 checksum for $filename." >&2
+        return 1
     fi
-    if [[ -n "$expected_hash" ]]; then
-        actual_hash="$(shasum -a 256 "$dmg" | awk '{print $1}')"
-        if [[ "$expected_hash" != "$actual_hash" ]]; then
-            echo 'SHA-256 verification failed for the macOS disk image.' >&2
-            return 1
-        fi
-    elif [[ "${KIN_ALLOW_UNVERIFIED:-0}" == 1 ]]; then
-        echo 'Checksum unavailable. Proceeding via KIN_ALLOW_UNVERIFIED.' >&2
-    else
-        echo "SHA256SUMS.txt does not contain an entry for ${download_url##*/}." >&2
+    dmg="$temp_dir/$filename"
+    echo "[3/4] Downloading and verifying $filename…"
+    curl -fsSL --proto '=https' --proto-redir '=https' -o "$dmg" "$download_url" || return
+    actual_hash="$(shasum -a 256 < "$dmg" | awk '{print $1}')" || return
+    if [[ "$expected_hash" != "$actual_hash" ]]; then
+        echo 'SHA-256 verification failed for the macOS disk image.' >&2
         return 1
     fi
 
     echo '[4/4] Verifying and installing KIN.app…'
     mount_point="$temp_dir/mount"
-    mkdir "$mount_point"
-    hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "$dmg"
-    install_app_bundle "$mount_point/KIN.app" /Applications
+    mkdir "$mount_point" || return
+    hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "$dmg" || return
+    install_app_bundle "$mount_point/KIN.app" /Applications || return
     echo 'Installed. Open /Applications/KIN.app to launch.'
 )
 

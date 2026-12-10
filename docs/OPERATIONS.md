@@ -87,13 +87,13 @@ The Linux installer selects an exact version and architecture and requires a mat
 
 ### macOS release installer
 
-The macOS installer selects the exact Apple Silicon DMG for the release, mounts it read-only under a private temporary directory, and verifies the staged app’s signature and bundle identifier before replacing `/Applications/KIN.app`. Gatekeeper also assesses the staged app. A failed replacement restores the previous app when its original destination is available. If restoration fails, the installer prints the path to the preserved previous copy. [Apple’s code-signing and Gatekeeper guide](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html)
+The macOS installer selects the exact Apple Silicon DMG and requires one matching entry in `SHA256SUMS.txt` before downloading it. It checks the downloaded DMG against that hash before mounting it read-only. Gatekeeper assesses the staged app, and the installer verifies its signature and bundle identifier before replacing `/Applications/KIN.app`. A failed replacement restores the previous app when its original destination is available. If restoration fails, the installer prints the path to the preserved previous copy. [Apple’s code-signing and Gatekeeper guide](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html)
 
-Run `bash scripts/test-mac-installer.sh` to exercise stage verification, lock contention, and rollback with temporary app bundles. Signed installation is a separate acceptance check.
+Run `bash scripts/test-mac-installer.sh` to exercise release asset checks, stage verification, lock contention, and rollback with temporary app bundles. Signed installation is a separate acceptance check.
 
 ### Windows release installer
 
-The Windows installer accepts `latest` or a stable tag such as `v0.1.4`. It checks the exact GitHub asset URLs and reads the checksum entry before downloading setup. It requires a valid, timestamped Authenticode signature before launch, including when `KIN_ALLOW_UNVERIFIED=1` permits a missing checksum. Run `powershell -File scripts/test-windows-installer.ps1` to exercise these decisions with disposable files and mocked downloads, signature results, and installer launch.
+The Windows installer accepts `latest` or a stable tag such as `v0.1.4`. It checks the exact GitHub asset URLs and requires one matching entry in `SHA256SUMS.txt` before downloading setup. Before launch it verifies both the downloaded hash and a valid, timestamped Authenticode signature. Run `powershell -File scripts/test-windows-installer.ps1` to exercise these decisions with disposable files and mocked downloads, signature results, and installer launch.
 
 ### GitHub desktop release drafts
 

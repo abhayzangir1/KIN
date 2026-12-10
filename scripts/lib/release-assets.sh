@@ -22,3 +22,14 @@ select_asset() {
     fi
     printf '%s' "$match"
 }
+
+release_asset_sha256() {
+    local manifest="$1" filename="$2"
+    awk -v f="$filename" '
+        $2 == f { count++; hash = $1; fields = NF }
+        END {
+            if (count != 1 || fields != 2 || length(hash) != 64 || hash !~ /^[0-9A-Fa-f]+$/) exit 1
+            print tolower(hash)
+        }
+    ' "$manifest"
+}

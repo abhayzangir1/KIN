@@ -80,8 +80,8 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/test-linux-installer.sh
 
-      - name: Test macOS release installer
-        if: runner.os == 'macOS'
+      - name: Test macOS release installer with mocked platform tools
+        if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'X64')
         run: bash scripts/test-mac-installer.sh
 
       - name: Test Windows release installer

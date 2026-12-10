@@ -75,13 +75,7 @@ fi
 
 echo -e "\033[1;33m[2/4] Reading SHA-256 checksum...\033[0m"
 curl -fsSL --proto '=https' --proto-redir '=https' -o "${TEMP_DIR}/SHA256SUMS.txt" "${CHECKSUM_URL}"
-if ! EXPECTED_HASH="$(awk -v f="${FILE_NAME}" '
-    $2 == f { count++; hash = $1; fields = NF }
-    END {
-        if (count != 1 || fields != 2 || length(hash) != 64 || hash !~ /^[0-9A-Fa-f]+$/) exit 1
-        print tolower(hash)
-    }
-' "${TEMP_DIR}/SHA256SUMS.txt")"; then
+if ! EXPECTED_HASH="$(release_asset_sha256 "${TEMP_DIR}/SHA256SUMS.txt" "$FILE_NAME")"; then
     echo "Release must contain one valid SHA-256 checksum for ${FILE_NAME}." >&2
     exit 1
 fi
