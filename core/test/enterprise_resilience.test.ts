@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { TaskRepository } from '../src/domain/task_repository.js';
@@ -10,6 +10,11 @@ import { ModelGateway } from '../src/execution/model_gateway.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+
+vi.mock('node:os', async importOriginal => {
+  const real = await importOriginal<typeof os>();
+  return { ...real, freemem: vi.fn(real.freemem) };
+});
 
 describe('KIN Enterprise Resilience & Crash Recovery Suite', () => {
   let db: KinDatabase;
@@ -334,62 +339,43 @@ describe('KIN Enterprise Resilience & Crash Recovery Suite', () => {
   });
 
   it('coalesces rapid wakeup events with 100ms debounce in WakeupQueue', async () => {
-    let dispatchCount = 0;
-    let lastCoalescedCount = 0;
-
-    const queue = new WakeupQueue(100, async (event, coalesced) => {
-      dispatchCount++;
-      lastCoalescedCount = coalesced;
+    vi.useFakeTimers();
+    vi.mocked(os.freemem).mockReturnValue(1024 ** 3);
+    const dispatch = vi.fn();
+    const queue = new WakeupQueue(100, dispatch);
+    const enqueue = (id: string, source: 'message' | 'schedule' | 'manual') => queue.enqueue({
+      id, agentId: 'agent-worker', channelId: 'chan-general', timestamp: Date.now(), source,
     });
 
-    // Enqueue rapid events for the same agent, channel & source
-    queue.enqueue({
-      id: 'evt-1',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-2',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-3',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
+    try {
+      expect(enqueue('evt-1', 'message').action).toBe('scheduled');
+      expect(enqueue('evt-2', 'message').action).toBe('coalesced');
+      expect(enqueue('evt-3', 'message').coalescedCount).toBe(3);
+      expect(queue.getQueueSize()).toBe(1);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(dispatch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'evt-3' }), 3);
+      expect(queue.getQueueSize()).toBe(0);
 
-    expect(queue.getQueueSize()).toBe(1);
+      enqueue('evt-4', 'schedule');
+      enqueue('evt-5', 'manual');
+      expect(queue.getQueueSize()).toBe(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(dispatch).toHaveBeenCalledTimes(3);
 
-    // Wait 250ms for debounce timer to fire
-    await new Promise((resolve) => setTimeout(resolve, 250));
-
-    expect(dispatchCount).toBe(1);
-    expect(lastCoalescedCount).toBe(3);
-    expect(queue.getQueueSize()).toBe(0);
-
-    // Verify distinct event sources do NOT overwrite each other
-    queue.enqueue({
-      id: 'evt-4',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'schedule',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-5',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'manual',
-      timestamp: Date.now(),
-    });
-    expect(queue.getQueueSize()).toBe(2);
+      vi.mocked(os.freemem).mockReturnValue(0);
+      expect(enqueue('evt-6', 'schedule').action).toBe('deferred_memory');
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(dispatch).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dispatch).toHaveBeenCalledTimes(4);
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'evt-6' }), 1);
+    } finally {
+      queue.clear();
+      vi.mocked(os.freemem).mockReset();
+      vi.useRealTimers();
+    }
   });
 
   it('persists and retrieves formal agent evaluations and managed credentials', () => {

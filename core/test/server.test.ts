@@ -657,14 +657,29 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
   });
 
   it('POST /api/projects/:id/git/review triggers AI code review of changed files', async () => {
-    const reviewRes = await fetch(`http://127.0.0.1:${port}/api/projects/proj-kin/git/review`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: 'package.json' }),
+    const tracked = path.join(testProjectDir, 'README.md');
+    const original = fs.readFileSync(tracked);
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockResolvedValue({
+      provider: 'ollama', modelId: 'ollama/fixture', durationMs: 1,
+      content: 'NEEDS CHANGES', tokensUsed: { promptTokens: 10, completionTokens: 2, totalTokens: 12 },
     });
-    expect(reviewRes.status).toBe(200);
-    const reviewData: any = await reviewRes.json();
-    expect(reviewData.review).toBeDefined();
+    try {
+      fs.unlinkSync(tracked);
+      const reviewRes = await fetch(`http://127.0.0.1:${port}/api/projects/proj-kin/git/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'README.md' }),
+      });
+      expect(reviewRes.status).toBe(200);
+      expect(await reviewRes.json()).toMatchObject({ review: 'NEEDS CHANGES', verdict: 'CHANGES_REQUESTED' });
+      expect(invoke).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        disableFallback: true,
+        messages: [expect.objectContaining({ content: expect.stringContaining('deleted file mode') })],
+      }));
+    } finally {
+      invoke.mockRestore();
+      fs.writeFileSync(tracked, original);
+    }
   }, 150000);
 
   it('Rejects prefix-collision directory traversal attempts outside project jail', async () => {

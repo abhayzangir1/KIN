@@ -196,7 +196,11 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
   });
 
   it('WorktreeManager supports getHeadSha, undoLastTurn, redoLastTurn, and forkWorktree', async () => {
-    const repoDir = mkTempDir('kin-git-wt-');
+    const wrapper = mkTempDir('kin-git-wt-');
+    const canonicalRepo = path.join(wrapper, 'repo');
+    const repoDir = path.join(wrapper, 'project-alias');
+    fs.mkdirSync(canonicalRepo);
+    fs.symlinkSync(canonicalRepo, repoDir, process.platform === 'win32' ? 'junction' : 'dir');
     execFileSync('git', ['init', '--initial-branch=main'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.name', 'KIN Test'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.email', 'test@kin.local'], { cwd: repoDir });

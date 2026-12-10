@@ -143,6 +143,7 @@ jobs:
         run: |
           sudo snap install chromium
           echo 'KIN_BROWSER_PATH=/snap/bin/chromium' >> "$GITHUB_ENV"
+          echo "KIN_BROWSER_FIXTURE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Gate 1 — TypeScript Typecheck
         run: npm run typecheck

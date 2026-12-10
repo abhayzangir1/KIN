@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/codex/release-candidate/') }}
 
 jobs:
   npm-advisories:
@@ -74,6 +74,7 @@ jobs:
         run: |
           sudo snap install chromium
           echo 'KIN_BROWSER_PATH=/snap/bin/chromium' >> "$GITHUB_ENV"
+          echo "KIN_BROWSER_FIXTURE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Test Linux release installer
         if: runner.os == 'Linux'

@@ -160,7 +160,9 @@ describe('Connectors Manager & MCP End-to-End Test Suite', () => {
     const client = new McpClientManager(tempDir);
     try {
       const data = path.resolve(getDataDirectory());
-      expect(path.relative(tempGlobalDir, data)).not.toMatch(/^\.\./);
+      const expectedBase = process.platform === 'darwin' ? path.join(fakeHome, 'Library', 'Application Support')
+        : path.join(tempGlobalDir, process.platform === 'win32' ? 'app-data' : 'xdg-data');
+      expect(data).toBe(path.join(expectedBase, 'kin'));
       const loaded = await client.loadConfiguredServers();
       expect(loaded.map(tool => tool.serverName).sort()).toEqual(['alternate', 'primary']);
       const config = path.join(data, 'mcp.json');
@@ -171,7 +173,7 @@ describe('Connectors Manager & MCP End-to-End Test Suite', () => {
       expect(fs.readFileSync(path.join(legacyDir, 'mcp_servers.json'), 'utf8')).toBe(oldAlternate);
       expect(fs.readFileSync(path.join(legacyDir, 'mcp.json'), 'utf8')).toBe(oldPrimary);
     } finally {
-      client.shutdown();
+      await client.shutdown();
       vi.unstubAllEnvs();
     }
   });

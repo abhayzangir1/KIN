@@ -9,14 +9,22 @@ export function normalizeFsPath(p: string): string {
   return resolved;
 }
 
-function resolveCanonicalForJail(p: string): string {
-  const abs = path.resolve(p);
-  if (fs.existsSync(abs)) {
-    try {
-      return normalizeFsPath(fs.realpathSync(abs));
-    } catch {}
+function resolveCanonicalForJail(p: string): string | undefined {
+  let current = path.resolve(p);
+  const missingSegments: string[] = [];
+  try {
+    for (;;) {
+      if (fs.lstatSync(current, { throwIfNoEntry: false })) {
+        return normalizeFsPath(path.join(fs.realpathSync(current), ...missingSegments.reverse()));
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
+  } catch {
+    return undefined;
   }
-  return normalizeFsPath(abs);
 }
 
 export function isSameFsPath(a: string, b: string): boolean {
@@ -28,6 +36,7 @@ export function isSameFsPath(a: string, b: string): boolean {
 export function isPathWithinRoot(target: string, root: string): boolean {
   const normTarget = resolveCanonicalForJail(target);
   const normRoot = resolveCanonicalForJail(root);
+  if (normTarget === undefined || normRoot === undefined) return false;
   const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
   const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
   if (cmpTarget === cmpRoot) return true;

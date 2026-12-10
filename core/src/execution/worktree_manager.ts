@@ -342,7 +342,7 @@ export class WorktreeManager {
   private async checkIsGitRepo(dir: string): Promise<boolean> {
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
-      return isSameFsPath(fs.realpathSync(stdout.trim()), dir);
+      return isSameFsPath(fs.realpathSync(stdout.trim()), fs.realpathSync(dir));
     } catch {
       return false;
     }

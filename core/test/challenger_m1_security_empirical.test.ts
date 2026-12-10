@@ -270,6 +270,10 @@ describe('Milestone 1 Adversarial Security Challenger: Empirical Stress Harness'
 
     it('blocks writing sensitive files or writing outside worktree root via jailedFs', async () => {
       const toolEngine = new ToolEngine(db);
+      const workspace = path.join(tempDir, 'workspace');
+      const alias = path.join(tempDir, 'workspace-alias');
+      fs.mkdirSync(workspace);
+      fs.symlinkSync(workspace, alias, process.platform === 'win32' ? 'junction' : 'dir');
 
       const createRes = toolEngine.createTool({
         name: 'write_probe',
@@ -285,6 +289,12 @@ describe('Milestone 1 Adversarial Security Challenger: Empirical Stress Harness'
       });
       expect(createRes.success).toBe(true);
 
+      const result = await toolEngine.executeTool('write_probe', { target: 'notes.txt', content: 'fixture' }, {
+        projectId: 'proj-challenger', worktreeRoot: alias,
+      });
+      expect(result.success).toBe(true);
+      expect(fs.readFileSync(path.join(workspace, 'notes.txt'), 'utf8')).toBe('fixture');
+
       const forbiddenWrites = [
         { target: '.env', content: 'ATTACKER=1', pattern: /sensitive file blocked/i },
         { target: 'vault.key', content: 'BADKEY', pattern: /sensitive file blocked/i },
@@ -295,7 +305,7 @@ describe('Milestone 1 Adversarial Security Challenger: Empirical Stress Harness'
         const execRes = await toolEngine.executeTool(
           'write_probe',
           { target: item.target, content: item.content },
-          { projectId: 'proj-challenger', worktreeRoot: tempDir }
+          { projectId: 'proj-challenger', worktreeRoot: alias }
         );
 
         expect(execRes.success).toBe(false);

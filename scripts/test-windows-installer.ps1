@@ -130,3 +130,6 @@ try {
         Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }
+
+# An expected fixture failure must not become the suite's exit status.
+exit 0

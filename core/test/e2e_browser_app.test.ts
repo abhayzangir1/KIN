@@ -16,7 +16,7 @@ import { SecretVault } from '../src/security/secret_vault.js';
 import { CredentialScanner } from '../src/security/credential_scanner.js';
 
 describe('KIN End-to-End Browser Application Smoke Test', () => {
-  const tempRoot = fs.realpathSync(os.tmpdir());
+  const tempRoot = fs.realpathSync(process.env.KIN_BROWSER_FIXTURE_ROOT || os.tmpdir());
   let tempDir: string;
   let testDbPath: string;
   let server: CoreServer;
