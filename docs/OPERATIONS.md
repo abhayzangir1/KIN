@@ -165,7 +165,9 @@ Use KIN's built-in hot SQLite `VACUUM INTO` endpoint (`GET /api/system/backup`) 
 sqlite3 kin_storage.sqlite ".backup kin_backup_$(date +%Y%m%d).sqlite"
 ```
 
-To restore a snapshot, keep a separate backup of the current profile, then use **Settings → Database & WAL → Restore Snapshot**. Close other KIN instances using that profile and restart after staging completes. Startup rechecks the snapshot and checkpoints any live WAL before replacing the database. If startup reports an invalid staged snapshot, stop KIN and move `<database>.pending_restore` to a recovery folder before restarting with the current database.
+To restore a snapshot, keep a separate backup of the current profile, then use **Settings → Database & WAL → Restore Snapshot**. Close other KIN instances using that profile and restart after staging completes. Startup rechecks the staged file, checkpoints any live WAL, and saves the previous database beside the active file as `kin_storage.sqlite.pre-restore-*/kin_storage.sqlite` before replacing it. The daemon logs the recovery path after the restore. To undo the database restore, stage that recovery file the same way and restart again. KIN retains recovery snapshots from earlier restores. These snapshots cover the database, so keep the rest of the profile, including the vault key, separately.
+
+If startup reports an invalid staged snapshot, stop KIN and move `<database>.pending_restore` to a recovery folder before restarting with the current database. If the restored database prevents KIN from opening the workspace, stop KIN and keep copies of the current database and its journal files before staging a copy of the preserved snapshot at `<database>.pending_restore`. Restart to run the same validation and replacement checks.
 
 ---
 

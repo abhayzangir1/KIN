@@ -60,9 +60,7 @@ export function isSensitivePattern(rawPath: string, baseName?: string): boolean 
     base === 'id_ed25519' ||
     base === 'id_ecdsa' ||
     base === 'id_dsa' ||
-    base === 'kin_storage.sqlite' ||
-    base === 'kin_storage.sqlite-wal' ||
-    base === 'kin_storage.sqlite-shm' ||
+    base.startsWith('kin_storage.sqlite') ||
     base.endsWith('.sqlite') ||
     base.endsWith('.sqlite3') ||
     base.endsWith('.sqlite-wal') ||

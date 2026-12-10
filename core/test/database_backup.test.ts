@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { applyPendingRestore, maxRestoreBytes, stageRestoreSnapshot } from '../src/storage/database_backup.js';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
+import { isSensitivePattern } from '../src/security/path_jail.js';
 
 const tempRoot = fs.realpathSync(tmpdir());
 
@@ -53,6 +54,11 @@ describe('SQLite snapshot staging and restart', () => {
     }
   }
 
+  function recoverySnapshots(): string[] {
+    return fs.readdirSync(profile).filter(name => name.startsWith('kin_storage.sqlite.pre-restore-')).map(name =>
+      path.join(profile, name, 'kin_storage.sqlite'));
+  }
+
   it('preserves a staged snapshot through invalid, interrupted, and oversized uploads', async () => {
     await stageRestoreSnapshot(database, upload(fixture));
     await expect(stageRestoreSnapshot(database, upload(Buffer.alloc(120)))).rejects.toMatchObject({ status: 400 });
@@ -71,7 +77,7 @@ describe('SQLite snapshot staging and restart', () => {
     expect(readMarker(database)).toBe('live data');
   });
 
-  it('replaces the database on reopen and consumes the complete staged snapshot', async () => {
+  it('preserves the prior database when restoring and can restore the recovery snapshot', async () => {
     await stageRestoreSnapshot(database, upload(fixture));
     expect(readMarker(database)).toBe('live data');
     const restarted = new KinDatabase(database);
@@ -81,6 +87,23 @@ describe('SQLite snapshot staging and restart', () => {
     } finally {
       restarted.close();
     }
+    const snapshots = recoverySnapshots();
+    expect(snapshots).toHaveLength(1);
+    const [recovery] = snapshots;
+    expect(readMarker(recovery)).toBe('live data');
+    expect(isSensitivePattern(path.dirname(recovery))).toBe(true);
+    expect(isSensitivePattern(recovery)).toBe(true);
+    expect(isSensitivePattern(`${recovery}.preparing-journal`)).toBe(true);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(path.dirname(recovery)).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(recovery).mode & 0o777).toBe(0o600);
+    }
+
+    await stageRestoreSnapshot(database, upload(fs.readFileSync(recovery)));
+    applyPendingRestore(database);
+    expect(readMarker(database)).toBe('live data');
+    expect(readMarker(recovery)).toBe('live data');
+    expect(recoverySnapshots().map(readMarker).sort()).toEqual(['in snapshot', 'live data']);
   });
 
   it('preserves both files when the staged snapshot is corrupt', async () => {
@@ -89,6 +112,7 @@ describe('SQLite snapshot staging and restart', () => {
     expect(() => applyPendingRestore(database)).toThrow('Staged SQLite snapshot failed verification');
     expect(readMarker(database)).toBe('live data');
     expect(fs.statSync(pending).size).toBe(100);
+    expect(recoverySnapshots()).toEqual([]);
   });
 
   it('keeps the snapshot staged while another connection writes to the live database', async () => {
@@ -103,5 +127,16 @@ describe('SQLite snapshot staging and restart', () => {
     }
     expect(readMarker(database)).toBe('in-flight change');
     expect(fs.readFileSync(pending).equals(fixture)).toBe(true);
+    expect(recoverySnapshots()).toEqual([]);
+  });
+
+  it('keeps both files intact when the live database has another filesystem link', async () => {
+    await stageRestoreSnapshot(database, upload(fixture));
+    const linked = path.join(profile, 'linked.sqlite');
+    fs.linkSync(database, linked);
+    expect(() => applyPendingRestore(database)).toThrow('live database must be a regular file');
+    expect(readMarker(linked)).toBe('live data');
+    expect(fs.readFileSync(pending).equals(fixture)).toBe(true);
+    expect(recoverySnapshots()).toEqual([]);
   });
 });

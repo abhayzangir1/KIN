@@ -1520,7 +1520,7 @@ export const SettingsModal: React.FC = () => {
                   )}
                   <div className="pt-2 border-t border-kin-border flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[11px] text-kin-muted">
-                      Download a consistent SQLite snapshot or restore from a backup file.
+                      Download a consistent SQLite snapshot or stage a restore. KIN saves the previous database before applying a restore on restart.
                     </div>
                     <div className="flex items-center space-x-2">
                       <button

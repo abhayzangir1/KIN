@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import { existsSync, lstatSync, renameSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdtempSync, openSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -27,6 +27,32 @@ export function verifyRestoreSnapshot(file: string): void {
   }
 }
 
+function preserveDatabaseBeforeRestore(current: DatabaseSync, dbPath: string): string {
+  const recoveryDir = mkdtempSync(path.join(path.dirname(dbPath), 'kin_storage.sqlite.pre-restore-'));
+  const recoveryFile = path.join(recoveryDir, 'kin_storage.sqlite');
+  const temporary = path.join(recoveryDir, 'kin_storage.sqlite.preparing');
+  try {
+    current.prepare('VACUUM INTO ?').run(temporary);
+    if (process.platform !== 'win32') chmodSync(temporary, 0o600);
+    const handle = openSync(temporary, 'r+');
+    try {
+      fsyncSync(handle);
+    } finally {
+      closeSync(handle);
+    }
+    renameSync(temporary, recoveryFile);
+    return recoveryFile;
+  } catch (error) {
+    try {
+      for (const suffix of ['', '-journal']) rmSync(temporary + suffix, { force: true });
+      rmdirSync(recoveryDir);
+    } catch (cleanupError) {
+      console.warn('[restore] Could not clear the incomplete recovery snapshot:', cleanupError);
+    }
+    throw new Error('Could not preserve the current database before restore. The staged snapshot was kept.', { cause: error });
+  }
+}
+
 export function applyPendingRestore(dbPath: string): void {
   const pending = `${dbPath}.pending_restore`;
   const entry = lstatSync(pending, { throwIfNoEntry: false });
@@ -40,11 +66,16 @@ export function applyPendingRestore(dbPath: string): void {
 
   // Checkpoint and exit WAL mode before replacing the database. SQLite needs
   // an exclusive lock for the mode change, so an active connection can block a restore.
-  if (existsSync(dbPath)) {
-    const current = new DatabaseSync(dbPath);
+  const live = lstatSync(dbPath, { throwIfNoEntry: false });
+  let recoveryFile: string | undefined;
+  if (live) {
+    if (!live.isFile() || live.nlink !== 1) throw new Error('The live database must be a regular file before restore.');
+    const current = new DatabaseSync(dbPath, { timeout: 0 });
     try {
+      current.exec('PRAGMA trusted_schema = OFF');
       const mode = current.prepare('PRAGMA journal_mode = DELETE').get();
       if (mode?.journal_mode !== 'delete') throw new Error('Could not checkpoint the active database for restore.');
+      recoveryFile = preserveDatabaseBeforeRestore(current, dbPath);
     } finally {
       current.close();
     }
@@ -53,6 +84,7 @@ export function applyPendingRestore(dbPath: string): void {
     throw new Error('SQLite journal files are still present. Close other KIN instances before restoring.');
   }
   renameSync(pending, dbPath);
+  if (recoveryFile) console.info('[restore] Previous database preserved at', recoveryFile);
 }
 
 export async function stageRestoreSnapshot(dbPath: string, chunks: AsyncIterable<Buffer>): Promise<void> {

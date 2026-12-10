@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -407,6 +407,9 @@ try {
   const body = await restored.text();
   assert.ok(JSON.parse(body).credentials.some(entry => entry.id === credentialId));
   assert.ok(!body.includes('disposable-ci-fixture-credential'));
+  const backup = await request('/api/system/backup', { headers: auth });
+  assert.equal(backup.status, 200);
+  const backupBytes = await backup.arrayBuffer();
   const planned = await request('/api/projects/proj-kin/goals', {
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ title: 'Document the operating system', description: originalMessage }),
@@ -428,8 +431,30 @@ try {
   assert.equal(savedTask?.title, operatorTask.title);
   assert.equal(savedTask?.description, operatorTask.description);
   assert.equal(savedTask?.status, 'ready');
+
+  async function stageSnapshot(bytes) {
+    const response = await request('/api/system/restore', {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/octet-stream', 'x-kin-restore': '1' },
+      body: bytes,
+    });
+    assert.equal(response.status, 200, await response.text());
+  }
+  await stageSnapshot(backupBytes);
+  assert.equal((await request(`/api/goals/${operatorGoal.id}`, { headers: auth })).status, 200);
   await stopSidecar();
-  console.log('Isolated sidecar verified: profile and database ownership, workspace data preservation across restart, fresh project state, embedded UI, origin checks, default-deny provider and OAuth verification, authenticated events and MCP, standard connector execution without Node on PATH, vault recovery, and shutdown.');
+  address = await startSidecar();
+  assert.equal((await request(`/api/goals/${operatorGoal.id}`, { headers: auth })).status, 404);
+  const recoveryDirs = (await readdir(data)).filter(name => name.startsWith('kin_storage.sqlite.pre-restore-'));
+  assert.equal(recoveryDirs.length, 1);
+  await stageSnapshot(await readFile(path.join(data, recoveryDirs[0], 'kin_storage.sqlite')));
+  await stopSidecar();
+  address = await startSidecar();
+  const recoveredGoal = await request(`/api/goals/${operatorGoal.id}`, { headers: auth });
+  assert.equal(recoveredGoal.status, 200);
+  assert.deepEqual((await recoveredGoal.json()).goal, operatorGoal);
+  await stopSidecar();
+  console.log('Isolated sidecar verified: profile and database ownership, workspace data preservation across restart, embedded UI, origin checks, default-deny provider and OAuth verification, authenticated events and MCP, standard connector execution without Node on PATH, vault recovery, database restore and rollback, and shutdown.');
 } catch (err) {
   if (output) console.error(output);
   throw err;

@@ -85,7 +85,7 @@ Runs SQLite maintenance (`PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA optimize`
 Streams an online SQLite `VACUUM INTO` snapshot download.
 
 ### `POST /api/system/restore`
-Uploads a standalone SQLite snapshot of up to 256 MiB. KIN checks SQLite integrity and the required KIN tables before staging it for the next restart. A rejected or interrupted upload preserves any previously staged snapshot. Send `x-kin-restore: 1` together with the normal IPC authentication headers.
+Uploads a standalone SQLite snapshot of up to 256 MiB. KIN checks SQLite integrity and the required KIN tables before staging it for the next restart. A rejected or interrupted upload preserves any previously staged snapshot. Before applying a restore, startup preserves the current database in a recovery snapshot. Send `x-kin-restore: 1` together with the normal IPC authentication headers. [Database recovery](./OPERATIONS.md#performing-safe-backups)
 
 ### `POST /api/system/dialog/browse-folder`
 Opens the native host folder picker dialog and returns the selected directory path.
