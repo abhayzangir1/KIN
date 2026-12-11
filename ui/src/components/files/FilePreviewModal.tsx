@@ -81,7 +81,7 @@ export async function downloadPreviewFileTarget(params: {
           ? `${safeUrl}&download=true`
           : `${safeUrl}?download=true`
         : safeUrl;
-      const res = await fetch(dlUrl, { headers });
+      const res = await fetch(dlUrl, { headers, redirect: 'error' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const objUrl = URL.createObjectURL(blob);
@@ -331,8 +331,16 @@ export const FilePreviewModal: React.FC = () => {
   const previewCleanPath = previewFile?.path
     ? previewFile.path.replace(/^file:\/\/\//, '').replace(/#[L\d-]+$/i, '')
     : undefined;
+  const previewName = previewFile?.filename || (previewFile as any)?.name || '';
+  const pdfPreview = isPdf(previewName, previewFile?.mimeType);
+  const embeddedMime = pdfPreview ? 'application/pdf' : isImage(previewName, previewFile?.mimeType || '')
+    ? (previewFile?.mimeType || 'image/png') : undefined;
+  const embeddedUrl = embeddedMime && previewFile?.contentBase64
+    ? `data:${embeddedMime};base64,${previewFile.contentBase64}`
+    : undefined;
   const candidateRawUrl =
     previewFile?.url ||
+    embeddedUrl ||
     (previewCleanPath && activeProjectId
       ? `/api/projects/${encodeURIComponent(activeProjectId)}/artifacts?path=${encodeURIComponent(previewCleanPath)}&raw=true`
       : undefined);
@@ -341,7 +349,6 @@ export const FilePreviewModal: React.FC = () => {
     [candidateRawUrl]
   );
   const [mediaPreview, setMediaPreview] = useState<{ source: string; url: string; pdf: boolean }>();
-  const pdfPreview = isPdf(previewFile?.filename || (previewFile as any)?.name || '', previewFile?.mimeType);
   const blobPreviewUrl = mediaPreview?.source === resolvedRawUrl && mediaPreview.pdf === pdfPreview
     ? mediaPreview.url
     : undefined;
@@ -694,14 +701,14 @@ export const FilePreviewModal: React.FC = () => {
               <Shield className="w-10 h-10 text-rose-400 mx-auto" />
               <div className="text-sm font-semibold text-kin-text">Blocked Unsafe Preview URL</div>
               <p className="text-xs text-kin-muted max-w-md mx-auto">
-                The supplied file URL uses an unpermitted or unsafe scheme and was blocked for security.
+                Preview files from the current KIN project or attach a local copy.
               </p>
             </div>
           ) : isImg ? (
             <div className="overflow-auto max-w-full max-h-full flex items-center justify-center">
-              {effectiveUrl || previewFile.contentBase64 ? (
+              {effectiveUrl ? (
                 <img
-                  src={effectiveUrl || `data:${mimeType || 'image/png'};base64,${previewFile.contentBase64}`}
+                  src={effectiveUrl}
                   alt={filename}
                   style={{ transform: `scale(${zoomLevel})`, transition: 'transform 0.15s ease-out' }}
                   className="max-h-[70vh] max-w-full object-contain rounded-lg shadow-lg border border-kin-border select-none"
@@ -714,9 +721,9 @@ export const FilePreviewModal: React.FC = () => {
             </div>
           ) : isDocPdf ? (
             /* 2. PDF Viewer */
-            (effectiveUrl || previewFile.contentBase64) ? (
+            effectiveUrl ? (
               <iframe
-                src={effectiveUrl || `data:application/pdf;base64,${previewFile.contentBase64}`}
+                src={effectiveUrl}
                 title={filename}
                 style={{ backgroundColor: '#ffffff' }}
                 className="w-full h-full rounded-xl border border-kin-border bg-kin-surface"
@@ -728,7 +735,7 @@ export const FilePreviewModal: React.FC = () => {
                 <p className="text-xs text-kin-muted max-w-md mx-auto">
                   {previewError
                     ? `PDF preview unavailable (${previewError}). You can download the document to open in your system reader.`
-                    : 'PDF preview requires direct file URL. You can download the document to open in your system reader.'}
+                    : resolvedRawUrl ? 'Loading PDF preview…' : 'Attach a local PDF to preview it here.'}
                 </p>
                 <button
                   type="button"

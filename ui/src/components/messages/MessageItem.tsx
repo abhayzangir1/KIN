@@ -73,7 +73,7 @@ export async function downloadMessageAttachment(
         headers['Authorization'] = `Bearer ${token}`;
       }
     }
-    const res = await fetch(resolvedUrl, { headers });
+    const res = await fetch(resolvedUrl, { headers, redirect: 'error' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     const objUrl = URL.createObjectURL(blob);

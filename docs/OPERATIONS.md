@@ -184,6 +184,8 @@ The desktop shell verifies the daemon it launches before issuing an in-memory se
 
 Keep the vault key with the profile when planning recovery. A SQLite backup contains encrypted credentials and omits the vault key. A Windows-protected key requires the Windows credentials and DPAPI profile that can unlock it. An unreadable key stops startup before database migration. If the key is missing, KIN checks the live database, any staged restore, and saved browser cookies before making a new key. A profile with encrypted credentials or keyed audit records requires the original key file or the original `KIN_VAULT_KEY` override. If those are unavailable, preserve the original profile for recovery and reauthorize providers in a new profile.
 
+Attachment preview and download use the local project file API or embedded content. Attach a local copy to preview a file from an external URL. HTML previews run in a sandbox, and Markdown previews render embedded raster images. Markdown links open only when selected.
+
 Global MCP connectors use `mcp.json` in the current data directory. On the default profile's first MCP load, KIN imports connector entries from the legacy home-directory files `~/.kin/mcp_servers.json` and `~/.kin/mcp.json` if the profile has no MCP config. The primary legacy file takes precedence for matching names. The original files stay available for recovery. An explicit `KIN_DATA_DIR` starts with its own connector configuration.
 
 On Windows, KIN retries connector edits when a temporary file lock prevents replacing `mcp.json`. If the lock outlasts the retries, the existing configuration stays in place and the edit returns an error. Release the file lock before retrying the edit.

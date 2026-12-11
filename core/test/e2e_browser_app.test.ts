@@ -43,6 +43,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
   let context: BrowserContext;
   let page: Page;
   let downloadDir: string;
+  let previewProbe: ReturnType<typeof createServer> | undefined;
 
   function findBrowserExecutable(): string {
     const configuredBrowser = process.env.KIN_BROWSER_PATH;
@@ -117,6 +118,11 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
       try {
         if (server) await server.stop();
       } finally {
+        if (previewProbe) {
+          const probe = previewProbe;
+          previewProbe = undefined;
+          await new Promise<void>(resolve => probe.close(() => resolve()));
+        }
         releaseFixture.options = undefined;
         vi.unstubAllEnvs();
         const cleanup = fs.realpathSync(tempDir);
@@ -220,44 +226,78 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     expect(fatalErrors.length).toBe(0);
   });
 
-  it('renders an uploaded HTML attachment without executing scripts or loading externally referenced content', async () => {
+  it('renders local attachments while keeping preview network requests on the KIN file API', async () => {
     await page.evaluateOnNewDocument(() => localStorage.setItem('kin_onboarding_dismissed', '1'));
     await page.goto(`${baseUrl}/#token=${ipcToken}`, { waitUntil: 'domcontentloaded' });
 
     const htmlFilename = 'static-preview-fixture.html';
     const nonPdfFilename = 'wrong-file-type.pdf';
-    const probeUrl = `${baseUrl}/api/health?previewProbe=fixture`;
-    const probeResponses: string[] = [];
-    page.on('response', (response) => {
-      if (response.url() === probeUrl) probeResponses.push(response.url());
+    const markdownFilename = 'markdown-preview-fixture.md';
+    const receivedProbeRequests: string[] = [];
+    const probe = createServer((request, response) => {
+      receivedProbeRequests.push(request.url || '');
+      response.writeHead(204).end();
+    });
+    previewProbe = probe;
+    await new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', resolve);
+    });
+    const probeAddress = probe.address();
+    if (!probeAddress || typeof probeAddress === 'string') throw new Error('The preview network fixture did not start');
+    const htmlProbeUrl = `http://127.0.0.1:${probeAddress.port}/html`;
+    const markdownProbeUrl = `http://127.0.0.1:${probeAddress.port}/markdown`;
+    const remoteFilename = 'remote-reference.txt';
+    const remoteUrl = 'https://attachments.example.invalid/remote-reference.txt';
+    const embeddedFilename = 'embedded-wrong-file-type.pdf';
+    const embeddedBase64 = Buffer.from('Plain text in an inline PDF attachment').toString('base64');
+    const validPdfFilename = 'embedded-valid.pdf';
+    const pdfObjects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = pdfObjects.map((body, index) => {
+      const offset = pdf.length;
+      pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+      return `${String(offset).padStart(10, '0')} 00000 n \n`;
+    });
+    const xrefOffset = pdf.length;
+    pdf += `xref\n0 4\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    const probeRequests: string[] = [];
+    page.on('request', (request) => {
+      if ([markdownProbeUrl, remoteUrl].includes(request.url())) probeRequests.push(request.url());
     });
     const raster = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
     const htmlPath = path.join(tempDir, htmlFilename);
     const nonPdfPath = path.join(tempDir, nonPdfFilename);
+    const markdownPath = path.join(tempDir, markdownFilename);
     fs.writeFileSync(htmlPath, `<!doctype html>
-      <style>#preview-heading { color: rgb(12, 34, 56); background-image: url('${probeUrl}'); }</style>
+      <style>#preview-heading { color: rgb(12, 34, 56); background-image: url('${htmlProbeUrl}'); }</style>
       <h1 id="preview-heading">Static preview fixture</h1>
       <img id="embedded-image" alt="Embedded image" src="${raster}">
-      <img id="external-image" alt="Remote image" src="${probeUrl}">
-      <a id="external-link" href="${probeUrl}">External link</a>
+      <img id="external-image" alt="Remote image" src="${htmlProbeUrl}">
+      <a id="external-link" href="${htmlProbeUrl}">External link</a>
       <script>document.querySelector('h1').textContent = 'Script executed';</script>`);
     fs.writeFileSync(nonPdfPath, 'A plain text attachment without a PDF header.');
+    fs.writeFileSync(markdownPath, `# Markdown fixture\n\n![Local raster](${raster})\n![Network reference](${markdownProbeUrl})\n[Manual reference](${markdownProbeUrl})`);
 
     await page.waitForFunction(() => Boolean((window as any).kinStore?.getState().activeProjectId));
     const input = await page.waitForSelector('input[type="file"]:has(+ button[title="Attach File to Chat & Project Uploads"])');
     if (!input) throw new Error('The chat attachment input did not render');
-    const uploads = [htmlFilename, nonPdfFilename].map((filename) => page.waitForResponse((response) => {
+    const uploadNames = [htmlFilename, nonPdfFilename, markdownFilename];
+    const uploads = uploadNames.map((filename) => page.waitForResponse((response) => {
       const request = response.request();
       return request.method() === 'POST'
         && response.url().endsWith('/uploads')
         && request.postData()?.includes(`"filename":"${filename}"`) === true;
     }));
-    await input.uploadFile(htmlPath, nonPdfPath);
+    await input.uploadFile(htmlPath, nonPdfPath, markdownPath);
     for (const response of await Promise.all(uploads)) {
       expect(response.status(), await response.text()).toBe(201);
     }
-    await page.waitForSelector(`[title="${htmlFilename}"]`);
-    await page.waitForSelector(`[title="${nonPdfFilename}"]`);
+    for (const filename of uploadNames) await page.waitForSelector(`[title="${filename}"]`);
     const sendResponse = page.waitForResponse((response) =>
       response.request().method() === 'POST' && response.url().endsWith('/messages')
     );
@@ -293,7 +333,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     expect(await frame.$eval('#embedded-image', (element) => (element as HTMLImageElement).naturalWidth)).toBe(1);
     expect(await frame.$eval('#external-image', (element) => element.getAttribute('src'))).toBeNull();
     expect(await frame.$eval('#external-link', (element) => element.getAttribute('href'))).toBeNull();
-    expect(probeResponses).toEqual([]);
+    expect(receivedProbeRequests).toEqual([]);
 
     const closePreviewButton = 'button[title="Close Preview (Esc)"]';
     expect(await page.$eval(closePreviewButton, (element) => element === document.activeElement)).toBe(true);
@@ -329,6 +369,58 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     await page.waitForFunction(selector =>
       document.querySelector(selector)?.textContent?.includes('File does not contain a PDF header'), {}, pdfDialog);
     expect(await page.$(`${pdfDialog} iframe[title="${nonPdfFilename}"]`)).toBeNull();
+
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(pdfDialog, { hidden: true });
+    await page.focus(`button[aria-label="Preview ${markdownFilename}"]`);
+    await page.keyboard.press('Enter');
+    const markdownDialog = `[role="dialog"][aria-label="File Preview: ${markdownFilename}"]`;
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes('image requires embedded raster data: Network reference'), {}, markdownDialog);
+    await page.waitForFunction(selector => {
+      const image = document.querySelector<HTMLImageElement>(`${selector} img[alt="Local raster"]`);
+      return image?.complete && image.naturalWidth === 1;
+    }, {}, markdownDialog);
+    expect(await page.$(`${markdownDialog} img[alt="Network reference"]`)).toBeNull();
+    expect(await page.$eval(`${markdownDialog} a[href="${markdownProbeUrl}"]`, anchor => anchor.textContent)).toContain('Manual reference');
+
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(markdownDialog, { hidden: true });
+    const postedReference = await page.evaluate(async (attachments) => {
+      const { activeChannelId } = (window as any).kinStore.getState();
+      return (await fetch(`/api/channels/${encodeURIComponent(activeChannelId)}/messages`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'File reference fixtures', metadata: { attachments } }),
+      })).status;
+    }, [
+      { id: 'remote-reference', filename: remoteFilename, url: remoteUrl, mimeType: 'text/plain' },
+      { id: 'embedded-pdf-fixture', filename: embeddedFilename, contentBase64: embeddedBase64, mimeType: 'application/pdf' },
+      { id: 'valid-embedded-pdf', filename: validPdfFilename, contentBase64: Buffer.from(pdf).toString('base64'), mimeType: 'application/pdf' },
+    ]);
+    expect(postedReference).toBe(201);
+    const remoteControl = `button[aria-label="Preview ${remoteFilename}"]`;
+    await page.waitForSelector(remoteControl, { visible: true });
+    await page.focus(remoteControl);
+    await page.keyboard.press('Enter');
+    const remoteDialog = `[role="dialog"][aria-label="File Preview: ${remoteFilename}"]`;
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes('Blocked Unsafe Preview URL'), {}, remoteDialog);
+    expect(probeRequests).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(remoteDialog, { hidden: true });
+    await page.focus(`button[aria-label="Preview ${embeddedFilename}"]`);
+    await page.keyboard.press('Enter');
+    const embeddedDialog = `[role="dialog"][aria-label="File Preview: ${embeddedFilename}"]`;
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes('File does not contain a PDF header'), {}, embeddedDialog);
+    expect(await page.$(`${embeddedDialog} iframe`)).toBeNull();
+
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(embeddedDialog, { hidden: true });
+    await page.focus(`button[aria-label="Preview ${validPdfFilename}"]`);
+    await page.keyboard.press('Enter');
+    const pdfViewer = `iframe[title="${validPdfFilename}"][src^="blob:"]`;
+    await page.waitForSelector(pdfViewer);
+    expect(await page.$eval(pdfViewer, async frame => (await fetch((frame as HTMLIFrameElement).src)).text())).toBe(pdf);
+    expect(receivedProbeRequests).toEqual([]);
   });
 
   it('pairs a new browser and runs a command with the keyboard', async () => {

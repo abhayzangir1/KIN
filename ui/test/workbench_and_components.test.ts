@@ -66,6 +66,8 @@ describe('Workbench, Parsers, Security Sanitizers & Core Components', () => {
     expect(sanitizeMarkdownUrl('vbscript:msgbox(1)')).toBeNull();
     expect(sanitizeMarkdownUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
     expect(sanitizeMarkdownUrl('data:image/svg+xml;base64,PHN2Zz4=', { allowDataImage: true })).toBeNull();
+    expect(sanitizeMarkdownUrl('https://example.invalid/image.png', { allowDataImage: true })).toBeNull();
+    expect(sanitizeMarkdownUrl('/docs/image.png', { allowDataImage: true })).toBeNull();
     expect(sanitizeMarkdownUrl('data:image/png;base64,iVBORw0KGgo=', { allowDataImage: true })).toBe(
       'data:image/png;base64,iVBORw0KGgo='
     );
@@ -74,7 +76,7 @@ describe('Workbench, Parsers, Security Sanitizers & Core Components', () => {
     const xssHtml = renderToStaticMarkup(React.createElement(MarkdownPreview, { content: xssMd }));
     expect(xssHtml).not.toContain('javascript:');
     expect(xssHtml).not.toContain('data:text/html');
-    expect(xssHtml).toContain('blocked unsafe image');
+    expect(xssHtml).toContain('image requires embedded raster data');
     expect(xssHtml).toContain('data:image/png;base64,iVBORw0KGgo=');
   });
 
