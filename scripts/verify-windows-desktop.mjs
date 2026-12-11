@@ -76,6 +76,11 @@ Invoke-KinButton 'Continue to Workspace'
 Invoke-KinButton 'Settings AUTO'
 Invoke-KinButton 'Cloud Egress Consent'
 [void](Find-KinControl 'Cloud Egress Disabled' 'Text')
+if ($env:KIN_TEST_DESKTOP_UPDATE_CHECK) {
+  Invoke-KinButton 'Diagnostics & System'
+  Invoke-KinButton 'Check for updates'
+  [void](Find-KinControl 'Allow cloud egress before checking GitHub for releases.' 'Text')
+}
 Invoke-KinButton 'Close Settings'
 $targetProcess.Refresh()
 $visibleHandle = $targetProcess.MainWindowHandle
@@ -107,6 +112,8 @@ let diagnostics = '';
 
 try {
   const args = process.argv.slice(2);
+  const updateCheck = args.includes('--update-check');
+  if (updateCheck) args.splice(args.indexOf('--update-check'), 1);
   const portConflict = args.includes('--occupied-port');
   if (portConflict) args.splice(args.indexOf('--occupied-port'), 1);
   await Promise.all([mkdir(installed), mkdir(workspace), mkdir(profile)]);
@@ -169,7 +176,7 @@ try {
   }
   assert.equal(healthStatus, 200, 'The isolated sidecar must start on the selected port.');
   assert.equal(await get(`${origin}/api/state`), 401, 'The daemon still requires a token outside the WebView.');
-  await inspect({});
+  await inspect(updateCheck ? { KIN_TEST_DESKTOP_UPDATE_CHECK: '1' } : {});
   assert.equal(await get(`${origin}/api/health`), 200, 'The sidecar continues running while the shell is in the tray.');
   assert.ok(child.kill(), 'Terminate the disposable shell to check Job Object cleanup.');
   assert.ok(await Promise.race([closed, delay(5000, null, { ref: false })]));
@@ -180,6 +187,7 @@ try {
   }
   assert.equal(listening, false, 'The supervised sidecar must exit with the desktop process.');
   console.log('Windows desktop verified: first-run onboarding, authenticated workspace and egress settings, close to tray, and sidecar cleanup.');
+  if (updateCheck) console.log('Update check verified in WebView2 with cloud egress disabled.');
   if (portConflict) console.log('Occupied-port recovery verified. The error stayed visible, the other listener received no request, and Reconnect Now started KIN Core.');
 } catch (error) {
   for (const filename of ['kin-desktop.log', 'kin-core.log']) {

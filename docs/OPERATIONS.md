@@ -79,7 +79,7 @@ npm run tauri:build -- --no-bundle --ci
 node scripts/verify-windows-desktop.mjs
 ```
 
-The smoke test copies both executables to a temporary directory. It uses Windows UI Automation to continue through onboarding, verify the isolated workspace and loaded egress policy, then check close-to-tray behavior and sidecar cleanup. To test executables extracted from a Windows package, run `node scripts/verify-windows-desktop.mjs <desktop-exe> <sidecar-exe>`. Pass `--occupied-port` to also verify the startup error and recovery through **Reconnect Now**. Signed installer acceptance requires a separate installation run.
+The smoke test copies both executables to a temporary directory. It uses Windows UI Automation to continue through onboarding, verify the isolated workspace and loaded egress policy, then check close-to-tray behavior and sidecar cleanup. To test executables extracted from a Windows package, run `node scripts/verify-windows-desktop.mjs <desktop-exe> <sidecar-exe>`. Pass `--occupied-port` to verify the startup error and recovery through **Reconnect Now**. Pass `--update-check` to check the release availability control with egress disabled. Signed installer acceptance requires a separate installation run.
 
 A fresh workspace starts with a default project, the `#general` channel, and `@Boss`. Goals and tasks are created by the operator or by agent workflows. Restarting preserves saved channels, conversations, and tasks, including sample records created in earlier versions.
 
