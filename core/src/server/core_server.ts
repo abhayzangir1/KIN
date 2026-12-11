@@ -213,7 +213,7 @@ export class CoreServer {
     this.memoryRepo = new MemoryRepository(this.db);
     this.channelService = new ChannelService(this.db);
     this.activationEngine = new ActivationEngine();
-    this.kernel = new AgentKernel(this.db);
+    this.kernel = new AgentKernel(this.db, runId => Sentinel.getInstance().clearRunTaint(runId));
     // Load persistent enterprise cloud egress consent policy
     try {
       const egressRow = this.db.queryOne<any>(
@@ -946,7 +946,7 @@ export class CoreServer {
           } else if (!item.checkpoint || !item.checkpoint.snapshotJson || !isStartupRecovery) {
             // Cleanly mark headless / non-checkpointed / watchdog-tick stale runs as cancelled without cluttering UI
             try {
-              this.db.execute("UPDATE agent_runs SET state = 'cancelled', completed_at = ? WHERE id = ?", Date.now(), item.id);
+              this.kernel.transitionState(item.id, 'cancelled', 'Stale run was not eligible for checkpoint recovery');
               this.pendingRecoveries = this.pendingRecoveries.filter((r) => r.id !== item.id);
             } catch (cErr) {
               console.debug('[core_server] Suppressed error cancelling empty checkpoint run:', cErr);
@@ -4404,6 +4404,7 @@ export class CoreServer {
               let evidenceType = expectedType || 'artifact_hash';
               let isVerified = 0;
               let commandConfigured = false;
+              let reviewReason = 'Run completed without generating verified commit, artifact hash, or acceptance evidence.';
               const lastActionFailed = Boolean(
                 loopResult.actions &&
                 loopResult.actions.length > 0 &&
@@ -4416,23 +4417,32 @@ export class CoreServer {
                 const verifyCmd = currentTask.verificationSpec.command;
                 const expectedExitCode = currentTask.verificationSpec.expectedExitCode ?? 0;
                 try {
+                  if (this.kernel.getRun(run.id)?.state !== 'running') {
+                    throw new Error('Task verification requires a running agent run.');
+                  }
                   const assignedIdentity = currentTask.assignedAgentId ? this.agentRepo.getIdentity(currentTask.assignedAgentId) : undefined;
                   const assignedDef = assignedIdentity ? this.agentRepo.getDefinition(assignedIdentity.definitionId) : undefined;
                   const agentCaps = assignedDef?.capabilities || ['fs:read', 'fs:write'];
+                  const taskProject = this.workspaceRepo.getProject(targetProjectId);
+                  const verificationWorkspace = taskProject && this.workspaceRepo.getWorkspace(taskProject.workspaceId);
 
                   const sentinel = Sentinel.getInstance();
                   const decision = sentinel.evaluate({
                     agentId: currentTask.assignedAgentId || 'task-verifier',
+                    runId: run.id,
+                    parentRunId: run.parentRunId,
                     toolName: 'execute_command',
                     params: { command: verifyCmd, cwd: repoRoot },
                     riskLevel: 'HIGH',
-                    autonomyMode: this.getEffectiveAutonomyMode(),
+                    autonomyMode: verificationWorkspace?.defaultAutonomyMode ?? 'AUTO',
                     agentCapabilities: agentCaps,
                   });
                   if (!decision.allowed) {
+                    reviewReason = 'The task verification command was blocked by policy.';
                     throw new Error(`Verification command blocked by Sentinel: ${decision.reason}`);
                   }
                   if (decision.requiresApproval) {
+                    reviewReason = 'The task verification command requires operator approval.';
                     throw new Error(`Verification command requires operator approval: ${decision.reason}`);
                   }
 
@@ -4599,7 +4609,6 @@ export class CoreServer {
                 }
               } else {
                 // No verifiable proof produced: place task in review, do not mark completed
-                const reviewReason = 'Run completed without generating verified commit, artifact hash, or acceptance evidence.';
                 if (this.taskRepo.finishOwnedTaskLease(activeTaskId, run.id, activeFenceToken, 'review')) {
                   EventLedger.getInstance().record({
                     eventType: 'TASK_REVIEW_REQUIRED',

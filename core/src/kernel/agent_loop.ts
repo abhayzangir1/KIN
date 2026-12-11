@@ -18,7 +18,6 @@ import { OutputSpiller } from '../context/output_spiller.js';
 import { ContextCompactor } from '../context/context_compactor.js';
 import { LoopBreaker } from './loop_breaker.js';
 import { HookRegistry } from '../policy/hook_registry.js';
-import { Sentinel } from '../security/sentinel.js';
 
 export interface AgentLoopOptions {
   runId: string;
@@ -1560,8 +1559,6 @@ export class AgentLoopRunner {
       agentId: options.agentId,
       result: { finalContent, turnCount: currentTurn, actionCount: actions.length },
     });
-    Sentinel.getInstance().clearRunTaint(options.runId);
-
     return {
       finalContent,
       turnCount: currentTurn,

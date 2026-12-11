@@ -20,6 +20,7 @@ import { ToolEngine } from '../src/execution/tool_engine.js';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { CredentialScanner } from '../src/security/credential_scanner.js';
+import { Sentinel } from '../src/security/sentinel.js';
 
 describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regressions', () => {
   let tempDir: string;
@@ -451,12 +452,15 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
   });
 
   it.each([
-    { actual: 0, expected: 0, mode: 'FULL_ACCESS', completes: true },
-    { actual: 7, expected: 7, mode: 'FULL_ACCESS', completes: true },
-    { actual: 0, expected: 7, mode: 'FULL_ACCESS', completes: false },
-    { actual: 7, expected: 0, mode: 'FULL_ACCESS', completes: false },
-    { actual: 0, expected: 0, mode: 'AUTO', completes: false },
-  ])('uses the real command outcome $actual with expected $expected in $mode mode', async ({ actual, expected, mode, completes }) => {
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: true },
+    { actual: 7, expected: 7, mode: 'FULL_ACCESS', taint: 'none', completes: true },
+    { actual: 0, expected: 7, mode: 'FULL_ACCESS', taint: 'none', completes: false },
+    { actual: 7, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: false },
+    { actual: 0, expected: 0, mode: 'AUTO', taint: 'none', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: false, tightenPolicy: true },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'run', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'parent', completes: false },
+  ])('verifies exit $actual against $expected in $mode mode with taint=$taint', async ({ actual, expected, mode, taint, completes, tightenPolicy }) => {
     const repoPath = path.join(tempDir, 'verification workspace');
     fs.mkdirSync(repoPath);
     const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: repoPath, requireIpcAuth: false });
@@ -479,14 +483,39 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         assignedAgentId: boss.id, retryCount: 0, createdAt: now, updatedAt: now,
         verificationSpec: { command, expectedExitCode: expected, expectedArtifactType: 'test_output' },
       });
-      vi.spyOn(server, 'getEffectiveAutonomyMode').mockReturnValue(mode);
-      vi.spyOn(server.agentLoopRunner, 'execute').mockResolvedValueOnce({ finalContent: 'Fixture task output', turnCount: 1, actions: [] } as any);
+      const workspaceId = server.workspaceRepo.getProject('proj-kin')!.workspaceId;
+      server.db.execute('UPDATE workspaces SET default_autonomy_mode = ? WHERE id = ?', mode, workspaceId);
+      const model = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async () => {
+        if (tightenPolicy) {
+          server.db.execute("UPDATE workspaces SET default_autonomy_mode = 'AUTO' WHERE id = ?", workspaceId);
+        }
+        return {
+          content: 'Fixture task output', modelId: 'ollama/fixture', provider: 'ollama', durationMs: 0,
+          tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        };
+      });
+      const sentinel = Sentinel.getInstance();
+      const parent = taint === 'parent' ? server.kernel.spawnRun({ agentId: boss.id, projectId: 'proj-kin' }) : undefined;
+      if (parent) sentinel.markRunTainted(parent.id, 'fetchUrl');
+      const events = vi.spyOn(server, 'broadcastEvent');
+      const execute = server.agentLoopRunner.execute.bind(server.agentLoopRunner);
+      const execution = vi.spyOn(server.agentLoopRunner, 'execute').mockImplementation(async options => {
+        if (taint === 'run') sentinel.markRunTainted(options.runId, 'fetchUrl');
+        const result = await execute(options);
+        expect(sentinel.isRunTainted(options.runId)).toBe(taint === 'run');
+        return result;
+      });
 
       await server.executeAgentResponse(boss, channel.id, {
         id: 'msg-command-evidence', channelId: channel.id, senderId: 'user-operator',
         senderType: 'human', content: 'Run the verification command', taskId, createdAt: now + 1,
-      });
+      }, 0, undefined, undefined, 'ollama/fixture', parent?.id);
 
+      expect(model).toHaveBeenCalledTimes(1);
+      expect(execution).toHaveBeenCalledTimes(1);
+      const runId = execution.mock.calls[0][0].runId;
+      expect(server.kernel.getRun(runId)?.state).toBe('completed');
+      expect(sentinel.isRunTainted(runId)).toBe(false);
       expect(server.taskRepo.getTask(taskId)?.status).toBe(completes ? 'completed' : 'review');
       const evidence = server.db.query<{ content_uri: string; verified: number; type: string }>(
         'SELECT content_uri, verified, type FROM evidence WHERE task_id = ?', taskId,
@@ -503,6 +532,17 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         expect(evidence).toHaveLength(0);
         expect(fs.existsSync(logs)).toBe(false);
       }
+      if (taint !== 'none' || mode === 'AUTO' || tightenPolicy) {
+        expect(events).toHaveBeenCalledWith('task:updated', {
+          taskId, status: 'review', reason: 'The task verification command requires operator approval.',
+        });
+      }
+      if (parent) {
+        server.kernel.transitionState(parent.id, 'waiting_for_approval');
+        expect(sentinel.isRunTainted(parent.id)).toBe(true);
+        server.kernel.transitionState(parent.id, 'cancelled');
+        expect(sentinel.isRunTainted(parent.id)).toBe(false);
+      }
     } finally {
       await server.stop();
     }
@@ -511,6 +551,35 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
   // ============================================================================
   // 6. SEA/static nosniff + CORS & unassigned specialist whole-word boundary
   // ============================================================================
+  it('clears taint only for quota-paused runs cancelled by recovery', async () => {
+    const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true });
+    const port = await server.start();
+    const sentinel = Sentinel.getInstance();
+
+    try {
+      const agent = server.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!;
+      const paused = server.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      const active = server.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      server.kernel.transitionState(paused.id, 'quota_paused');
+      sentinel.markRunTainted(paused.id, 'fetchUrl');
+      sentinel.markRunTainted(active.id, 'fetchUrl');
+
+      const response = await fetch(`http://127.0.0.1:${port}/api/system/recovery/clear-quota`, {
+        method: 'POST',
+        headers: { 'x-ipc-token': server.getIpcAuthToken() },
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ success: true, count: 1 });
+      expect(server.kernel.getRun(paused.id)).toMatchObject({ state: 'cancelled', completedAt: expect.any(Number) });
+      expect(sentinel.isRunTainted(paused.id)).toBe(false);
+      expect(server.kernel.getRun(active.id)?.state).toBe('running');
+      expect(sentinel.isRunTainted(active.id)).toBe(true);
+      server.kernel.transitionState(active.id, 'cancelled');
+    } finally {
+      await server.stop();
+    }
+  });
+
   it('6. Static responses include X-Content-Type-Options: nosniff + CORS and unassigned specialist check uses word boundaries', async () => {
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const port = await server.start();

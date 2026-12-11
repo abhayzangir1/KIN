@@ -2285,10 +2285,11 @@ export class SystemController extends BaseController {
       // 66b. POST /api/system/recovery/clear-quota — Reset all quota pauses and restore agents to idle
       if (req.method === 'POST' && pathname === '/api/system/recovery/clear-quota') {
         const cleared = this.db.query<{ id: string; agent_id: string }>(
-          "SELECT id, agent_id FROM agent_runs WHERE state = 'quota_paused'"
+          "UPDATE agent_runs SET state = 'cancelled', quota_resets_at = NULL, completed_at = ? WHERE state = 'quota_paused' RETURNING id, agent_id",
+          Date.now()
         );
-        this.db.execute("UPDATE agent_runs SET state = 'cancelled', quota_resets_at = NULL WHERE state = 'quota_paused'");
         for (const c of cleared) {
+          Sentinel.getInstance().clearRunTaint(c.id);
           this.activeAgentExecutions.delete(c.agent_id);
           this.broadcastEvent('agent:state', { agentId: c.agent_id, status: 'idle' });
         }
