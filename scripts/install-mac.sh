@@ -105,7 +105,7 @@ main() (
         return 1
     fi
     dmg="$temp_dir/$filename"
-    echo "[3/4] Downloading and verifying $filename…"
+    echo "[3/4] Downloading and verifying ${filename}..."
     curl -fsSL --proto '=https' --proto-redir '=https' -o "$dmg" "$download_url" || return
     actual_hash="$(shasum -a 256 < "$dmg" | awk '{print $1}')" || return
     if [[ "$expected_hash" != "$actual_hash" ]]; then
