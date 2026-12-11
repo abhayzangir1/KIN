@@ -72,15 +72,21 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
 
   beforeAll(async () => {
     const executablePath = findBrowserExecutable();
+    const startup = new AbortController();
+    const deadline = setTimeout(() => startup.abort(new Error('Chromium did not complete its startup handshake.')), 25_000);
     try {
       browser = await puppeteer.launch({
         executablePath,
         headless: true,
-        timeout: 25_000,
+        pipe: true,
+        waitForInitialPage: false,
+        signal: startup.signal,
         args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
       });
     } catch (cause) {
       throw new Error(`Could not launch the required Chromium browser at ${executablePath}.`, { cause });
+    } finally {
+      clearTimeout(deadline);
     }
   });
 
