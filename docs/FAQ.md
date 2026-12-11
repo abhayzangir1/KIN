@@ -10,11 +10,8 @@ Most AI assistants are single-turn chat interfaces or cloud-dependent copilots t
 #### Is KIN completely local and private?
 KIN stores its workspace database on your machine. Installed Ollama models can run on your hardware, and KIN checks that an Ollama model is listed locally before sending it a prompt. For a separately managed Ollama instance, disable its own cloud features and restart it to enforce local inference there. Hosted models, external connectors, and browsing can make network requests. [Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
 
-#### What platforms are supported?
-KIN runs natively on:
-- **Windows** 10 / 11 (x64)
-- **macOS** 12+ (Apple Silicon M-series & Intel x86_64)
-- **Linux** (Ubuntu 20.04+, Fedora, Arch)
+#### Which platforms have desktop packages?
+The candidate workflow builds Windows x64, macOS Apple Silicon, and Linux x64 and ARM64 packages. The published release and the candidate builds have different package sets. Native installation and desktop control are verified separately for each environment. [Package downloads](../README.md#desktop-packages) · [Acceptance checklist](./PROJECT_STATUS.md#release-acceptance-checklist)
 
 ---
 

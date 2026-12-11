@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { hashLedgerRecord } from './ledger_hash.js';
 
 interface LedgerRow {
+  cursor: string;
   prev_hash: string | null;
   event_type: string;
   entity_type: string;
@@ -17,10 +18,12 @@ interface LedgerRow {
 function databaseNeedsVaultKey(file: string): boolean {
   if (!fs.lstatSync(file, { throwIfNoEntry: false })) return false;
   const db = new DatabaseSync(file, { readOnly: true });
+  let readTransaction = false;
   try {
-    db.exec('PRAGMA trusted_schema = OFF');
+    db.exec('PRAGMA trusted_schema = OFF; BEGIN');
+    readTransaction = true;
     const tableExists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
-    const columns = db.prepare('SELECT name FROM pragma_table_info(?)');
+    const columns = db.prepare('SELECT name FROM pragma_table_xinfo(?)');
     const storedTokens = [
       { table: 'managed_credentials', column: 'secret_hash' },
       { table: 'providers', column: 'api_key_ref' },
@@ -30,17 +33,30 @@ function databaseNeedsVaultKey(file: string): boolean {
         db.prepare(`SELECT 1 FROM ${table} WHERE ${column} GLOB 'vault:v[12]:*' LIMIT 1`).get()) return true;
     }
 
-    if (!tableExists.get('event_journal') || !columns.all('event_journal').some(row => row.name === 'record_hash')) return false;
-    const ledger = db.prepare(`SELECT prev_hash, event_type, entity_type, entity_id, run_id, payload_json, created_at, record_hash
-      FROM event_journal WHERE record_hash IS NOT NULL AND record_hash != ''`);
-    for (const result of ledger.iterate()) {
-      const row = result as unknown as LedgerRow;
-      const unsignedHash = hashLedgerRecord(row.prev_hash, row.event_type, row.entity_type, row.entity_id, row.run_id, row.payload_json, row.created_at);
-      if (row.record_hash !== unsignedHash) return true;
+    if (!tableExists.get('event_journal')) return false;
+    const ledgerColumns = new Set(columns.all('event_journal').map(row => String(row.name).toLowerCase()));
+    if (!ledgerColumns.has('record_hash')) return false;
+    if (ledgerColumns.has('_rowid_')) throw new Error('The audit ledger shadows its internal row ID.');
+    const ledger = `SELECT CAST(_rowid_ AS TEXT) AS cursor, prev_hash, event_type, entity_type, entity_id,
+      run_id, payload_json, created_at, record_hash
+      FROM event_journal WHERE record_hash IS NOT NULL AND record_hash != ''`;
+    const next = db.prepare(`${ledger} AND _rowid_ > CAST(? AS INTEGER) ORDER BY _rowid_ LIMIT 256`);
+    let batch = db.prepare(`${ledger} ORDER BY _rowid_ LIMIT 256`).all() as unknown as LedgerRow[];
+    while (batch.length > 0) {
+      for (const row of batch) {
+        const unsignedHash = hashLedgerRecord(row.prev_hash, row.event_type, row.entity_type, row.entity_id, row.run_id, row.payload_json, row.created_at);
+        if (row.record_hash !== unsignedHash) return true;
+      }
+      // Keep the full SQLite row ID precision when resuming the scan.
+      batch = next.all(batch[batch.length - 1].cursor) as unknown as LedgerRow[];
     }
     return false;
   } finally {
-    db.close();
+    try {
+      if (readTransaction) db.exec('ROLLBACK');
+    } finally {
+      db.close();
+    }
   }
 }
 

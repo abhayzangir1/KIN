@@ -4,7 +4,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { EventLedger } from '../src/security/event_ledger.js';
+import { hashLedgerRecord } from '../src/security/ledger_hash.js';
 import { SecretVault } from '../src/security/secret_vault.js';
+import { assertCanCreateProfileVault } from '../src/security/vault_profile.js';
 import { CoreServer } from '../src/server/core_server.js';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
@@ -167,6 +169,48 @@ describe('Account-protected vault key persistence', () => {
     expect(() => new CoreServer({ port: 0, dbPath: ':memory:' })).toThrow('Vault key is missing from a profile that already uses it');
     expect(fs.readFileSync(cookies, 'utf8')).toBe(encrypted);
     expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it('checks signed ledger records after a full page without rounding large SQLite row IDs', () => {
+    const dataDir = path.dirname(file);
+    const dbPath = path.join(dataDir, 'kin_storage.sqlite');
+    const unsigned = hashLedgerRecord(null, 'TEST_EVENT', 'vault', 'fixture', null, '{}', 0);
+    const signed = hashLedgerRecord(null, 'TEST_EVENT', 'vault', 'fixture', null, '{}', 0, randomBytes(32));
+    const fixture = new KinDatabase(dbPath);
+    try {
+      new MigrationRunner(fixture).runMigrations();
+      fixture.exec(`
+        WITH RECURSIVE fixture(id) AS (
+          VALUES (9007199254740993)
+          UNION ALL SELECT id + 1 FROM fixture WHERE id < 9007199254741292
+        )
+        INSERT INTO event_journal (id, event_type, entity_type, entity_id, payload_json, record_hash, created_at)
+        SELECT id, 'TEST_EVENT', 'vault', 'fixture', '{}', '${unsigned}', 0 FROM fixture;
+      `);
+      expect(() => assertCanCreateProfileVault(dataDir, dbPath)).not.toThrow();
+      fixture.exec(`
+        INSERT INTO event_journal (id, event_type, entity_type, entity_id, payload_json, record_hash, created_at)
+        VALUES (9007199254741293, 'TEST_EVENT', 'vault', 'fixture', '{}', '${signed}', 0)
+      `);
+      expect(() => assertCanCreateProfileVault(dataDir, dbPath)).toThrow('Vault key is missing from a profile that already uses it');
+      expect(fs.existsSync(file)).toBe(false);
+      expect(fixture.queryOne('PRAGMA journal_mode = DELETE')).toEqual({ journal_mode: 'delete' });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it('cannot approve a replacement vault key when a legacy database shadows the scan cursor', () => {
+    const dataDir = path.dirname(file);
+    const dbPath = path.join(dataDir, 'kin_storage.sqlite');
+    const db = new KinDatabase(dbPath);
+    try {
+      db.exec('CREATE TABLE event_journal (_rowid_ TEXT, record_hash TEXT)');
+      expect(() => assertCanCreateProfileVault(dataDir, dbPath)).toThrow('KIN could not check the existing database');
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 
   it('keeps an orphaned staged key available for recovery', () => {

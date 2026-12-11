@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,32 @@ import { expect, it } from 'vitest';
 import { windowsAccountEnvironment } from '../../scripts/lib/windows-account-environment.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+
+it('rejects a runtime without the SQLite authorizer before opening its profile', async () => {
+  const temp = await realpath(tmpdir());
+  const fixture = await mkdtemp(path.join(temp, 'kin-runtime-capabilities-'));
+  try {
+    const profile = path.join(fixture, 'profile');
+    await mkdir(profile);
+    const shim = path.join(fixture, 'without-authorizer.cjs');
+    await writeFile(shim, "require('node:sqlite').DatabaseSync.prototype.setAuthorizer = undefined;\n");
+    await expect(promisify(execFile)(process.execPath, [
+      '--require', shim, path.join(repoRoot, 'core', 'dist', 'start_daemon.js'),
+    ], {
+      cwd: fixture, windowsHide: true, timeout: 10_000,
+      env: { ...process.env, KIN_DATA_DIR: profile, KIN_PORT: '0' },
+    })).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('KIN requires Node SQLite with FTS5, an authorizer, and statement column metadata.'),
+    });
+    expect(await readdir(profile)).toEqual([]);
+  } finally {
+    const safe = await realpath(fixture);
+    expect(path.dirname(safe)).toBe(temp);
+    expect(path.basename(safe)).toMatch(/^kin-runtime-capabilities-/);
+    await rm(safe, { recursive: true, force: true, maxRetries: 4 });
+  }
+});
 
 it.each(['production', 'development', 'development with a reserved port'])('starts the source %s workbench on its own daemon and shuts it down on EOF', async (mode) => {
   const temp = await realpath(tmpdir());

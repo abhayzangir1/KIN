@@ -28,5 +28,5 @@ KIN is a local-first desktop and web application combining:
 
 ## Interface & Workflow Contracts
 - **CI quality gates (`.github/workflows/ci.yml`)** run a clean install, strict TypeScript checks, production builds, core and UI Vitest, explicit end-to-end tests, Rust checks and tests, and an isolated sidecar smoke. The smoke uses an ephemeral loopback port and a temporary SQLite profile and checks the embedded UI, IPC authentication, origin handling, event streaming, and shutdown.
-- **Release packaging (`.github/workflows/release.yml`)** builds Windows NSIS and WiX, macOS Apple Silicon DMG, and Linux x64 and ARM64 AppImage and Debian packages. The workflow verifies the expected files and adds `SHA256SUMS.txt` to the GitHub draft. See the [release acceptance checklist](docs/PROJECT_STATUS.md#release-acceptance-checklist) for open requirements.
+- **Release packaging (`.github/workflows/release.yml`)** builds Windows NSIS and WiX, macOS Apple Silicon DMG, and Linux x64 and ARM64 AppImage and Debian packages. The workflow verifies the expected files and adds `SHA256SUMS.txt` and its Ed25519 signature to the GitHub draft. See the [release acceptance checklist](docs/PROJECT_STATUS.md#release-acceptance-checklist) for open requirements.
 - **Verification**: Consult the test results for the commit you intend to ship.

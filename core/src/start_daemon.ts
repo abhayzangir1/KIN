@@ -6,9 +6,26 @@
 import { CoreServer } from './server/core_server.js';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { getDataDirectory } from './storage/data_directory.js';
 import { acquireDaemonOwnership } from './storage/daemon_ownership.js';
+
+// Check the actual SQLite build before opening any operator profile.
+{
+  const runtimeProbe = new DatabaseSync(':memory:');
+  try {
+    runtimeProbe.exec('CREATE VIRTUAL TABLE runtime_fts_check USING fts5(content)');
+    if (!('setAuthorizer' in runtimeProbe) || typeof runtimeProbe.setAuthorizer !== 'function' ||
+        typeof runtimeProbe.prepare('SELECT 1').columns !== 'function') {
+      throw new Error('SQLite does not provide authorization and statement column metadata.');
+    }
+  } catch (cause) {
+    throw new Error(`KIN requires Node SQLite with FTS5, an authorizer, and statement column metadata. Found Node ${process.version}.`, { cause });
+  } finally {
+    runtimeProbe.close();
+  }
+}
 
 const desktopToken = process.env.KIN_INTERNAL_DESKTOP_TOKEN;
 const desktopInstance = process.env.KIN_INTERNAL_DESKTOP_INSTANCE;

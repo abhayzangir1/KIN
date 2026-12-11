@@ -8,12 +8,14 @@ This manual provides authoritative operational guidelines for running, configuri
 
 | Component | Minimum Version | Recommended Specification |
 |---|---|---|
-| **Platform** | Windows 10/11 (x64), macOS 12+ (Apple Silicon/Intel), Linux (Ubuntu 22.04+) | 64-bit system |
+| **Desktop package targets** | Windows x64, macOS Apple Silicon, Linux x64 and ARM64 | [Native release acceptance](./PROJECT_STATUS.md#release-acceptance-checklist) |
 | **Node.js** | 24.12 or later | v24 LTS |
 | **npm** | v10.0.0 | Latest |
 | **Rust / Cargo** | 1.90 or later for the locked Windows dependencies | Use the current stable toolchain when compiling the Tauri desktop shell |
 | **SQLite** | Node.js `node:sqlite` (`DatabaseSync`) | Runs in WAL (Write-Ahead Logging) mode |
 | **Ollama** | Optional | Runs installed models locally. Memory requirements depend on the model. |
+
+The daemon checks for SQLite FTS5, authorization, and statement metadata before opening a profile. Stock Node.js 22.5.0 lacks these capabilities. Compatibility with that exact runtime remains open.
 
 ---
 
