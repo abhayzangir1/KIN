@@ -4,6 +4,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_EGRESS_CONSENT } from '../src/security/egress_policy.js';
 import { checkSignedRelease, withVerifiedReleaseInstaller } from '../src/security/release_update.js';
 
+const { sea } = vi.hoisted(() => ({ sea: { isSea: vi.fn(() => false), getAsset: vi.fn() } }));
+vi.mock('node:sea', () => sea);
+
 const tag = 'v0.1.5';
 const repository = 'abhayzangir1/KIN';
 const releaseApi = `https://api.github.com/repos/${repository}/releases/latest`;
@@ -46,6 +49,28 @@ function fixture() {
 }
 
 describe('signed release discovery', () => {
+  it('uses the embedded release key and treats only the missing-asset error as unconfigured', async () => {
+    const { options, fetcher } = fixture();
+    const request = { ...options, readKey: undefined };
+    sea.isSea.mockReturnValue(true);
+    try {
+      sea.getAsset.mockImplementation(() => { throw Object.assign(new Error('Missing asset'), { code: 'ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND' }); });
+      await expect(checkSignedRelease(request)).rejects.toThrow('does not have a trusted release signing key');
+      expect(fetcher).not.toHaveBeenCalled();
+
+      sea.getAsset.mockImplementation(() => { throw new Error('Unexpected SEA failure'); });
+      await expect(checkSignedRelease(request)).rejects.toThrow('Unexpected SEA failure');
+      expect(fetcher).not.toHaveBeenCalled();
+
+      sea.getAsset.mockReturnValue(Uint8Array.from(pem).buffer);
+      await expect(checkSignedRelease(request)).resolves.toMatchObject({ status: 'available', tag });
+      expect(sea.getAsset).toHaveBeenLastCalledWith('release-signing.pub');
+    } finally {
+      sea.isSea.mockReturnValue(false);
+      sea.getAsset.mockReset();
+    }
+  });
+
   it('verifies a signed newer release and only returns the exact platform installer', async () => {
     const { options, fetcher } = fixture();
     await expect(checkSignedRelease(options)).resolves.toEqual({

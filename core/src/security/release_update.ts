@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, open, readFile, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getAsset, getAssetKeys, isSea } from 'node:sea';
+import { getAsset, isSea } from 'node:sea';
 import packageMetadata from '../../package.json' with { type: 'json' };
 import { parseReleasePublicKey, platformAssets, selectAssets, verifyReleaseManifest } from '../../../scripts/lib/release-trust.mjs';
 import { assertEgressAllowed, type EgressConsentSettings } from './egress_policy.js';
@@ -60,9 +60,12 @@ async function fetchReleaseAsset(url: URL, signal: AbortSignal, options: Release
 
 async function loadReleaseKey(): Promise<Uint8Array | undefined> {
   if (isSea()) {
-    return getAssetKeys().includes('release-signing.pub')
-      ? new Uint8Array(getAsset('release-signing.pub'))
-      : undefined;
+    try {
+      return new Uint8Array(getAsset('release-signing.pub'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND') return undefined;
+      throw error;
+    }
   }
   return readFile(new URL('../../../scripts/release-signing.pub', import.meta.url)).catch(error => {
     if (error.code === 'ENOENT') return undefined;
