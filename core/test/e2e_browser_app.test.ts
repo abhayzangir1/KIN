@@ -308,7 +308,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     expect(await page.$eval(previewTrigger, (element) => element === document.activeElement)).toBe(true);
 
     const pdfTrigger = await page.waitForSelector(
-      `[title="Click to preview ${nonPdfFilename}"] + div button[title="Preview file"]`,
+      `button[aria-label="Preview ${nonPdfFilename}"]`,
       { visible: true },
     );
     if (!pdfTrigger) throw new Error('The invalid PDF attachment did not render');
@@ -316,7 +316,14 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     await page.waitForFunction(element => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-    }, {}, pdfTrigger);
+    }, {}, pdfTrigger).catch(async cause => {
+      const hit = await pdfTrigger.evaluate(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        const covering = document.elementFromPoint(x + width / 2, y + height / 2);
+        return { x, y, width, height, tag: covering?.tagName, role: covering?.getAttribute('role'), className: covering?.getAttribute('class') };
+      });
+      throw new Error(`The invalid PDF preview button did not receive pointer input. Hit test: ${JSON.stringify(hit)}`, { cause });
+    });
     await pdfTrigger.click();
     const pdfDialog = `[role="dialog"][aria-label="File Preview: ${nonPdfFilename}"]`;
     await page.waitForFunction(selector =>

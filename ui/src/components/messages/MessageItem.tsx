@@ -577,10 +577,12 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
                       key={att.id || attIdx}
                       className="flex items-center justify-between p-2 rounded-xl bg-kin-surface/80 border border-kin-border hover:border-kin-accent/40 shadow-xs transition group/att"
                     >
-                      <div
+                      <button
+                        type="button"
                         onClick={() => openFilePreview(att)}
-                        className="flex items-center space-x-2 truncate flex-1 min-w-0 cursor-pointer"
+                        className="flex items-center space-x-2 truncate flex-1 min-w-0 cursor-pointer rounded-lg text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-kin-accent"
                         title={`Click to preview ${attName}`}
+                        aria-label={`Preview ${attName}`}
                       >
                         <div className="p-1.5 rounded-lg bg-kin-card text-kin-accent shrink-0">
                           {isImg ? (
@@ -607,7 +609,7 @@ const MessageItemComponent: React.FC<MessageItemProps> = ({
                             </div>
                           ) : null}
                         </div>
-                      </div>
+                      </button>
 
                       <div className="flex items-center space-x-1 shrink-0 ml-1">
                         <button
