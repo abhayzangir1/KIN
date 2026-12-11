@@ -796,7 +796,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
       expect(stored.request().postData()).not.toContain(credential.id);
       expect((await stored.json())).toMatchObject({ success: true, tools: ['health'] });
       stage = 'read connector apps';
-      const launcher = 'button[aria-label="Open MCP Apps"]';
+      const launcher = '[role="dialog"][aria-labelledby="kin-connectors-title"] button[aria-label="Open MCP Apps"]';
       const launchButton = await page.waitForSelector(launcher, { visible: true });
       if (!launchButton) throw new Error('The connector app launcher is unavailable');
       await page.waitForFunction(element => {
