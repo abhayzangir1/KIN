@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as vm from 'node:vm';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -444,6 +445,64 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       expect(goalAfter.status).toBe('active');
       const spoofedEv = server.db.query<any>('SELECT * FROM evidence WHERE task_id = ?', taskId);
       expect(spoofedEv).toHaveLength(0);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it.each([
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', completes: true },
+    { actual: 7, expected: 7, mode: 'FULL_ACCESS', completes: true },
+    { actual: 0, expected: 7, mode: 'FULL_ACCESS', completes: false },
+    { actual: 7, expected: 0, mode: 'FULL_ACCESS', completes: false },
+    { actual: 0, expected: 0, mode: 'AUTO', completes: false },
+  ])('uses the real command outcome $actual with expected $expected in $mode mode', async ({ actual, expected, mode, completes }) => {
+    const repoPath = path.join(tempDir, 'verification workspace');
+    fs.mkdirSync(repoPath);
+    const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: repoPath, requireIpcAuth: false });
+    await server.start();
+
+    try {
+      const boss = server.agentRepo.listIdentitiesByProject('proj-kin').find(agent => agent.isOrchestrator)!;
+      const channel = server.workspaceRepo.listChannels('proj-kin')[0];
+      const now = Date.now();
+      const goalId = 'goal-command-evidence';
+      const taskId = 'task-command-evidence';
+      const command = process.platform === 'win32' ? `exit /b ${actual}` : `exit ${actual}`;
+
+      server.goalRepo.createGoal({
+        id: goalId, projectId: 'proj-kin', title: 'Verify command evidence', description: '',
+        acceptanceCriteria: [], status: 'active', createdAt: now, updatedAt: now,
+      });
+      server.taskRepo.createTask({
+        id: taskId, goalId, title: 'Verify exit code', description: '', status: 'ready',
+        assignedAgentId: boss.id, retryCount: 0, createdAt: now, updatedAt: now,
+        verificationSpec: { command, expectedExitCode: expected, expectedArtifactType: 'test_output' },
+      });
+      vi.spyOn(server, 'getEffectiveAutonomyMode').mockReturnValue(mode);
+      vi.spyOn(server.agentLoopRunner, 'execute').mockResolvedValueOnce({ finalContent: 'Fixture task output', turnCount: 1, actions: [] } as any);
+
+      await server.executeAgentResponse(boss, channel.id, {
+        id: 'msg-command-evidence', channelId: channel.id, senderId: 'user-operator',
+        senderType: 'human', content: 'Run the verification command', taskId, createdAt: now + 1,
+      });
+
+      expect(server.taskRepo.getTask(taskId)?.status).toBe(completes ? 'completed' : 'review');
+      const evidence = server.db.query<{ content_uri: string; verified: number; type: string }>(
+        'SELECT content_uri, verified, type FROM evidence WHERE task_id = ?', taskId,
+      );
+      const logs = path.join(repoPath, '.kin', 'verification_logs');
+      if (completes) {
+        expect(evidence).toHaveLength(1);
+        expect(evidence[0]).toMatchObject({ verified: 1, type: 'test_output' });
+        const uri = new URL(evidence[0].content_uri);
+        const output = fs.readFileSync(uri, 'utf8');
+        expect(output).toBe(`Command exited with expected code ${actual}`);
+        expect(uri.searchParams.get('sha256')).toBe(createHash('sha256').update(output).digest('hex'));
+      } else {
+        expect(evidence).toHaveLength(0);
+        expect(fs.existsSync(logs)).toBe(false);
+      }
     } finally {
       await server.stop();
     }

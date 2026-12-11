@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import * as childProcess from 'node:child_process';
 import * as crypto from 'node:crypto';
 import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgentDefinition, AgentIdentity, AgentRun, Message } from '../domain/types.js';
 import { hasInstalledOllamaModel, resolveConfiguredModelId, type AgentModelStatus } from '../domain/model_id.js';
 import { credentialMonthStart, getCredentialQuota } from '../domain/credential_quota.js';
@@ -4414,6 +4414,7 @@ export class CoreServer {
               if (currentTask.verificationSpec?.command) {
                 commandConfigured = true;
                 const verifyCmd = currentTask.verificationSpec.command;
+                const expectedExitCode = currentTask.verificationSpec.expectedExitCode ?? 0;
                 try {
                   const assignedIdentity = currentTask.assignedAgentId ? this.agentRepo.getIdentity(currentTask.assignedAgentId) : undefined;
                   const assignedDef = assignedIdentity ? this.agentRepo.getDefinition(assignedIdentity.definitionId) : undefined;
@@ -4461,31 +4462,26 @@ export class CoreServer {
                         encoding: 'utf-8',
                         env: cleanEnv,
                       },
-                      (error: childProcess.ExecException | null, stdout: string, stderr: string) => {
-                        const expectedExitCode = currentTask.verificationSpec?.expectedExitCode ?? 0;
-                        if (error && (error as any).code !== expectedExitCode) {
-                          reject(error);
-                        } else {
-                          resolve(stdout || stderr || '');
+                      (error, stdout, stderr) => {
+                        const exitCode = error ? error.code : 0;
+                        if (error?.killed || error?.signal || exitCode !== expectedExitCode) {
+                          reject(error ?? new Error(`Expected exit code ${expectedExitCode}, received ${exitCode}`));
+                          return;
                         }
+                        resolve(stdout || stderr || '');
                       }
                     );
                   });
-                  const expectedExitCode = currentTask.verificationSpec.expectedExitCode ?? 0;
-                  if (expectedExitCode === 0) {
-                    const logDir = path.resolve(repoRoot, '.kin', 'verification_logs');
-                    if (!fs.existsSync(logDir)) {
-                      fs.mkdirSync(logDir, { recursive: true });
-                    }
-                    const logFile = path.resolve(logDir, `task-${activeTaskId}-${Date.now()}.log`);
-                    fs.writeFileSync(logFile, cmdOutput || 'Command succeeded with exit code 0');
-                    const fileHash = crypto.createHash('sha256').update(fs.readFileSync(logFile)).digest('hex');
-                    const normPath = logFile.replace(/\\/g, '/');
-                    contentUri = `file://${normPath}?sha256=${fileHash}`;
-                    evidenceType = (expectedType === 'build_log' || expectedType === 'test_output') ? expectedType : 'test_output';
-                    isVerified = 1;
-                  }
-                } catch (cmdErr: any) {
+                  const logDir = path.resolve(repoRoot, '.kin', 'verification_logs');
+                  fs.mkdirSync(logDir, { recursive: true });
+                  const logFile = path.join(logDir, `${evidenceId}.log`);
+                  const output = cmdOutput || `Command exited with expected code ${expectedExitCode}`;
+                  fs.writeFileSync(logFile, output, { flag: 'wx', mode: 0o600 });
+                  const fileHash = crypto.createHash('sha256').update(output).digest('hex');
+                  contentUri = `${pathToFileURL(logFile).href}?sha256=${fileHash}`;
+                  evidenceType = (expectedType === 'build_log' || expectedType === 'test_output') ? expectedType : 'test_output';
+                  isVerified = 1;
+                } catch {
                   isVerified = 0;
                 }
               }
