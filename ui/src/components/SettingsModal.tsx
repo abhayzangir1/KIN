@@ -117,34 +117,61 @@ export const SettingsModal: React.FC = () => {
   const [vacuumStatus, setVacuumStatus] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [releaseStatus, setReleaseStatus] = useState('');
-  const [checkingRelease, setCheckingRelease] = useState(false);
+  const [releaseAction, setReleaseAction] = useState<'check' | 'download' | null>(null);
+  const [availableRelease, setAvailableRelease] = useState<{ tag: string; installers: { name: string; sha256: string }[] } | null>(null);
   const releaseRequest = useRef<AbortController | null>(null);
   useEffect(() => () => releaseRequest.current?.abort(), [isSettingsModalOpen, activeTab]);
 
-  const checkRelease = async () => {
+  const runReleaseAction = async (selection?: { tag: string; name: string; sha256: string }) => {
     if (releaseRequest.current) {
       releaseRequest.current.abort();
       return;
     }
     const request = new AbortController();
     releaseRequest.current = request;
-    setCheckingRelease(true);
-    setReleaseStatus('');
+    setReleaseAction(selection ? 'download' : 'check');
+    setReleaseStatus(selection ? 'Downloading and verifying the installer…' : 'Checking for updates…');
+    if (!selection) setAvailableRelease(null);
     try {
-      const response = await fetch('/api/system/desktop-update/check', { method: 'POST', signal: request.signal });
-      const result = await response.json();
+      const response = await fetch(`/api/system/desktop-update/${selection ? 'download' : 'check'}`, {
+        method: 'POST',
+        signal: request.signal,
+        ...(selection && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selection) }),
+      });
       if (!response.ok) {
-        setReleaseStatus(result.error || 'Could not check for an update.');
-      } else {
-        setReleaseStatus(result.status === 'available'
-          ? `A signed release manifest is available for ${result.tag}.`
-          : `No newer stable release. Running version ${result.currentVersion}.`);
+        const result = await response.json();
+        if (selection && response.status === 409) setAvailableRelease(null);
+        throw new Error(result.error || 'The update request failed.');
       }
-    } catch {
-      setReleaseStatus(request.signal.aborted ? 'Update check canceled.' : 'Could not check for an update.');
+      if (selection) {
+        const installer = await response.blob();
+        request.signal.throwIfAborted();
+        const url = URL.createObjectURL(installer);
+        try {
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = selection.name;
+          link.click();
+          setReleaseStatus('Installer verified. Check your downloads for the file.');
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        }
+      } else {
+        const result = await response.json();
+        if (result.status === 'available') {
+          setAvailableRelease({ tag: result.tag, installers: result.installers });
+          setReleaseStatus(`A signed release manifest is available for ${result.tag}.`);
+        } else {
+          setReleaseStatus(`No newer stable release. Running version ${result.currentVersion}.`);
+        }
+      }
+    } catch (error) {
+      setReleaseStatus(request.signal.aborted
+        ? (selection ? 'Update download canceled.' : 'Update check canceled.')
+        : error instanceof Error ? error.message : 'The update request failed.');
     } finally {
       releaseRequest.current = null;
-      setCheckingRelease(false);
+      setReleaseAction(null);
     }
   };
 
@@ -1649,11 +1676,22 @@ export const SettingsModal: React.FC = () => {
                 <div className="rounded-lg bg-kin-card border border-kin-border p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs text-kin-muted">Check GitHub for a newer signed release.</p>
-                    <button type="button" onClick={checkRelease} className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50">
-                      {checkingRelease ? 'Cancel update check' : 'Check for updates'}
+                    <button type="button" onClick={() => void runReleaseAction()} className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50">
+                      {releaseAction === 'download' ? 'Cancel update download' : releaseAction === 'check' ? 'Cancel update check' : 'Check for updates'}
                     </button>
                   </div>
                   <p role="status" className="text-xs text-kin-muted">{releaseStatus}</p>
+                  {availableRelease && (
+                    <div className="flex flex-wrap gap-2">
+                      {availableRelease.installers.map(installer => (
+                        <button key={installer.name} type="button" disabled={Boolean(releaseAction)}
+                          onClick={() => void runReleaseAction({ tag: availableRelease.tag, ...installer })}
+                          className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50 disabled:opacity-50">
+                          Download {installer.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="p-4 rounded-lg bg-kin-card border border-kin-border space-y-3 text-xs font-mono">

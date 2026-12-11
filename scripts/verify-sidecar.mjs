@@ -208,6 +208,14 @@ try {
   const updateCheck = await request('/api/system/desktop-update/check', { method: 'POST', headers: auth });
   assert.equal(updateCheck.status, 403);
   assert.equal((await updateCheck.json()).code, 'EGRESS_BLOCKED');
+  const installerSelection = { tag: 'v999.0.0', name: 'KIN_999.0.0_amd64.deb', sha256: '0'.repeat(64) };
+  const installerRequest = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(installerSelection) };
+  assert.equal((await request('/api/system/desktop-update/download', installerRequest)).status, 401);
+  const blockedInstaller = await request('/api/system/desktop-update/download', {
+    ...installerRequest, headers: { ...installerRequest.headers, ...auth },
+  });
+  assert.equal(blockedInstaller.status, 403);
+  assert.equal((await blockedInstaller.json()).code, 'EGRESS_BLOCKED');
   const providerProbe = await request('/api/models/verify-key', {
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({

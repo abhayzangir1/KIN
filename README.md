@@ -179,6 +179,8 @@ The Windows script also checks the installer's timestamped Authenticode signatur
 
 The Linux installer requires OpenSSL 3 and a release manifest signed with the public key in the trusted checkout. [Release signing and verification](docs/OPERATIONS.md#github-desktop-release-drafts)
 
+In a build with the release public key, open **Settings → Diagnostics & System → Check for updates** after enabling Cloud Egress Consent. If KIN finds a newer signed release, choose an installer. KIN verifies its SHA-256 against the signed manifest before offering the file. Run the installer manually after checking its platform signature and publisher. In-app installation and rollback remain open. [Update and release instructions](docs/OPERATIONS.md#github-desktop-release-drafts)
+
 The desktop workflow stages builds for all supported architectures and verifies the complete asset set before creating a draft. Published package availability is listed on each release. [GitHub Releases](https://github.com/abhayzangir1/KIN/releases)
 
 ---

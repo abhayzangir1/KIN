@@ -1,4 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, open, readFile, rm, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { getAsset, getAssetKeys, isSea } from 'node:sea';
 import packageMetadata from '../../package.json' with { type: 'json' };
 import { parseReleasePublicKey, platformAssets, selectAssets, verifyReleaseManifest } from '../../../scripts/lib/release-trust.mjs';
@@ -16,6 +19,8 @@ const downloadOrigins = new Set([
 ]);
 
 export class ReleaseUpdateUnavailable extends Error {}
+export class ReleaseSelectionChanged extends Error {}
+const maxInstallerBytes = 256 * 1024 * 1024;
 
 interface ReleaseCheckOptions {
   consent: () => EgressConsentSettings | undefined;
@@ -24,6 +29,33 @@ interface ReleaseCheckOptions {
   platform?: string;
   readKey?: () => Promise<Uint8Array | undefined>;
   fetcher?: typeof fetch;
+}
+
+interface ReleaseSelection {
+  tag: string;
+  name: string;
+  sha256: string;
+}
+
+async function fetchReleaseAsset(url: URL, signal: AbortSignal, options: ReleaseCheckOptions, allowAssetRedirects: boolean) {
+  for (let hops = 0; hops <= 3; hops++) {
+    signal.throwIfAborted();
+    assertEgressAllowed(url.href, 'release_update', options.consent);
+    const response = await (options.fetcher ?? fetch)(url, {
+      signal,
+      redirect: 'manual',
+      headers: { 'User-Agent': 'KIN-Release-Check' },
+    });
+    if (!allowAssetRedirects || ![301, 302, 303, 307, 308].includes(response.status)) return response;
+    await response.body?.cancel();
+    const location = response.headers.get('location');
+    if (!location) throw new Error('Release asset redirect omitted its destination.');
+    url = new URL(location, url);
+    if (!downloadOrigins.has(url.origin) || url.username || url.password || url.hash) {
+      throw new Error('Release asset redirected outside GitHub’s download service.');
+    }
+  }
+  throw new Error('Too many release asset redirects.');
 }
 
 async function loadReleaseKey(): Promise<Uint8Array | undefined> {
@@ -71,7 +103,7 @@ export async function checkSignedRelease(options: ReleaseCheckOptions) {
   const {
     consent, signal, currentVersion = coreVersion,
     platform = `${process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`,
-    readKey = loadReleaseKey, fetcher = fetch,
+    readKey = loadReleaseKey,
   } = options;
   assertEgressAllowed(latest.href, 'release_update', consent);
   const suffixes = platformAssets.get(platform);
@@ -82,28 +114,8 @@ export async function checkSignedRelease(options: ReleaseCheckOptions) {
   const timeout = AbortSignal.timeout(12_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
-  const read = async (url: URL, limit: number, releaseAsset = false) => {
-    for (let hops = 0; hops <= 3; hops++) {
-      assertEgressAllowed(url.href, 'release_update', consent);
-      const response = await fetcher(url, {
-        signal: requestSignal,
-        redirect: 'manual',
-        headers: { 'User-Agent': 'KIN-Release-Check' },
-      });
-      if (releaseAsset && [301, 302, 303, 307, 308].includes(response.status)) {
-        await response.body?.cancel();
-        const location = response.headers.get('location');
-        if (!location) throw new Error('Release asset redirect omitted its destination.');
-        url = new URL(location, url);
-        if (!downloadOrigins.has(url.origin) || url.username || url.password || url.hash) {
-          throw new Error('Release asset redirected outside GitHub’s download service.');
-        }
-        continue;
-      }
-      return readResponse(response, limit);
-    }
-    throw new Error('Too many release asset redirects.');
-  };
+  const read = async (url: URL, limit: number, releaseAsset = false) =>
+    readResponse(await fetchReleaseAsset(url, requestSignal, options, releaseAsset), limit);
 
   const release = JSON.parse((await read(latest, 1024 * 1024)).toString('utf8')) as {
     tag_name?: unknown; draft?: boolean; prerelease?: boolean; assets?: unknown;
@@ -142,4 +154,73 @@ export async function checkSignedRelease(options: ReleaseCheckOptions) {
     return { name, sha256: entries.get(name)! };
   });
   return { status: 'available' as const, currentVersion, tag, installers };
+}
+
+export async function withVerifiedReleaseInstaller(
+  options: ReleaseCheckOptions,
+  selection: ReleaseSelection,
+  deliver: (file: string, size: number) => Promise<void>,
+): Promise<void> {
+  const release = await checkSignedRelease(options);
+  if (release.status !== 'available' || release.tag !== selection.tag ||
+      !release.installers.some(asset => asset.name === selection.name && asset.sha256 === selection.sha256)) {
+    throw new ReleaseSelectionChanged('The selected installer changed. Check for updates again.');
+  }
+
+  const url = new URL(`${assetOrigin}/${repo}/releases/download/${release.tag}/${selection.name}`);
+  const directory = await mkdtemp(join(tmpdir(), 'kin-update-'));
+  const filename = join(directory, selection.name);
+  const revoked = new AbortController();
+  const signals = [AbortSignal.timeout(5 * 60_000), revoked.signal];
+  if (options.signal) signals.push(options.signal);
+  const signal = AbortSignal.any(signals);
+  const checkConsent = () => assertEgressAllowed(url.href, 'release_update', options.consent);
+  const watchConsent = setInterval(() => {
+    try { checkConsent(); } catch (error) { revoked.abort(error); }
+  }, 250).unref();
+  try {
+    const handle = await open(filename, 'wx', 0o600);
+    let size = 0;
+    try {
+      const hash = createHash('sha256');
+      const response = await fetchReleaseAsset(url, signal, options, true);
+      const length = response.headers.get('content-length');
+      if (response.status !== 200 || !response.body || (length !== null && Number(length) > maxInstallerBytes)) {
+        await response.body?.cancel();
+        throw new Error('Release installer could not be downloaded within the size limit.');
+      }
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          signal.throwIfAborted();
+          checkConsent();
+          if (done) break;
+          size += value.length;
+          if (size > maxInstallerBytes) throw new Error('Release installer exceeded its size limit.');
+          hash.update(value);
+          await handle.writeFile(value);
+        }
+      } finally {
+        await reader.cancel();
+        reader.releaseLock();
+      }
+      if (!size || hash.digest('hex') !== selection.sha256) {
+        throw new Error('Release installer did not match its signed SHA-256 checksum.');
+      }
+    } finally {
+      await handle.close();
+    }
+    signal.throwIfAborted();
+    checkConsent();
+    clearInterval(watchConsent);
+    await deliver(filename, size);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    clearInterval(watchConsent);
+    await rm(filename, { force: true });
+    await rmdir(directory);
+  }
 }

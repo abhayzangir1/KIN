@@ -1,7 +1,8 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_EGRESS_CONSENT } from '../src/security/egress_policy.js';
-import { checkSignedRelease } from '../src/security/release_update.js';
+import { checkSignedRelease, withVerifiedReleaseInstaller } from '../src/security/release_update.js';
 
 const tag = 'v0.1.5';
 const repository = 'abhayzangir1/KIN';
@@ -9,8 +10,10 @@ const releaseApi = `https://api.github.com/repos/${repository}/releases/latest`;
 const assetBase = `https://github.com/${repository}/releases/download/${tag}/`;
 const cdn = 'https://release-assets.githubusercontent.com/fixture';
 const installer = 'KIN_0.1.5_aarch64.dmg';
-const checksum = '1'.repeat(64);
+const installerBytes = Buffer.from('synthetic installer bytes');
+const checksum = createHash('sha256').update(installerBytes).digest('hex');
 const manifest = Buffer.from(`${checksum}  ${installer}\n`);
+const selection = { tag, name: installer, sha256: checksum };
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const pem = Buffer.from(publicKey.export({ format: 'pem', type: 'spki' }));
 
@@ -22,6 +25,7 @@ function fixture() {
     signature: sign(null, manifest, privateKey),
     manifest: Buffer.from(manifest),
     redirect: cdn,
+    installer: () => new Response(installerBytes),
   };
   const fetcher = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
     expect(init?.redirect).toBe('manual');
@@ -32,6 +36,7 @@ function fixture() {
         return new Response(null, { status: 302, headers: { Location: config.redirect } });
       case cdn: return new Response(config.manifest);
       case assetBase + 'SHA256SUMS.txt.sig': return new Response(config.signature);
+      case assetBase + installer: return config.installer();
       default: throw new Error(`Unexpected fixture request: ${input}`);
     }
   });
@@ -120,5 +125,68 @@ describe('signed release discovery', () => {
     fetcher.mockResolvedValueOnce(new Response(Buffer.alloc(1024 * 1024 + 1)));
     await expect(checkSignedRelease(options)).rejects.toThrow('exceeded its size limit');
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('signed installer download', () => {
+  it('hands off the verified bytes and removes the temporary file even when delivery fails', async () => {
+    const { options } = fixture();
+    for (const fail of [false, true]) {
+      let delivered = '';
+      const download = withVerifiedReleaseInstaller(options, selection, async (file, size) => {
+        delivered = file;
+        expect(size).toBe(installerBytes.length);
+        expect(await readFile(file)).toEqual(installerBytes);
+        if (fail) throw new Error('Delivery interrupted');
+      });
+      if (fail) await expect(download).rejects.toThrow('Delivery interrupted');
+      else await expect(download).resolves.toBeUndefined();
+      await expect(stat(delivered)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('requires fresh consent and the exact selection from the verified manifest', async () => {
+    const { options, policy, fetcher } = fixture();
+    const deliver = vi.fn(async () => {});
+    policy.masterEgressEnabled = false;
+    await expect(withVerifiedReleaseInstaller(options, selection, deliver)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(fetcher).not.toHaveBeenCalled();
+    policy.masterEgressEnabled = true;
+    await expect(withVerifiedReleaseInstaller(options, { ...selection, sha256: '0'.repeat(64) }, deliver)).rejects.toThrow('selected installer changed');
+    expect(fetcher.mock.calls.map(([url]) => String(url))).not.toContain(assetBase + installer);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['tampered', () => new Response('different bytes')],
+    ['partial', () => new Response(installerBytes, { status: 206 })],
+    ['oversized', () => new Response(installerBytes, { headers: { 'Content-Length': String(256 * 1024 * 1024 + 1) } })],
+  ])('never hands off %s content', async (_reason, respond) => {
+    const { config, options } = fixture();
+    config.installer = respond;
+    const deliver = vi.fn(async () => {});
+    await expect(withVerifiedReleaseInstaller(options, selection, deliver)).rejects.toThrow();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancel', 'revoke'])('interrupts a stalled installer stream on %s', async action => {
+    const { options, policy, fetcher } = fixture();
+    const delegate = fetcher.getMockImplementation()!;
+    const cancellation = new AbortController();
+    const deliver = vi.fn(async () => {});
+    fetcher.mockImplementation(async (url, init) => {
+      if (String(url) !== assetBase + installer) return delegate(url, init);
+      return new Response(new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason), { once: true });
+          if (action === 'cancel') cancellation.abort();
+          else policy.masterEgressEnabled = false;
+        },
+      }));
+    });
+    const download = withVerifiedReleaseInstaller({ ...options, signal: cancellation.signal }, selection, deliver);
+    if (action === 'cancel') await expect(download).rejects.toMatchObject({ name: 'AbortError' });
+    else await expect(download).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(deliver).not.toHaveBeenCalled();
   });
 });

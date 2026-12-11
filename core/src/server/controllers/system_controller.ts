@@ -11,7 +11,7 @@ import { CredentialScanner } from '../../security/credential_scanner.js';
 import { ToolGateway } from '../../execution/tool_gateway.js';
 import { OllamaConfigurationError } from '../../execution/model_gateway.js';
 import { assertEgressAllowed, EgressBlockedError } from '../../security/egress_policy.js';
-import { checkSignedRelease, coreVersion, ReleaseUpdateUnavailable } from '../../security/release_update.js';
+import { checkSignedRelease, coreVersion, ReleaseSelectionChanged, ReleaseUpdateUnavailable, withVerifiedReleaseInstaller } from '../../security/release_update.js';
 import { Sentinel } from '../../security/sentinel.js';
 import { EventLedger } from '../../security/event_ledger.js';
 import { OCCConflictError } from '../../domain/memory_repository.js';
@@ -22,6 +22,7 @@ import { maxRestoreBytes, RestoreUploadError, stageRestoreSnapshot } from '../..
 import { BaseController } from './base_controller.js';
 
 export class SystemController extends BaseController {
+  private releaseDownloadActive = false;
   private static readonly MAX_HOST_CRED_CACHE_SIZE = 100;
   private static readonly VALID_PROVIDER_TYPES = new Set([
     'ollama',
@@ -319,27 +320,58 @@ export class SystemController extends BaseController {
         });
       }
 
-      if (req.method === 'POST' && pathname === '/api/system/desktop-update/check') {
+      if (req.method === 'POST' && (pathname === '/api/system/desktop-update/check' || pathname === '/api/system/desktop-update/download')) {
+        const download = pathname.endsWith('/download');
         const cancellation = new AbortController();
         const cancel = () => cancellation.abort();
         res.once('close', cancel);
         res.setHeader('Cache-Control', 'no-store');
+        let ownsDownload = false;
         try {
-          const result = await checkSignedRelease({
+          const options = {
             consent: () => this.isStopping ? undefined : this.server.egressConsent,
             signal: cancellation.signal,
+          };
+          if (!download) {
+            const result = await checkSignedRelease(options);
+            return cancellation.signal.aborted || this.sendJson(res, 200, result);
+          }
+          const selection = await this.parseJsonBody<{ tag?: unknown; name?: unknown; sha256?: unknown }>(req, 4096).catch(() => null);
+          if (typeof selection?.tag !== 'string' || typeof selection.name !== 'string' ||
+              typeof selection.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(selection.sha256)) {
+            return this.sendJson(res, 400, { error: 'Select an installer from a verified release check.' });
+          }
+          if (this.releaseDownloadActive) return this.sendJson(res, 409, { error: 'An update download is already in progress.' });
+          this.releaseDownloadActive = ownsDownload = true;
+          const { tag, name, sha256 } = selection;
+          await withVerifiedReleaseInstaller(options, { tag, name, sha256 }, async (file, size) => {
+            res.writeHead(200, {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': size,
+              'Content-Disposition': `attachment; filename="${name}"`,
+              'X-Content-Type-Options': 'nosniff',
+            });
+            await pipeline(fs.createReadStream(file), res, {
+              signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(5 * 60_000)]),
+            });
           });
-          return cancellation.signal.aborted || this.sendJson(res, 200, result);
+          return true;
         } catch (error) {
-          if (cancellation.signal.aborted) return true;
+          if (cancellation.signal.aborted || res.headersSent) return true;
           if (error instanceof EgressBlockedError) {
-            return this.sendJson(res, 403, { code: error.code, error: 'Allow cloud egress before checking GitHub for releases.' });
+            return this.sendJson(res, 403, { code: error.code, error: download
+              ? 'Allow cloud egress before downloading an update from GitHub.'
+              : 'Allow cloud egress before checking GitHub for releases.' });
           }
           if (error instanceof ReleaseUpdateUnavailable) {
             return this.sendJson(res, 503, { error: error.message });
           }
-          return this.sendJson(res, 502, { error: 'Could not verify the latest release from GitHub.' });
+          if (error instanceof ReleaseSelectionChanged) return this.sendJson(res, 409, { error: error.message });
+          return this.sendJson(res, 502, { error: download
+            ? 'Could not download and verify the selected installer.'
+            : 'Could not verify the latest release from GitHub.' });
         } finally {
+          if (ownsDownload) this.releaseDownloadActive = false;
           res.off('close', cancel);
         }
       }

@@ -84,6 +84,10 @@ Runs SQLite maintenance (`PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA optimize`
 ### `POST /api/system/desktop-update/check`
 Checks the public GitHub release when the operator requests it. Requires IPC authentication, Cloud Egress Consent, a supported package target, and the pinned release public key. A newer release is reported only after KIN verifies the Ed25519 signature and exact platform installer entries. The request returns a status, the running version, and the verified installer filenames and hashes when available. It reports availability without transferring an installer.
 
+### `POST /api/system/desktop-update/download`
+
+Send `tag`, `name`, and `sha256` from the signed release check as JSON. KIN requires IPC authentication and Cloud Egress Consent again, rechecks the latest signed manifest, and verifies the selected installer in temporary storage before sending attachment headers or bytes. The upstream transfer is capped at 256 MiB and five minutes. A changed selection or concurrent download returns `409`. A disconnected client cancels the transfer. The response delivers the verified installer for manual installation.
+
 ### `GET /api/system/backup`
 Streams an online SQLite `VACUUM INTO` snapshot download.
 

@@ -9,12 +9,27 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createServer } from 'node:http';
 import puppeteer, { Browser, BrowserContext, Page } from 'puppeteer-core';
 import { CoreServer } from '../src/server/core_server.js';
 import { SecretVault } from '../src/security/secret_vault.js';
 import { CredentialScanner } from '../src/security/credential_scanner.js';
 import { closeOwnedBrowser } from '../src/browser/close_browser.js';
+
+const { releaseFixture } = vi.hoisted(() => ({ releaseFixture: {
+  options: undefined as Partial<Parameters<typeof import('../src/security/release_update.js').checkSignedRelease>[0]> | undefined,
+} }));
+vi.mock('../src/security/release_update.js', async importOriginal => {
+  const release = await importOriginal<typeof import('../src/security/release_update.js')>();
+  return {
+    ...release,
+    checkSignedRelease: (options: Parameters<typeof release.checkSignedRelease>[0]) =>
+      release.checkSignedRelease({ ...options, ...releaseFixture.options }),
+    withVerifiedReleaseInstaller: (...[options, selection, deliver]: Parameters<typeof release.withVerifiedReleaseInstaller>) =>
+      release.withVerifiedReleaseInstaller({ ...options, ...releaseFixture.options }, selection, deliver),
+  };
+});
 
 describe('KIN End-to-End Browser Application Smoke Test', () => {
   const tempRoot = fs.realpathSync(process.env.KIN_BROWSER_FIXTURE_ROOT || os.tmpdir());
@@ -96,6 +111,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
       try {
         if (server) await server.stop();
       } finally {
+        releaseFixture.options = undefined;
         vi.unstubAllEnvs();
         const cleanup = fs.realpathSync(tempDir);
         expect(path.dirname(cleanup)).toBe(tempRoot);
@@ -992,7 +1008,7 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     });
   }, 30_000);
 
-  it('downloads and stages a real SQLite snapshot from Settings', async () => {
+  it('verifies update downloads and stages a real SQLite snapshot from Settings', async () => {
     await page.evaluateOnNewDocument(() => localStorage.setItem('kin_onboarding_dismissed', '1'));
     const waitForApi = (pathname: string) => page.waitForResponse(response => new URL(response.url()).pathname === pathname)
       .catch(cause => { throw new Error(`The browser did not receive ${pathname}`, { cause }); });
@@ -1033,6 +1049,80 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     expect(update.status()).toBe(403);
     await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="status"]')
       ?.textContent?.includes('Allow cloud egress before checking GitHub for releases.'));
+    const tag = 'v999.0.0';
+    const name = 'KIN_999.0.0_aarch64.dmg';
+    const bytes = Buffer.from('disposable browser update fixture');
+    const manifest = Buffer.from(`${createHash('sha256').update(bytes).digest('hex')}  ${name}\n`);
+    const keys = generateKeyPairSync('ed25519');
+    const signed = sign(null, manifest, keys.privateKey);
+    const prefix = `https://github.com/abhayzangir1/KIN/releases/download/${tag}/`;
+    let downloadMode: 'corrupt' | 'stall' | 'verified' = 'corrupt';
+    const started = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    releaseFixture.options = {
+      platform: 'macos-arm64',
+      readKey: async () => Buffer.from(keys.publicKey.export({ format: 'pem', type: 'spki' })),
+      fetcher: async (url, init) => {
+        switch (String(url)) {
+          case 'https://api.github.com/repos/abhayzangir1/KIN/releases/latest':
+            return Response.json({ tag_name: tag, draft: false, prerelease: false,
+              assets: [name, 'SHA256SUMS.txt', 'SHA256SUMS.txt.sig'].map(asset => ({ name: asset, browser_download_url: prefix + asset })) });
+          case prefix + 'SHA256SUMS.txt': return new Response(manifest);
+          case prefix + 'SHA256SUMS.txt.sig': return new Response(signed);
+          case prefix + name:
+            if (downloadMode === 'stall') {
+              const signal = init?.signal;
+              if (!signal) throw new Error('Installer requests must be abortable');
+              return new Response(new ReadableStream({
+                start(controller) {
+                  signal.addEventListener('abort', () => { controller.error(signal.reason); aborted.resolve(); }, { once: true });
+                  started.resolve();
+                },
+              }));
+            }
+            return new Response(downloadMode === 'verified' ? bytes : 'fixture checksum mismatch');
+          default: throw new Error(`Unexpected update fixture URL: ${url}`);
+        }
+      },
+    };
+    const enableFixtureDownload = await page.evaluate(async () => (await fetch('/api/settings/egress', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterEgressEnabled: true }),
+    })).status);
+    expect(enableFixtureDownload).toBe(200);
+    const [available] = await Promise.all([waitForApi('/api/system/desktop-update/check'), clickButton('Check for updates')]);
+    expect(available.status()).toBe(200);
+    expect((await available.json()).tag).toBe(tag);
+    const [rejected] = await Promise.all([waitForApi('/api/system/desktop-update/download'), clickButton(`Download ${name}`)]);
+    expect(rejected.status()).toBe(502);
+    expect(fs.readdirSync(downloadDir)).toEqual([]);
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="status"]')
+      ?.textContent?.includes('Could not download and verify the selected installer.'));
+    downloadMode = 'stall';
+    await clickButton(`Download ${name}`);
+    await started.promise;
+    const duplicate = await page.evaluate(async selection => {
+      const response = await fetch('/api/system/desktop-update/download', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selection),
+      });
+      return { status: response.status, body: await response.json() };
+    }, { tag, name, sha256: createHash('sha256').update(bytes).digest('hex') });
+    expect(duplicate).toEqual({ status: 409, body: { error: 'An update download is already in progress.' } });
+    await clickButton('Cancel update download');
+    await aborted.promise;
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="status"]')
+      ?.textContent?.includes('Update download canceled.'));
+    expect(fs.readdirSync(downloadDir)).toEqual([]);
+    downloadMode = 'verified';
+    const [verified] = await Promise.all([waitForApi('/api/system/desktop-update/download'), clickButton(`Download ${name}`)]);
+    expect(verified.status()).toBe(200);
+    expect(verified.headers()['content-disposition']).toBe(`attachment; filename="${name}"`);
+    expect(verified.headers()['x-content-type-options']).toBe('nosniff');
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(downloadDir, name))).toEqual(bytes), 5000);
+    expect(await page.evaluate(async () => (await fetch('/api/settings/egress', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterEgressEnabled: false }),
+    })).status)).toBe(200);
     await clickButton('Database & WAL');
     const [download] = await Promise.all([
       waitForApi('/api/system/backup'),
