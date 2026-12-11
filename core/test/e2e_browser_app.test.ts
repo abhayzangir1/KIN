@@ -285,9 +285,12 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     await page.waitForSelector(dialog, { hidden: true });
     expect(await page.$eval(previewTrigger, (element) => element === document.activeElement)).toBe(true);
 
-    const pdfTrigger = await page.waitForSelector(`[title="Click to preview ${nonPdfFilename}"]`, { visible: true });
+    const pdfTrigger = await page.waitForSelector(
+      `[title="Click to preview ${nonPdfFilename}"] + div button[title="Preview file"]`,
+      { visible: true },
+    );
     if (!pdfTrigger) throw new Error('The invalid PDF attachment did not render');
-    await pdfTrigger.scrollIntoView();
+    await pdfTrigger.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }));
     await page.waitForFunction(element => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
