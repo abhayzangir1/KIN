@@ -35,9 +35,13 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
         $result = [Security.Cryptography.ProtectedData]::${operation}($payload, $purpose, $scope)
         [Console]::Error.WriteLine('KIN_DPAPI_STAGE=output')
         [Console]::Write([Convert]::ToBase64String($result))
+        [Console]::Out.Flush()
+        [Console]::Error.WriteLine('KIN_DPAPI_STAGE=complete')
+        [Environment]::Exit(0)
       } catch {
         [Console]::Error.WriteLine(('KIN_DPAPI_HRESULT={0:X8}' -f $_.Exception.GetBaseException().HResult))
-        exit 1
+        [Console]::Error.Flush()
+        [Environment]::Exit(1)
       }
     `, record);
     if (!output || Buffer.from(output, 'base64').toString('base64') !== output) throw new Error();
@@ -47,7 +51,7 @@ function dpapi(operation: 'Protect' | 'Unprotect', data: string): string {
     // Extract only allowlisted markers. Raw process output may contain key material.
     const stderr = failure.stderr?.toString() ?? '';
     const hresult = /^KIN_DPAPI_HRESULT=([0-9A-F]{8})\s*$/m.exec(stderr)?.[1];
-    const phase = Array.from(stderr.matchAll(/^KIN_DPAPI_STAGE=(input|assembly|protection|output)\s*$/gm)).at(-1)?.[1];
+    const phase = Array.from(stderr.matchAll(/^KIN_DPAPI_STAGE=(input|assembly|protection|output|complete)\s*$/gm)).at(-1)?.[1];
     const diagnostic = hresult ? ` DPAPI status: 0x${hresult}.`
       : /^(ETIMEDOUT|ENOENT|EACCES)$/.test(failure.code ?? '')
         ? ` PowerShell process error: ${failure.code}.${phase ? ` Last helper phase: ${phase}.` : ''}`

@@ -70,11 +70,17 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
   }
 
   beforeAll(async () => {
-    browser = await puppeteer.launch({
-      executablePath: findBrowserExecutable(),
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-    });
+    const executablePath = findBrowserExecutable();
+    try {
+      browser = await puppeteer.launch({
+        executablePath,
+        headless: true,
+        timeout: 25_000,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+      });
+    } catch (cause) {
+      throw new Error(`Could not launch the required Chromium browser at ${executablePath}.`, { cause });
+    }
   });
 
   beforeEach(async () => {

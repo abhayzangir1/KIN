@@ -165,7 +165,7 @@ No optional framework becomes the authority for these product concerns.
 ## Persistence
 
 - SQLite in WAL mode (`node:sqlite` `DatabaseSync`)
-- FTS5 (`memories_fts`, `messages_fts`) + Float32 BLOB cosine similarity fused via Reciprocal Rank Fusion (RRF)
+- Memory retrieval combines `memories_fts` BM25 ranks with cosine similarity over Float32 BLOB embeddings using Reciprocal Rank Fusion (RRF). The schema maintains `messages_fts` when messages change. Channel message search has no runtime caller.
 - local filesystem for artifacts, spill, project workspaces and caches
 
 ## Model layer
@@ -338,8 +338,8 @@ Implemented schema (`core/src/storage/schema.sql`) comprises **36 tables** (**34
 - foreign keys (`PRAGMA foreign_keys = ON`);
 - transactional writes for related state changes;
 - indexes for task/agent/channel/event lookup;
-- FTS5 for lexical retrieval;
-- optional vector extension for semantic retrieval;
+- `memories_fts` for lexical memory retrieval;
+- TypeScript cosine scoring over stored Float32 embeddings when the caller supplies a query embedding;
 - schema migrations with versioning;
 - online backup (`VACUUM INTO`) and staged restore support.
 
