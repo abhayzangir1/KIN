@@ -2,9 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/install-mac.sh"
 FIXTURE="$(mktemp -d "${TMPDIR:-/tmp}/kin-mac-test-XXXXXX")"
 trap 'rm -rf -- "$FIXTURE"' EXIT
+TEAM='KIN0000001'
+BOOTSTRAP="$FIXTURE/trusted-source"
+mkdir -p "$BOOTSTRAP/lib"
+cp "$SCRIPT_DIR/install-mac.sh" "$BOOTSTRAP/"
+cp "$SCRIPT_DIR/lib/release-assets.sh" "$BOOTSTRAP/lib/"
+printf '%s\n' "$TEAM" > "$BOOTSTRAP/release-macos-team-id"
+source "$BOOTSTRAP/install-mac.sh"
 APPLICATIONS="$FIXTURE/Test Applications"
 NEW_APP="$FIXTURE/image/KIN.app"
 DESTINATION="$APPLICATIONS/KIN.app"
@@ -15,7 +21,7 @@ printf 'replacement version\n' > "$NEW_APP/version"
 ditto() { cp -R "$1" "$2"; }
 codesign() {
     [[ "$1 $2 $3 $4" == '--verify --deep --strict -R' &&
-       "$5" == 'anchor apple generic and identifier "com.kin.workforce"' &&
+       "$5" == 'anchor apple generic and identifier "com.kin.workforce" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "KIN0000001"' &&
        -f "$6/version" && "${REJECT_SIGNATURE:-0}" == 0 ]]
 }
 syspolicy_check() { [[ "$1" == distribution && -f "$2/version" ]]; }
@@ -28,28 +34,34 @@ mv() {
     command mv "$@"
 }
 
-if REJECT_SIGNATURE=1 install_app_bundle "$NEW_APP" "$APPLICATIONS"; then
+if REJECT_SIGNATURE=1 install_app_bundle "$NEW_APP" "$APPLICATIONS" "$TEAM"; then
     echo 'An invalid bundle signature should stop installation.' >&2
     exit 1
 fi
 grep -Fx 'installed version' "$DESTINATION/version"
 
+if install_app_bundle "$NEW_APP" "$APPLICATIONS" 'OTHERTEAM1'; then
+    echo 'A different Apple Team ID should stop installation.' >&2
+    exit 1
+fi
+grep -Fx 'installed version' "$DESTINATION/version"
+
 mkdir "$APPLICATIONS/.kin-install.lock"
-if install_app_bundle "$NEW_APP" "$APPLICATIONS"; then
+if install_app_bundle "$NEW_APP" "$APPLICATIONS" "$TEAM"; then
     echo 'An active installation lock should block a second installer.' >&2
     exit 1
 fi
 grep -Fx 'installed version' "$DESTINATION/version"
 rmdir "$APPLICATIONS/.kin-install.lock"
 
-if FAIL_REPLACEMENT=1 install_app_bundle "$NEW_APP" "$APPLICATIONS"; then
+if FAIL_REPLACEMENT=1 install_app_bundle "$NEW_APP" "$APPLICATIONS" "$TEAM"; then
     echo 'A failed replacement should report an installation error.' >&2
     exit 1
 fi
 grep -Fx 'installed version' "$DESTINATION/version"
 test -z "$(find "$APPLICATIONS" -name '.kin-install*' -print -quit)"
 
-install_app_bundle "$NEW_APP" "$APPLICATIONS"
+install_app_bundle "$NEW_APP" "$APPLICATIONS" "$TEAM"
 cmp "$NEW_APP/version" "$DESTINATION/version"
 test -z "$(find "$APPLICATIONS" -name '.kin-install*' -print -quit)"
 
@@ -100,7 +112,7 @@ hdiutil() {
     esac
 }
 install_app_bundle() {
-    [[ "$1" == "$(cat "$FIXTURE/mounted")/KIN.app" && -d "$1" && "$2" == /Applications ]] || return 1
+    [[ "$1" == "$(cat "$FIXTURE/mounted")/KIN.app" && -d "$1" && "$2" == /Applications && "$3" == "$TEAM" ]] || return 1
     touch "$FIXTURE/deployed"
 }
 main
@@ -124,6 +136,11 @@ assert_rejected_image() {
 }
 
 MISSING_MANIFEST=1 assert_rejected_image 'missing SHA256SUMS.txt. No installer was downloaded' ''
+rm -f "$BOOTSTRAP/release-macos-team-id"
+assert_rejected_image 'trusted macOS Apple Team ID is missing' ''
+printf 'invalid\n' > "$BOOTSTRAP/release-macos-team-id"
+assert_rejected_image 'trusted macOS Apple Team ID must contain 10' ''
+printf '%s\n' "$TEAM" > "$BOOTSTRAP/release-macos-team-id"
 printf '%s  %s.backup\n' "$hash" "$DMG" > "$FIXTURE/checksums"
 assert_rejected_image "one valid SHA-256 checksum for $DMG" manifest
 printf '%s  %s\n%s  %s\n' "$hash" "$DMG" "$hash" "$DMG" > "$FIXTURE/checksums"

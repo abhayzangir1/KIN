@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'lib/windows-release-publisher.ps1')
 
 Write-Host "====================================================" -ForegroundColor Cyan
 Write-Host "       KIN — Local-First AI Workforce Platform       " -ForegroundColor Cyan
@@ -66,6 +67,7 @@ try {
     if ($ChecksumAsset.browser_download_url -cne $ChecksumUrl) {
         throw 'The checksum URL does not match the requested GitHub release asset.'
     }
+    $PublisherPin = Read-KinWindowsPublisherPin (Join-Path $PSScriptRoot 'release-windows-publisher.sha256')
 
     $TempDir = Join-Path $TempRoot ("kin-installer-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $TempDir | Out-Null
@@ -96,6 +98,9 @@ try {
     $Signature = Get-AuthenticodeSignature -LiteralPath $InstallerFile
     if ($Signature.Status -ne 'Valid' -or -not $Signature.TimeStamperCertificate) {
         throw "Installer requires a valid, timestamped Authenticode signature. Observed status: $($Signature.Status)."
+    }
+    if ((Get-KinReleaseCertificateSha256 $Signature.SignerCertificate) -cne $PublisherPin) {
+        throw 'The Authenticode signing certificate does not match the trusted KIN Windows publisher.'
     }
     Write-Host "[4/4] Launching KIN installer..." -ForegroundColor Yellow
     $SetupOptions = @{ FilePath = $InstallerFile; Wait = $true; PassThru = $true }

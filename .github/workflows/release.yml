@@ -60,6 +60,14 @@ jobs:
         run: npm audit --registry https://registry.npmjs.org
       - name: Check the pinned release public key
         run: node scripts/release-signing.mjs --check-key
+      - name: Check the pinned platform publishers
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/release-assets.sh
+          read_macos_release_team_id scripts/release-macos-team-id >/dev/null
+          pin="$(cat scripts/release-windows-publisher.sha256)"
+          [[ "$pin" =~ ^[0-9A-F]{64}$ ]]
       - name: Validate tag and draft ownership
         id: validate
         shell: bash
@@ -188,6 +196,7 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
+          . ./scripts/lib/windows-release-publisher.ps1
           if (-not $env:WINDOWS_CERTIFICATE -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) { throw 'Windows release signing credentials are required.' }
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
           $signTool = Get-ChildItem -LiteralPath $sdk -Directory | Where-Object { $_.Name -match '^10\.\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
@@ -198,6 +207,8 @@ jobs:
             $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
             $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password | Where-Object { $_.HasPrivateKey })
             if ($certificates.Count -ne 1) { throw 'Expected exactly one signing certificate with a private key.' }
+            $pin = Read-KinWindowsPublisherPin './scripts/release-windows-publisher.sha256'
+            if ((Get-KinReleaseCertificateSha256 $certificates[0]) -cne $pin) { throw 'Windows signing certificate does not match the pinned KIN publisher.' }
             $thumbprint = $certificates[0].Thumbprint
           } finally {
             if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
@@ -226,7 +237,8 @@ jobs:
             test -n "${!key}" || { echo "Missing required macOS release secret: $key" >&2; exit 1; }
           done
           [[ "$APPLE_SIGNING_IDENTITY" == 'Developer ID Application:'* ]]
-          [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+          source scripts/lib/release-assets.sh
+          [[ "$APPLE_TEAM_ID" == "$(read_macos_release_team_id scripts/release-macos-team-id)" ]]
 
       - name: Build Tauri Desktop Packages
         id: bundle
@@ -279,7 +291,11 @@ jobs:
           hdiutil attach "${dmgs[0]}" -mountpoint "$mount_dir" -readonly -nobrowse
           apps=("$mount_dir"/*.app)
           test "${#apps[@]}" -eq 1
-          codesign --verify --deep --strict --verbose=2 -R "anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "${apps[0]}"
+          source scripts/lib/release-assets.sh
+          team="$(read_macos_release_team_id scripts/release-macos-team-id)"
+          [[ "$team" == "$APPLE_TEAM_ID" ]]
+          requirement="$(macos_release_requirement "$team")"
+          codesign --verify --deep --strict --verbose=2 -R "$requirement" "${apps[0]}"
           xcrun stapler validate "${apps[0]}"
           spctl --assess --type execute --verbose=2 "${apps[0]}"
 

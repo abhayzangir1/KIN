@@ -14,6 +14,20 @@ if ($Scenario) {
     $payloadPath = Join-Path $Fixture 'payload.bin'
     [IO.File]::WriteAllText($payloadPath, 'disposable installer content')
     $hash = (Get-FileHash -LiteralPath $payloadPath -Algorithm SHA256).Hash
+    $trustedCertificate = [pscustomobject]@{ RawData = [byte[]](1, 3, 5, 7) }
+    $trustedSource = Join-Path $Fixture 'trusted-source'
+    New-Item -ItemType Directory -Path (Join-Path $trustedSource 'lib') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Destination $trustedSource
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'lib/windows-release-publisher.ps1') -Destination (Join-Path $trustedSource 'lib')
+    if ($Scenario -ne 'missing-publisher-pin') {
+        $certificateBytes = [IO.MemoryStream]::new($trustedCertificate.RawData)
+        try {
+            $pin = if ($Scenario -eq 'invalid-publisher-pin') { 'invalid' } else { (Get-FileHash -InputStream $certificateBytes -Algorithm SHA256).Hash }
+        } finally {
+            $certificateBytes.Dispose()
+        }
+        Set-Content -LiteralPath (Join-Path $trustedSource 'release-windows-publisher.sha256') -Value $pin
+    }
     $tag = 'v0.1.4'
     $repo = 'abhayzangir1/KIN'
     $base = "https://github.com/$repo/releases/download/$tag"
@@ -69,7 +83,12 @@ if ($Scenario) {
         Add-Content -LiteralPath $tracePath -Value 'signature'
         $status = if ($Scenario -eq 'unsigned') { 'NotSigned' } else { 'Valid' }
         $timestamp = if ($Scenario -eq 'missing-timestamp') { $null } else { 'fixture timestamp' }
-        return [pscustomobject]@{ Status = $status; TimeStamperCertificate = $timestamp }
+        $signer = switch ($Scenario) {
+            'missing-signing-certificate' { $null }
+            'different-publisher' { [pscustomobject]@{ RawData = [byte[]](2, 4, 6, 8) } }
+            default { $trustedCertificate }
+        }
+        return [pscustomobject]@{ Status = $status; TimeStamperCertificate = $timestamp; SignerCertificate = $signer }
     }
 
     function Start-Process($FilePath, [switch]$Wait, [switch]$PassThru, $ArgumentList, $WindowStyle) {
@@ -83,7 +102,7 @@ if ($Scenario) {
         return [pscustomobject]@{ ExitCode = $code }
     }
 
-    & (Join-Path $PSScriptRoot 'install.ps1') -Version $requested -Silent:$silent
+    & (Join-Path $trustedSource 'install.ps1') -Version $requested -Silent:$silent
     exit $LASTEXITCODE
 }
 
@@ -99,6 +118,8 @@ $cases = @(
     @{ Name = 'wrong-manifest-url'; ExitCode = 1; Message = 'checksum URL does not match'; Trace = 'metadata' },
     @{ Name = 'missing-manifest'; ExitCode = 1; Message = 'missing SHA256SUMS.txt'; Trace = 'metadata' },
     @{ Name = 'missing-manifest-with-override'; ExitCode = 1; Message = 'missing SHA256SUMS.txt'; Trace = 'metadata' },
+    @{ Name = 'missing-publisher-pin'; ExitCode = 1; Message = 'publisher pin is missing'; Trace = 'metadata' },
+    @{ Name = 'invalid-publisher-pin'; ExitCode = 1; Message = 'publisher pin must be a 64-character'; Trace = 'metadata' },
     @{ Name = 'missing-exact-checksum-with-override'; ExitCode = 1; Message = 'not found in SHA256SUMS.txt'; Trace = 'metadata,manifest' },
     @{ Name = 'missing-exact-checksum'; ExitCode = 1; Message = 'not found in SHA256SUMS.txt'; Trace = 'metadata,manifest' },
     @{ Name = 'duplicate-checksums'; ExitCode = 1; Message = 'multiple checksums'; Trace = 'metadata,manifest' },
@@ -107,6 +128,8 @@ $cases = @(
     @{ Name = 'checksum-mismatch'; ExitCode = 1; Message = 'SHA-256 verification failed'; Trace = 'metadata,manifest,installer' },
     @{ Name = 'unsigned'; ExitCode = 1; Message = 'requires a valid, timestamped Authenticode signature'; Trace = 'metadata,manifest,installer,signature' },
     @{ Name = 'missing-timestamp'; ExitCode = 1; Message = 'requires a valid, timestamped Authenticode signature'; Trace = 'metadata,manifest,installer,signature' },
+    @{ Name = 'missing-signing-certificate'; ExitCode = 1; Message = 'has no signing certificate'; Trace = 'metadata,manifest,installer,signature' },
+    @{ Name = 'different-publisher'; ExitCode = 1; Message = 'does not match the trusted KIN Windows publisher'; Trace = 'metadata,manifest,installer,signature' },
     @{ Name = 'setup-failed'; ExitCode = 1; Message = 'Windows setup exited with code 9'; Trace = 'metadata,manifest,installer,signature,launch' }
 )
 
@@ -124,7 +147,7 @@ try {
         if ($status -ne $case.ExitCode -or ($output -join "`n") -notlike "*$($case.Message)*" -or $trace -cne $case.Trace) {
             throw "Fixture '$($case.Name)' failed with exit $status and trace '$trace'.`n$($output -join "`n")"
         }
-        if (Get-ChildItem -LiteralPath $caseDir -Directory) { throw "Fixture '$($case.Name)' left the installer scratch directory." }
+        if (Get-ChildItem -LiteralPath $caseDir -Directory -Filter 'kin-installer-*') { throw "Fixture '$($case.Name)' left the installer scratch directory." }
         Write-Output "PASS $($case.Name)"
     }
 } finally {

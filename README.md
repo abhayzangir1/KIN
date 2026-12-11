@@ -17,7 +17,7 @@ KIN is a local-first workspace for AI chats, projects, and agent workflows. It s
 [Key Features](#-key-features) •
 [Screenshots](#-interface-walkthrough) •
 [Quick Start](#quick-start) •
-[Slash Commands](#-slash-commands) •
+[Slash Commands](#slash-commands) •
 [Documentation](#-documentation) •
 [About the Creator](#-about-the-creator) •
 [Contributing](docs/CONTRIBUTING.md)
@@ -169,7 +169,7 @@ The published v0.1.4 release contains Windows x64 NSIS and WiX installers, a mac
 
 For releases that include the checksum manifest, run the script for your platform from a KIN checkout. Each script checks the downloaded installer's SHA-256 before launching or installing it.
 
-The Windows script also checks the installer's timestamped Authenticode signature. The macOS script checks the app bundle's signature and distribution policy before replacing an installed copy.
+The Windows script checks the installer's timestamped Authenticode signature against the trusted publisher certificate fingerprint. The macOS script checks the app bundle's Developer ID signature, Apple Team ID, and distribution policy before replacing an installed copy.
 
 | Platform | Command |
 | --- | --- |
@@ -234,7 +234,7 @@ Install Git and Node.js 24.12 or later to build this checkout from source. The N
 
 ---
 
-## ⌨️ Slash Commands
+## Slash Commands
 
 KIN features built-in compound slash commands accessible from the chat input:
 

@@ -7,6 +7,7 @@ install_app_bundle() (
     set -euo pipefail
     source_app="$1"
     applications="$2"
+    requirement="$(macos_release_requirement "$3")" || return
     destination="$applications/KIN.app"
     stage=""
     lock="$applications/.kin-install.lock"
@@ -36,7 +37,7 @@ install_app_bundle() (
     fi
     stage="$(mktemp -d "$applications/.kin-install-XXXXXX")" || return
     ditto "$source_app" "$stage/KIN.app" || return
-    codesign --verify --deep --strict -R 'anchor apple generic and identifier "com.kin.workforce"' "$stage/KIN.app" || return
+    codesign --verify --deep --strict -R "$requirement" "$stage/KIN.app" || return
     if command -v syspolicy_check >/dev/null 2>&1; then
         syspolicy_check distribution "$stage/KIN.app" || return
     else
@@ -96,6 +97,7 @@ main() (
         echo "Release $TAG_NAME is missing SHA256SUMS.txt. No installer was downloaded. See the repository Quick Start for source setup." >&2
         return 1
     fi
+    publisher_team="$(read_macos_release_team_id "$(dirname "${BASH_SOURCE[0]}")/release-macos-team-id")" || return
 
     filename="${download_url##*/}"
     echo '[2/4] Reading SHA-256 checksum…'
@@ -117,7 +119,7 @@ main() (
     mount_point="$temp_dir/mount"
     mkdir "$mount_point" || return
     hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "$dmg" || return
-    install_app_bundle "$mount_point/KIN.app" /Applications || return
+    install_app_bundle "$mount_point/KIN.app" /Applications "$publisher_team" || return
     echo 'Installed. Open /Applications/KIN.app to launch.'
 )
 
