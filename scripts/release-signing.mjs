@@ -1,28 +1,21 @@
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { createPrivateKey, sign } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { parseReleasePublicKey, verifyReleaseManifest } from './lib/release-trust.mjs';
 
 export const releasePublicKeyPath = new URL('./release-signing.pub', import.meta.url);
-const signatureBytes = 64;
 
 async function readPublicKey(file) {
   const bytes = await readFile(file).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     throw new Error('The release trust key is missing. Commit the Ed25519 public key at scripts/release-signing.pub.');
   });
-  if (!bytes.toString('utf8').startsWith('-----BEGIN PUBLIC KEY-----')) {
-    throw new Error('The release trust key must be a public key PEM.');
-  }
-  const key = createPublicKey(bytes);
-  if (key.asymmetricKeyType !== 'ed25519') throw new Error('The release public key must use Ed25519.');
-  return key;
+  return parseReleasePublicKey(bytes);
 }
 
 export async function verifyReleaseSignature(manifest, signature, publicKeyFile = releasePublicKeyPath) {
   const key = await readPublicKey(publicKeyFile);
-  if (signature.length !== signatureBytes || !verify(null, manifest, key, signature)) {
-    throw new Error('Release checksum manifest has an invalid Ed25519 signature.');
-  }
+  verifyReleaseManifest(manifest, signature, key);
 }
 
 export async function signReleaseManifest(file, encodedPrivateKey, publicKeyFile = releasePublicKeyPath) {

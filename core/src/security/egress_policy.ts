@@ -36,6 +36,7 @@ export type EgressCategory =
   | 'externalMessage'
   | 'webhook'
   | 'browser'
+  | 'release_update'
   | 'mcp'
   | 'mcpRemote'
   | 'oauth'

@@ -81,6 +81,9 @@ Detailed system diagnostics covering Ollama availability, Chromium detection, Gi
 ### `POST /api/system/optimize`
 Runs SQLite maintenance (`PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA optimize`).
 
+### `POST /api/system/desktop-update/check`
+Checks the public GitHub release when the operator requests it. Requires IPC authentication, Cloud Egress Consent, a supported package target, and the pinned release public key. A newer release is reported only after KIN verifies the Ed25519 signature and exact platform installer entries. The request returns a status, the running version, and the verified installer filenames and hashes when available. It reports availability without transferring an installer.
+
 ### `GET /api/system/backup`
 Streams an online SQLite `VACUUM INTO` snapshot download.
 

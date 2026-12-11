@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useKinStore } from '../store/kinStore.js';
 import { requestConfirmation } from './ConfirmDialog.js';
@@ -116,6 +116,37 @@ export const SettingsModal: React.FC = () => {
   const [isQueryingModels, setIsQueryingModels] = useState(false);
   const [vacuumStatus, setVacuumStatus] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState(false);
+  const [releaseStatus, setReleaseStatus] = useState('');
+  const [checkingRelease, setCheckingRelease] = useState(false);
+  const releaseRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => releaseRequest.current?.abort(), [isSettingsModalOpen, activeTab]);
+
+  const checkRelease = async () => {
+    if (releaseRequest.current) {
+      releaseRequest.current.abort();
+      return;
+    }
+    const request = new AbortController();
+    releaseRequest.current = request;
+    setCheckingRelease(true);
+    setReleaseStatus('');
+    try {
+      const response = await fetch('/api/system/desktop-update/check', { method: 'POST', signal: request.signal });
+      const result = await response.json();
+      if (!response.ok) {
+        setReleaseStatus(result.error || 'Could not check for an update.');
+      } else {
+        setReleaseStatus(result.status === 'available'
+          ? `A signed release manifest is available for ${result.tag}.`
+          : `No newer stable release. Running version ${result.currentVersion}.`);
+      }
+    } catch {
+      setReleaseStatus(request.signal.aborted ? 'Update check canceled.' : 'Could not check for an update.');
+    } finally {
+      releaseRequest.current = null;
+      setCheckingRelease(false);
+    }
+  };
 
   // Provider testing & inspection states
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
@@ -1613,6 +1644,16 @@ export const SettingsModal: React.FC = () => {
                   <p className="text-xs text-kin-muted">
                     Telemetry and architectural specifications of KIN Platform.
                   </p>
+                </div>
+
+                <div className="rounded-lg bg-kin-card border border-kin-border p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-kin-muted">Check GitHub for a newer signed release.</p>
+                    <button type="button" onClick={checkRelease} className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50">
+                      {checkingRelease ? 'Cancel update check' : 'Check for updates'}
+                    </button>
+                  </div>
+                  <p role="status" className="text-xs text-kin-muted">{releaseStatus}</p>
                 </div>
 
                 <div className="p-4 rounded-lg bg-kin-card border border-kin-border space-y-3 text-xs font-mono">

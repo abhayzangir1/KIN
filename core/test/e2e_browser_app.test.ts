@@ -1017,6 +1017,22 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
     // The confirmation dialog scales in. Wait for the button's bounding box to settle before clicking.
     const clickButton = (label: string, scope = settings) =>
       page.locator(`${scope} ::-p-aria([name=${JSON.stringify(label)}][role="button"])`).click();
+    const privacyStatus = await page.evaluate(async () => {
+      const response = await fetch('/api/settings/egress', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ masterEgressEnabled: false }),
+      });
+      return response.status;
+    });
+    expect(privacyStatus).toBe(200);
+    await clickButton('Diagnostics & System');
+    const [update] = await Promise.all([
+      waitForApi('/api/system/desktop-update/check'),
+      clickButton('Check for updates'),
+    ]);
+    expect(update.status()).toBe(403);
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="status"]')
+      ?.textContent?.includes('Allow cloud egress before checking GitHub for releases.'));
     await clickButton('Database & WAL');
     const [download] = await Promise.all([
       waitForApi('/api/system/backup'),

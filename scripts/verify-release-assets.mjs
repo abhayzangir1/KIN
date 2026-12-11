@@ -3,25 +3,7 @@ import { constants, createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-
-const platformAssets = new Map([
-  ['windows-x64', [['x64-setup.exe'], ['x64_en-US.msi', 'x64.msi']]],
-  ['macos-arm64', [['aarch64.dmg']]],
-  ['linux-x64', [['amd64.AppImage'], ['amd64.deb']]],
-  ['linux-arm64', [['aarch64.AppImage'], ['arm64.deb']]],
-]);
-
-function selectAssets(filenames, tag, requiredSuffixes) {
-  if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Expected a version tag such as v0.1.5.');
-  const version = tag.slice(1);
-  return requiredSuffixes.map(suffixes => {
-    const candidates = filenames.filter(name => suffixes.some(suffix => name.toLowerCase().endsWith(`_${suffix.toLowerCase()}`)));
-    if (candidates.length !== 1 || !suffixes.some(suffix => ['KIN', 'kin'].some(product => candidates[0] === `${product}_${version}_${suffix}`))) {
-      throw new Error(`Expected exactly one ${tag} release asset with one of these suffixes: ${suffixes.join(', ')}.`);
-    }
-    return candidates[0];
-  }).sort();
-}
+import { platformAssets, selectAssets } from './lib/release-trust.mjs';
 
 async function assertRegularAsset(file) {
   const info = await lstat(file);

@@ -204,6 +204,10 @@ try {
   await stream.body.cancel();
   assert.equal((await request(streamPath)).status, 401);
   const auth = { 'x-ipc-token': token };
+  assert.equal((await request('/api/system/desktop-update/check', { method: 'POST' })).status, 401);
+  const updateCheck = await request('/api/system/desktop-update/check', { method: 'POST', headers: auth });
+  assert.equal(updateCheck.status, 403);
+  assert.equal((await updateCheck.json()).code, 'EGRESS_BLOCKED');
   const providerProbe = await request('/api/models/verify-key', {
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({

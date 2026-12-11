@@ -11,6 +11,7 @@ import { CredentialScanner } from '../../security/credential_scanner.js';
 import { ToolGateway } from '../../execution/tool_gateway.js';
 import { OllamaConfigurationError } from '../../execution/model_gateway.js';
 import { assertEgressAllowed, EgressBlockedError } from '../../security/egress_policy.js';
+import { checkSignedRelease, coreVersion, ReleaseUpdateUnavailable } from '../../security/release_update.js';
 import { Sentinel } from '../../security/sentinel.js';
 import { EventLedger } from '../../security/event_ledger.js';
 import { OCCConflictError } from '../../domain/memory_repository.js';
@@ -298,7 +299,7 @@ export class SystemController extends BaseController {
           status: 'ok',
           uptime: process.uptime(),
           timestamp: Date.now(),
-          version: '0.1.4',
+          version: coreVersion,
           database: {
             connected: true,
             integrity: sqliteIntegrity?.integrity_check || 'unknown',
@@ -316,6 +317,31 @@ export class SystemController extends BaseController {
             heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
           },
         });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/system/desktop-update/check') {
+        const cancellation = new AbortController();
+        const cancel = () => cancellation.abort();
+        res.once('close', cancel);
+        res.setHeader('Cache-Control', 'no-store');
+        try {
+          const result = await checkSignedRelease({
+            consent: () => this.isStopping ? undefined : this.server.egressConsent,
+            signal: cancellation.signal,
+          });
+          return cancellation.signal.aborted || this.sendJson(res, 200, result);
+        } catch (error) {
+          if (cancellation.signal.aborted) return true;
+          if (error instanceof EgressBlockedError) {
+            return this.sendJson(res, 403, { code: error.code, error: 'Allow cloud egress before checking GitHub for releases.' });
+          }
+          if (error instanceof ReleaseUpdateUnavailable) {
+            return this.sendJson(res, 503, { error: error.message });
+          }
+          return this.sendJson(res, 502, { error: 'Could not verify the latest release from GitHub.' });
+        } finally {
+          res.off('close', cancel);
+        }
       }
 
       // 2. GET /api/system/models or GET /api/models — Dynamic Model Catalog

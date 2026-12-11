@@ -127,6 +127,10 @@ async function buildSidecars() {
   const seaConfigPath = path.join(packageDir, 'sea-config.json');
   const seaBlobPath = path.join(packageDir, 'sea-prep.blob');
   const seaAssets = { 'worker_quickjs.cjs': path.basename(workerQuickJsBundle) };
+  const releaseTrustKey = path.join(rootDir, 'scripts', 'release-signing.pub');
+  if (fs.statSync(releaseTrustKey, { throwIfNoEntry: false })?.isFile()) {
+    seaAssets['release-signing.pub'] = path.relative(packageDir, releaseTrustKey).replace(/\\/g, '/');
+  }
   if (includeUiAssets) {
     const walkUi = (dir) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
