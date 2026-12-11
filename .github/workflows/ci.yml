@@ -120,6 +120,10 @@ jobs:
       - name: Gate 5 — Tauri Cargo Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Gate 5 — Optimized GLib String Iterator
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test glib_string_iterator
+
       - name: Gate 6 — Isolated Standalone Sidecar Smoke
         run: node scripts/verify-sidecar.mjs
 
