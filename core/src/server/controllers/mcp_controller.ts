@@ -322,7 +322,7 @@ export class McpController extends BaseController {
           throw err;
         }
         try {
-          const regRes = await fetch(url, { signal: AbortSignal.timeout(4000) });
+          const regRes = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(4000) });
           if (regRes.ok) {
             const data = (await regRes.json()) as any;
             const servers = Array.isArray(data?.servers) ? data.servers : [];

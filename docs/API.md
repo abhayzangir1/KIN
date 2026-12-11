@@ -599,6 +599,8 @@ Send simulated mouse or keyboard actions (`click`, `move`, `type`, `key`).
 ### `GET /api/browser/status`
 Retrieve status of active Puppeteer browser session.
 
+If `KIN_REMOTE_DEBUG_URL` is configured, KIN checks both the CDP discovery URL and the returned WebSocket against browser egress policy. Neither connection follows redirects. If attachment fails, KIN tries its managed local browser. Closing KIN disconnects from an attached browser session.
+
 ### `POST /api/browser/navigate`
 Navigate headless browser to a specified URL.
 - **Request Body**:
@@ -864,4 +866,4 @@ If initialization returns HTTP `400`, `404`, or `405`, KIN can fall back to the 
 The save API accepts `config.headers` as a string-to-string object for HTTP connectors. Use vault references for credentials. Saving an unchanged URL without a `headers` field preserves the existing headers. Changing the URL without supplying headers or passing an empty object clears them. Connector lists report `hasHttpHeaders` without returning the header values.
 
 ### `GET /api/mcp/registry`, `GET /api/mcp/apps/read`, `GET /api/mcp/elicitations`, `POST /api/mcp/elicitation/:id/respond`
-Search the Official MCP Registry (gated by `EgressConsentPolicy`), fetch `ui://` MCP App HTML resources, and list or respond to pending MCP elicitation requests.
+Search the Official MCP Registry (gated by `EgressConsentPolicy`), fetch `ui://` MCP App HTML resources, and list or respond to pending MCP elicitation requests. Registry requests reject redirects and return the offline fallback when the configured registry request fails.

@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as childProcess from 'node:child_process';
 import * as vm from 'node:vm';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { CoreServer } from '../src/server/core_server.js';
 import { OAuthHandler } from '../src/api/oauth_handler.js';
 import { EgressBlockedError } from '../src/security/egress_policy.js';
@@ -57,6 +59,44 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       expect(registryCalls).toHaveLength(0);
     } finally {
       await server.stop();
+    }
+  });
+
+  it('keeps MCP registry requests on the vetted URL when a registry responds with a redirect', async () => {
+    const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
+    const port = await server.start();
+    let requests = 0;
+    let redirected = 0;
+    const peer = createServer((request, response) => {
+      if (request.url === '/redirected') {
+        redirected++;
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"servers":[]}');
+      } else {
+        requests++;
+        response.writeHead(302, { Location: '/redirected' }).end();
+      }
+    });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    const peerPort = (peer.address() as { port: number }).port;
+    const actualFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      return actualFetch(String(input).startsWith('https://registry.modelcontextprotocol.io/')
+        ? `http://127.0.0.1:${peerPort}/registry`
+        : input, init);
+    });
+    try {
+      server.egressConsent.masterEgressEnabled = true;
+      const response = await fetch(`http://127.0.0.1:${port}/api/mcp/registry?q=fixture`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ source: 'offline_fallback', servers: [] });
+      expect(requests).toBe(1);
+      expect(redirected).toBe(0);
+    } finally {
+      const closed = once(peer, 'close');
+      peer.close();
+      peer.closeAllConnections();
+      await Promise.all([closed, server.stop()]);
     }
   });
 

@@ -19,6 +19,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { execSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { DesktopController } from '../src/computer/desktop_controller.js';
@@ -31,6 +33,7 @@ import { PolicyEngine } from '../src/policy/policy_engine.js';
 import { CoreServer } from '../src/server/core_server.js';
 import { AgentLoopRunner } from '../src/kernel/agent_loop.js';
 import { SchedulerService } from '../src/automation/scheduler.js';
+import { DEFAULT_EGRESS_CONSENT } from '../src/security/egress_policy.js';
 
 describe('KIN V12: Desktop & Web Control Upgrades', () => {
   let db: KinDatabase;
@@ -194,6 +197,125 @@ describe('KIN V12: Desktop & Web Control Upgrades', () => {
         await browser.close();
       }
     });
+
+    it.each(['discovery', 'handshake'])('rejects redirects during remote debugging %s', async stage => {
+      let redirectedRequests = 0;
+      let handshakeRequests = 0;
+      const endpoint = createServer((request, response) => {
+        if (request.url === '/unexpected') {
+          redirectedRequests++;
+          response.writeHead(404).end();
+        } else if (stage === 'discovery') {
+          response.writeHead(302, { Location: '/unexpected' }).end();
+        } else {
+          const address = endpoint.address() as { port: number };
+          response.setHeader('Content-Type', 'application/json');
+          response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${address.port}/debugger` }));
+        }
+      });
+      endpoint.on('upgrade', (request, socket) => {
+        handshakeRequests++;
+        if (request.url === '/unexpected') redirectedRequests++;
+        socket.end('HTTP/1.1 302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      });
+      endpoint.listen(0, '127.0.0.1');
+      await once(endpoint, 'listening');
+      const { port } = endpoint.address() as { port: number };
+      const browser = new BrowserController(browserProfile);
+      vi.spyOn(browser, 'findBrowserExecutable').mockReturnValue(undefined);
+      try {
+        await expect(browser.ensureBrowser({ remoteDebuggingUrl: `http://127.0.0.1:${port}` })).rejects.toThrow('No compatible browser');
+        expect(handshakeRequests).toBe(stage === 'handshake' ? 1 : 0);
+        expect(redirectedRequests).toBe(0);
+      } finally {
+        await browser.close();
+        const closed = once(endpoint, 'close');
+        endpoint.close();
+        endpoint.closeAllConnections();
+        await closed;
+      }
+    });
+
+    it('attaches to loopback Chromium and leaves the external browser running on close', async () => {
+      const owner = new BrowserController(path.join(browserProfile, 'owner'));
+      const attachment = new BrowserController(path.join(browserProfile, 'attachment'));
+      try {
+        const owned = await owner.ensureBrowser();
+        const discovery = new URL(owned.browser.wsEndpoint());
+        discovery.protocol = 'http:';
+        discovery.pathname = '/';
+        const attached = await attachment.ensureBrowser({ remoteDebuggingUrl: discovery.origin });
+        expect(attached.browser.process()).toBeNull();
+        await attached.page.setContent('<title>Existing browser fixture</title>');
+        await attachment.close();
+        expect(owned.browser.connected).toBe(true);
+        expect(await owned.page.title()).toBe('Existing browser fixture');
+      } finally {
+        await attachment.close();
+        await owner.close();
+      }
+    }, 30_000);
+
+    it('applies default-deny browser egress to the advertised WebSocket endpoint', async () => {
+      const endpoint = createServer((_request, response) => {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ webSocketDebuggerUrl: 'wss://browser.example.invalid/devtools/browser/fixture' }));
+      });
+      endpoint.listen(0, '127.0.0.1');
+      await once(endpoint, 'listening');
+      const { port } = endpoint.address() as { port: number };
+      const browser = new BrowserController(browserProfile);
+      vi.spyOn(browser, 'findBrowserExecutable').mockReturnValue(undefined);
+      const connect = vi.fn(function () { throw new Error('Unexpected network connection'); });
+      vi.stubGlobal('WebSocket', connect);
+      try {
+        await expect(browser.ensureBrowser({ remoteDebuggingUrl: `http://127.0.0.1:${port}` })).rejects.toThrow('No compatible browser');
+        expect(connect).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+        await browser.close();
+        const closed = once(endpoint, 'close');
+        endpoint.close();
+        endpoint.closeAllConnections();
+        await closed;
+      }
+    });
+
+    it('detaches an external CDP session when cloud egress is revoked', async () => {
+      const owner = new BrowserController(path.join(browserProfile, 'owner'));
+      const attachment = new BrowserController(path.join(browserProfile, 'attachment'));
+      const advertised = 'wss://browser.example.invalid/devtools/browser/fixture';
+      const peer = createServer((_request, response) => {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ webSocketDebuggerUrl: advertised }));
+      });
+      peer.listen(0, '127.0.0.1');
+      await once(peer, 'listening');
+      const { port } = peer.address() as { port: number };
+      const policy = { ...DEFAULT_EGRESS_CONSENT, masterEgressEnabled: true };
+      attachment.setEgressConsentResolver(() => policy);
+      try {
+        const owned = await owner.ensureBrowser();
+        const NativeWebSocket = globalThis.WebSocket;
+        vi.stubGlobal('WebSocket', function (endpoint: URL) {
+          expect(endpoint.href).toBe(advertised);
+          return new NativeWebSocket(owned.browser.wsEndpoint());
+        });
+        const attached = await attachment.ensureBrowser({ remoteDebuggingUrl: `http://127.0.0.1:${port}` });
+        expect(attached.browser.process()).toBeNull();
+        await attached.page.setContent('<title>Allowed attachment</title>');
+        policy.masterEgressEnabled = false;
+        await expect(attached.page.setContent('<title>After revocation</title>')).rejects.toThrow(/EGRESS_BLOCKED/);
+        expect(await owned.page.title()).toBe('Allowed attachment');
+      } finally {
+        vi.unstubAllGlobals();
+        const closed = once(peer, 'close');
+        peer.close();
+        peer.closeAllConnections();
+        await Promise.all([closed, attachment.close()]);
+        await owner.close();
+      }
+    }, 30_000);
   });
 
   describe('4 & 7. Financial Safety Shield & Human Authorization Protocol', () => {
