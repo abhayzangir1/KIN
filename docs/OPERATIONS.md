@@ -217,18 +217,22 @@ For an OAuth-protected public HTTPS connector, save the URL without an `Authoriz
 
 ### Automated Test Execution
 
-Run the core and UI suites with `npm test` and the Rust suite with `cargo test --manifest-path src-tauri/Cargo.toml`. Use the results from the commit being released.
+Run the following commands from the repository root on the commit being released. Record the exact totals, any failures or skips, and whether a check used a fixture or a real service or desktop session.
 
 **Typecheck & Monorepo Test Command:**
 ```bash
 npm run typecheck
+npx --no-install tsc --noEmit --noUnusedLocals -p core/tsconfig.json
+npx --no-install tsc --noEmit --noUnusedLocals -p ui/tsconfig.json
 npm test
+npm run test:e2e
 ```
 
 **Workspace & Native Test Commands:**
 ```bash
 npm test --workspace=core
 npm test --workspace=ui
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
