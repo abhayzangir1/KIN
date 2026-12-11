@@ -1,20 +1,29 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useKinStore } from '../store/kinStore.js';
 import { ConnectorsManager } from './ConnectorsManager.js';
+import { McpAppPreviewDialog } from './McpAppPreviewDialog.js';
 import { X, Server } from 'lucide-react';
 
 export const ConnectorsModal: React.FC = () => {
-  const { isConnectorsModalOpen, setConnectorsModalOpen } = useKinStore();
+  const isConnectorsModalOpen = useKinStore(state => state.isConnectorsModalOpen);
+  const setConnectorsModalOpen = useKinStore(state => state.setConnectorsModalOpen);
+  const mcpConnectors = useKinStore(state => state.mcpConnectors);
+  const [isMcpAppOpen, setIsMcpAppOpen] = useState(false);
+  const availableConnectors = mcpConnectors.filter(connector => !connector.disabled && !connector.overridden);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isConnectorsModalOpen) {
+      if (e.key === 'Escape' && isConnectorsModalOpen && !isMcpAppOpen) {
         setConnectorsModalOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isConnectorsModalOpen, setConnectorsModalOpen]);
+  }, [isConnectorsModalOpen, isMcpAppOpen, setConnectorsModalOpen]);
+
+  useEffect(() => {
+    if (!isConnectorsModalOpen) setIsMcpAppOpen(false);
+  }, [isConnectorsModalOpen]);
 
   if (!isConnectorsModalOpen) return null;
 
@@ -40,21 +49,29 @@ export const ConnectorsModal: React.FC = () => {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setConnectorsModalOpen(false)}
-            className="p-1.5 rounded-lg hover:bg-kin-cardHover text-kin-muted hover:text-kin-text transition cursor-pointer"
-            title="Close (Esc)"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button type="button" aria-label="Open MCP Apps" onClick={() => setIsMcpAppOpen(true)}
+              disabled={!availableConnectors.length}
+              className="px-3 py-1.5 rounded-lg border border-kin-border text-xs font-semibold text-kin-text hover:bg-kin-cardHover disabled:opacity-50">
+              MCP Apps
+            </button>
+            <button
+              type="button"
+              onClick={() => setConnectorsModalOpen(false)}
+              className="p-1.5 rounded-lg hover:bg-kin-cardHover text-kin-muted hover:text-kin-text transition cursor-pointer"
+              title="Close (Esc)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 bg-kin-surface">
-          <ConnectorsManager embeddedInModal={true} />
+          <ConnectorsManager embeddedInModal showMcpAppsAction={false} />
         </div>
       </div>
+      {isMcpAppOpen && <McpAppPreviewDialog connectors={availableConnectors} onClose={() => setIsMcpAppOpen(false)} />}
     </div>
   );
 };

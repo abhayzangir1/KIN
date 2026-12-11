@@ -677,16 +677,48 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
 
   it('creates a default-deny credential and tests a vault-backed HTTP connector from the workbench', async () => {
     const token = 'browser-connector-fixture-185c';
+    const appNetworkRequests: string[] = [];
+    const appReads: string[] = [];
+    const appPages: Array<string | undefined> = [];
+    const stalledRead = Promise.withResolvers<void>();
+    let stalledReadClosed = false;
     const endpoint = createServer(async (req, res) => {
+      if (req.url === '/app-image') appNetworkRequests.push(req.url);
       if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();
       if (req.method !== 'POST') return res.writeHead(405).end();
       let input = '';
       for await (const chunk of req) input += chunk;
-      const { id, method } = JSON.parse(input);
+      const { id, method, params } = JSON.parse(input);
       if (id === undefined) return res.writeHead(202).end();
-      const result = method === 'initialize'
-        ? { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } }
-        : { tools: [{ name: 'health', inputSchema: { type: 'object' } }] };
+      let result: object;
+      switch (method) {
+        case 'initialize':
+          result = { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'fixture', version: '1' } };
+          break;
+        case 'resources/list':
+          appPages.push(params.cursor);
+          result = params.cursor === 'second-page' ? { resources: [
+            { uri: 'ui://fixture/two', name: 'Second app', mimeType: 'text/html' },
+            { uri: 'ui://fixture/slow', name: 'Slow app', mimeType: 'text/html' },
+          ] } : { nextCursor: 'second-page', resources: [
+            { uri: 'file:///guide', name: 'Guide', mimeType: 'text/html' },
+            { uri: 'ui://fixture/one', name: 'First app', mimeType: 'text/html;profile=mcp-app' },
+          ] };
+          break;
+        case 'resources/read': {
+          appReads.push(params.uri);
+          if (params.uri === 'ui://fixture/slow') {
+            res.once('close', () => { stalledReadClosed = true; });
+            stalledRead.resolve();
+            return;
+          }
+          const address = endpoint.address() as { port: number };
+          result = { contents: [{ uri: params.uri, mimeType: 'text/html',
+            text: `<h1>${params.uri === 'ui://fixture/one' ? 'First app' : 'Second app'}</h1><img alt="External image" src="http://127.0.0.1:${address.port}/app-image"><script>document.querySelector('h1').textContent = 'script ran'</script>` }] };
+          break;
+        }
+        default: result = { tools: [{ name: 'health', inputSchema: { type: 'object' } }] };
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
     });
     await new Promise<void>(resolve => endpoint.listen(0, '127.0.0.1', resolve));
@@ -763,11 +795,61 @@ describe('KIN End-to-End Browser Application Smoke Test', () => {
       ]);
       expect(stored.request().postData()).not.toContain(credential.id);
       expect((await stored.json())).toMatchObject({ success: true, tools: ['health'] });
+      stage = 'read connector apps';
+      const launcher = 'button[aria-label="Open MCP Apps"]';
+      const launchButton = await page.waitForSelector(launcher, { visible: true });
+      if (!launchButton) throw new Error('The connector app launcher is unavailable');
+      await page.waitForFunction(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }, { timeout: 4000 }, launchButton).catch(async cause => {
+        const hit = await launchButton.evaluate(element => {
+          const { x, y, width, height } = element.getBoundingClientRect();
+          const describeElement = (node: Element) => ({ tag: node.tagName, classes: node.getAttribute('class'), pointerEvents: getComputedStyle(node).pointerEvents });
+          return { x, y, width, height, button: describeElement(element), ancestors: [element.parentElement, element.parentElement?.parentElement].filter(Boolean).map(node => describeElement(node!)), covering: document.elementsFromPoint(x + width / 2, y + height / 2).slice(0, 5).map(describeElement) };
+        });
+        throw new Error(`The connector Apps button did not receive pointer input. Hit test: ${JSON.stringify(hit)}`, { cause });
+      });
+      await launchButton.click();
+      const dialog = '[role="dialog"][aria-label="MCP Apps"]';
+      await page.waitForSelector(dialog, { visible: true });
+      const [listing] = await Promise.all([
+        waitForApi('/api/mcp/apps', 'GET'), page.select(`${dialog} select[aria-label="MCP App connector"]`, 'browser-http'),
+      ]);
+      expect(listing.status(), await listing.text()).toBe(200);
+      expect(await listing.json()).toEqual({ resources: [
+        { uri: 'ui://fixture/one', name: 'First app' }, { uri: 'ui://fixture/two', name: 'Second app' },
+        { uri: 'ui://fixture/slow', name: 'Slow app' },
+      ] });
+      expect(appPages).toEqual([undefined, 'second-page']);
+      const resourcePicker = `${dialog} select[aria-label="App resource"]`;
+      const assertApp = async (uri: string, label: string) => {
+        const iframe = await page.waitForSelector(`${dialog} iframe[title="MCP App ${uri}"][sandbox=""]`);
+        const frame = await iframe!.contentFrame();
+        expect(await frame!.waitForSelector('h1')).toBeTruthy();
+        expect(await frame!.$eval('h1', heading => heading.textContent)).toBe(label);
+        expect(await frame!.$eval('img', image => image.getAttribute('src'))).toBeNull();
+      };
+      await assertApp('ui://fixture/one', 'First app');
+      await page.select(resourcePicker, 'ui://fixture/two');
+      await assertApp('ui://fixture/two', 'Second app');
+      expect(appReads).toEqual(['ui://fixture/one', 'ui://fixture/two']);
+      expect(appNetworkRequests).toEqual([]);
+      await page.focus(resourcePicker);
+      await page.keyboard.press('Tab');
+      expect(await page.$eval(`${dialog} button`, element => element === document.activeElement)).toBe(true);
+      await page.select(resourcePicker, 'ui://fixture/slow');
+      await stalledRead.promise;
+      await page.keyboard.press('Escape');
+      await page.waitForSelector(dialog, { hidden: true });
+      await vi.waitFor(() => expect(stalledReadClosed).toBe(true), 5_000);
+      expect(await page.$eval(launcher, element => element === document.activeElement)).toBe(true);
     } catch (error) {
       const visibleDialogs = await page.$$eval('[role="dialog"]', dialogs =>
         dialogs.map(dialog => dialog.getAttribute('aria-label') ?? dialog.getAttribute('aria-labelledby')));
       throw new Error(`Connector browser flow failed at '${stage}'. Open dialogs: ${visibleDialogs.join(', ')}.`, { cause: error });
     } finally {
+      endpoint.closeAllConnections();
       await new Promise<void>((resolve, reject) => endpoint.close(error => error ? reject(error) : resolve()));
     }
   }, 30_000);

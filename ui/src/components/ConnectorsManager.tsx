@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { McpAppPreviewDialog } from './McpAppPreviewDialog.js';
 import {
   useKinStore,
   isDesktopApp,
@@ -197,6 +198,7 @@ const CONNECTOR_PRESETS: PresetItem[] = [
 interface ConnectorsManagerProps {
   initialScopeFilter?: 'all' | 'global' | 'project';
   embeddedInModal?: boolean;
+  showMcpAppsAction?: boolean;
 }
 
 export function formatArgsForInput(args: string[]): string {
@@ -279,6 +281,7 @@ export function parseArgsFromInput(input: string): string[] {
 export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   initialScopeFilter = 'all',
   embeddedInModal = false,
+  showMcpAppsAction = true,
 }) => {
   const {
     mcpConnectors,
@@ -324,7 +327,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   const [registryQuery, setRegistryQuery] = useState('');
   const [registryResults, setRegistryResults] = useState<any[]>([]);
   const [isSearchingRegistry, setIsSearchingRegistry] = useState(false);
-  const [mcpAppPreview, setMcpAppPreview] = useState<{ server: string; uri: string; html: string } | null>(null);
+  const [isMcpAppOpen, setIsMcpAppOpen] = useState(false);
   const [pendingElicitations, setPendingElicitations] = useState<any[]>([]);
   const [deviceFlowPrompt, setDeviceFlowPrompt] = useState<{ user_code: string; verification_uri: string; sessionId: string } | null>(null);
   const [deviceFlowBusy, setDeviceFlowBusy] = useState(false);
@@ -453,21 +456,6 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     }
   };
 
-  const handlePreviewMcpApp = async (server: string, uri: string) => {
-    try {
-      const res = await fetch(`/api/mcp/apps/read?server=${encodeURIComponent(server)}&uri=${encodeURIComponent(uri)}`);
-      if (res.ok) {
-        const data = await res.json();
-        const html = data?.contents?.[0]?.text || '<p>No HTML content returned</p>';
-        setMcpAppPreview({ server, uri, html });
-      } else {
-        const err = await res.json().catch(() => ({}));
-        addToast(err?.error || `MCP App '${uri}' unavailable on '${server}'`, 'error');
-      }
-    } catch {
-      addToast('Failed to load ui:// MCP App resource', 'error');
-    }
-  };
   const [formScope, setFormScope] = useState<'global' | 'project'>('project');
   const [formType, setFormType] = useState<'stdio' | 'http'>('stdio');
   const [formName, setFormName] = useState('');
@@ -994,20 +982,11 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
               <Globe className="w-3.5 h-3.5" />
               <span>{isSearchingRegistry ? 'Searching...' : 'Registry'}</span>
             </button>
-            {mcpConnectors.some((c) => c.status === 'active') && (
-              <button
-                type="button"
-                onClick={() => {
-                  const active = mcpConnectors.find((c) => c.status === 'active');
-                  if (active) handlePreviewMcpApp(active.name, 'ui://app/index.html');
-                }}
-                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-purple-400 text-xs font-semibold border border-purple-500/30 transition cursor-pointer"
-                title="Preview ui:// MCP App in sandboxed iframe"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>MCP App</span>
-              </button>
-            )}
+            {showMcpAppsAction && <button type="button" aria-label="Open MCP Apps" onClick={() => setIsMcpAppOpen(true)}
+              disabled={!mcpConnectors.some(connector => !connector.disabled && !connector.overridden)}
+              className="px-3 py-1.5 rounded-lg border border-kin-border text-xs font-semibold text-kin-text hover:bg-kin-cardHover disabled:opacity-50">
+              MCP Apps
+            </button>}
             <button type="button" onClick={() => void scanLocalLogins()} disabled={isScanningCreds || isImportingCred}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-kin-text text-xs font-semibold border border-kin-border transition cursor-pointer disabled:opacity-50">
               <Zap className="w-3.5 h-3.5" />
@@ -2159,32 +2138,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
         </div>
       )}
 
-      {/* Sandboxed ui:// MCP App Preview Modal */}
-      {mcpAppPreview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-3xl rounded-2xl bg-kin-surface border border-kin-border overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-kin-border">
-              <div className="text-xs font-bold text-kin-text">
-                MCP App: <span className="text-cyan-400 font-mono">{mcpAppPreview.server}</span> ({mcpAppPreview.uri})
-              </div>
-              <button
-                type="button"
-                onClick={() => setMcpAppPreview(null)}
-                className="text-kin-muted hover:text-kin-text cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <iframe
-              title={`MCP App ${mcpAppPreview.uri}`}
-              sandbox="allow-scripts"
-              srcDoc={mcpAppPreview.html}
-              style={{ backgroundColor: '#ffffff' }}
-              className="w-full h-[460px] bg-kin-surface border-0"
-            />
-          </div>
-        </div>
-      )}
+      {isMcpAppOpen && <McpAppPreviewDialog connectors={mcpConnectors.filter(connector => !connector.disabled && !connector.overridden)} onClose={() => setIsMcpAppOpen(false)} />}
 
       {isJsonModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">

@@ -334,18 +334,36 @@ export class McpController extends BaseController {
         return this.sendJson(res, 200, { source: 'offline_fallback', servers: [] });
       }
 
-      // 35j. GET /api/mcp/apps/read — Fetch ui:// HTML resource for sandboxed MCP App rendering
-      if (req.method === 'GET' && pathname === '/api/mcp/apps/read') {
+      if (req.method === 'GET' && (pathname === '/api/mcp/apps' || pathname === '/api/mcp/apps/read')) {
         const serverName = parsedUrl.searchParams.get('server') || '';
+        if (!serverName) return this.sendJson(res, 400, { error: 'A connector name is required.' });
+        const read = pathname.endsWith('/read');
         const uri = parsedUrl.searchParams.get('uri') || '';
-        if (!serverName || !uri.startsWith('ui://')) {
-          return this.sendJson(res, 400, { error: 'Valid server and ui:// uri are required' });
-        }
+        if (read && !uri.startsWith('ui://')) return this.sendJson(res, 400, { error: 'A valid ui:// resource is required.' });
+        const cancellation = new AbortController();
+        const cancel = () => cancellation.abort();
+        res.once('close', cancel);
+        res.setHeader('Cache-Control', 'no-store');
         try {
-          const content = await this.mcpClient.readResource(serverName, uri);
-          return this.sendJson(res, 200, { server: serverName, uri, ...content });
-        } catch (err: any) {
-          return this.sendJson(res, 502, { error: err?.message || 'Failed to read MCP App resource' });
+          if (read) {
+            const content = await this.mcpClient.readResource(serverName, uri, cancellation.signal);
+            return cancellation.signal.aborted || this.sendJson(res, 200, { server: serverName, uri, ...content });
+          }
+          const resources = await this.mcpClient.listResources(serverName, cancellation.signal);
+          if (cancellation.signal.aborted) return true;
+          const apps = new Map<string, string>();
+          for (const item of resources) {
+            if (typeof item?.uri !== 'string' || !item.uri.startsWith('ui://')) continue;
+            if (item.mimeType && (typeof item.mimeType !== 'string' || item.mimeType.split(';', 1)[0].trim().toLowerCase() !== 'text/html')) continue;
+            apps.set(item.uri, typeof item.name === 'string' && item.name ? item.name : item.uri);
+          }
+          return this.sendJson(res, 200, { resources: Array.from(apps, ([uri, name]) => ({ uri, name })) });
+        } catch (error) {
+          if (cancellation.signal.aborted) return true;
+          if (error instanceof EgressBlockedError) return this.sendJson(res, 403, { error: 'Allow cloud egress before reading this connector.' });
+          return this.sendJson(res, 502, { error: read ? 'Could not read this MCP App resource.' : 'Could not list app resources from this connector.' });
+        } finally {
+          res.off('close', cancel);
         }
       }
 

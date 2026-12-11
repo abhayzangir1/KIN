@@ -910,13 +910,30 @@ export class McpClientManager {
     return true;
   }
 
-  public async listResources(serverName: string): Promise<Array<{ uri: string; name?: string; mimeType?: string }>> {
-    const res = await this.sendRequest(serverName, 'resources/list', {}, 15000);
-    return Array.isArray(res?.resources) ? res.resources : [];
+  public async listResources(serverName: string, signal?: AbortSignal): Promise<Array<{ uri: string; name?: string; mimeType?: string }>> {
+    const deadline = AbortSignal.timeout(15000);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const resources: Array<{ uri: string; name?: string; mimeType?: string }> = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const result = await this.sendRequest(serverName, 'resources/list', cursor ? { cursor } : {}, 15000, requestSignal);
+      if (!Array.isArray(result?.resources)) throw new Error('MCP resources/list response must contain a resources array.');
+      if (resources.length + result.resources.length > 2_000) throw new Error('MCP resources/list exceeded 2,000 resources.');
+      for (const resource of result.resources) resources.push(resource);
+      const next: unknown = result.nextCursor;
+      if (next === undefined || next === '') break;
+      if (typeof next !== 'string' || cursors.has(next) || cursors.size >= 99) {
+        throw new Error('MCP resources/list pagination did not finish within 100 pages with distinct cursors.');
+      }
+      cursors.add(next);
+      cursor = next;
+    } while (cursor);
+    return resources;
   }
 
-  public async readResource(serverName: string, uri: string): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
-    const res = await this.sendRequest(serverName, 'resources/read', { uri }, 15000);
+  public async readResource(serverName: string, uri: string, signal?: AbortSignal): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
+    const res = await this.sendRequest(serverName, 'resources/read', { uri }, 15000, signal);
     return { contents: Array.isArray(res?.contents) ? res.contents : [] };
   }
 
