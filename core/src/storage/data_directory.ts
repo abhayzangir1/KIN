@@ -31,7 +31,7 @@ export function getDataDirectory(): string {
   if (platform === 'win32') {
     baseDir = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : path.join(homedir(), 'AppData', 'Roaming'));
   } else if (platform === 'darwin') {
-    baseDir = path.join(homedir(), 'Library', 'Application Support');
+    baseDir = path.join(process.env.HOME || homedir(), 'Library', 'Application Support');
   } else {
     // Linux / BSD / Unix
     baseDir = process.env.XDG_DATA_HOME || path.join(homedir(), '.local', 'share');

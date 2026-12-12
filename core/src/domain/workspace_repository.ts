@@ -176,17 +176,6 @@ export class WorkspaceRepository {
     });
   }
 
-  public pruneEphemeralTestChannels(projectId: string): number {
-    const rows = this.db.query<{ id: string }>(
-      `SELECT id FROM channels WHERE project_id = ? AND (name LIKE 'stress-%' OR name LIKE 'audit-%' OR name LIKE 'chan-%' OR name LIKE 'test-%') AND id != 'chan-general'`,
-      projectId
-    );
-    for (const r of rows) {
-      this.deleteChannel(r.id);
-    }
-    return rows.length;
-  }
-
   public createChannel(channel: Channel): void {
     const channelType = channel.channelType || (channel.isPrivate ? 'direct_message' : 'channel');
     this.db.execute(

@@ -8,7 +8,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { CoreServer } from '../../src/server/core_server.js';
 import { canEgressData, isAgentAuthorizedForCredential, EgressConsentSettings } from '../../src/security/egress_policy.js';
 import { OCCConflictError } from '../../src/domain/memory_repository.js';
@@ -96,20 +96,13 @@ describe('KIN Milestone 4: Release Gate Acceptance Scenarios (PRD § 15.1 - § 1
       JSON.stringify({ name: 'greenfield-app', version: '1.0.0' }, null, 2)
     );
 
-    // Initialize git repository with initial commit for worktree support
-    try {
-      execSync('git init -b main && git config user.name "KinTest" && git config user.email "test@kin.local" && git add . && git commit -m "initial commit"', {
-        cwd: projectRepoDir,
-        stdio: 'ignore',
-      });
-    } catch {
-      try {
-        execSync('git init && git config user.name "KinTest" && git config user.email "test@kin.local" && git add . && git commit -m "initial commit"', {
-          cwd: projectRepoDir,
-          stdio: 'ignore',
-        });
-      } catch {}
-    }
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: projectRepoDir, encoding: 'utf-8' }).trim();
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'KinTest');
+    git('config', 'user.email', 'test@kin.local');
+    git('add', '--', 'package.json');
+    git('-c', 'commit.gpgsign=false', 'commit', '-m', 'initial commit');
+    expect(git('rev-parse', '--verify', 'HEAD')).toMatch(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
 
     const res = await api('POST', '/api/projects', {
       name: 'GreenfieldProject',

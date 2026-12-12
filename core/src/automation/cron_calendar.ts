@@ -200,13 +200,62 @@ export function parseCron(expression: string): ParsedCronExpression {
   };
 }
 
+export function normalizeCronTimeZone(timeZone?: string): string {
+  if (timeZone !== undefined && (typeof timeZone !== 'string' || !timeZone.trim())) {
+    throw new Error('Expected a valid time zone identifier.');
+  }
+  try {
+    return new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone;
+  } catch {
+    throw new Error(`Invalid time zone '${timeZone}'. Use an IANA time zone such as Europe/London.`);
+  }
+}
+
+function calendarInTimeZone(timeZone: string) {
+  const format = new Intl.DateTimeFormat('en', {
+    timeZone,
+    calendar: 'iso8601',
+    numberingSystem: 'latn',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+  });
+  const toWallTime = (epoch: number): number => {
+    const fields = Object.fromEntries(format.formatToParts(epoch).map(({ type, value }) => [type, Number(value)]));
+    return Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second);
+  };
+  const offsetsByDay = new Map<number, number[]>();
+  const firstOccurrence = (wallTime: number): number | undefined => {
+    const hour = 3600_000;
+    const dayStart = Math.floor(wallTime / (24 * hour)) * (24 * hour);
+    let offsets = offsetsByDay.get(dayStart);
+    if (!offsets) {
+      // Include offsets on both sides of a local offset change. The surrounding
+      // samples also cover time zones a calendar day ahead or behind UTC.
+      offsets = [...new Set([-36, 12, 60].map((delta) => {
+        const sample = dayStart + delta * hour;
+        return toWallTime(sample) - sample;
+      }))];
+      offsetsByDay.set(dayStart, offsets);
+    }
+    const matches = offsets.map((offset) => wallTime - offset).filter((epoch) => toWallTime(epoch) === wallTime);
+    return matches.length ? Math.min(...matches) : undefined;
+  };
+  return { toWallTime, firstOccurrence };
+}
+
 /**
  * Calculates the next actual calendar occurrence for a 5-part cron expression.
  * Returns a Date object representing the next match after `fromTimestamp`.
  */
 export function getNextCronOccurrence(
   expression: string,
-  fromTimestamp: number | Date = Date.now()
+  fromTimestamp: number | Date = Date.now(),
+  timeZone?: string
 ): Date {
   const validation = validateCronExpression(expression);
   if (!validation.valid) {
@@ -239,26 +288,27 @@ export function getNextCronOccurrence(
   }
 
   // Start evaluating from the beginning of the next minute
-  const candidate = new Date(fromMs);
-  candidate.setSeconds(0, 0);
-  candidate.setMinutes(candidate.getMinutes() + 1);
+  const calendar = calendarInTimeZone(normalizeCronTimeZone(timeZone));
+  const candidate = new Date(calendar.toWallTime(fromMs));
+  candidate.setUTCSeconds(0, 0);
+  candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
 
   // Maximum search horizon: 5 years into the future
-  const maxYear = candidate.getFullYear() + 5;
+  const maxYear = candidate.getUTCFullYear() + 5;
 
-  while (candidate.getFullYear() <= maxYear) {
+  while (candidate.getUTCFullYear() <= maxYear) {
     // 1. Check Month (1-12)
-    const currentMonth = candidate.getMonth() + 1;
+    const currentMonth = candidate.getUTCMonth() + 1;
     if (!parsed.month.allowedValues.has(currentMonth)) {
       // Advance to 1st of next month at 00:00:00
-      candidate.setMonth(candidate.getMonth() + 1, 1);
-      candidate.setHours(0, 0, 0, 0);
+      candidate.setUTCMonth(candidate.getUTCMonth() + 1, 1);
+      candidate.setUTCHours(0, 0, 0, 0);
       continue;
     }
 
     // 2. Check Day of Month and Day of Week
-    const currentDom = candidate.getDate();
-    const currentDow = candidate.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+    const currentDom = candidate.getUTCDate();
+    const currentDow = candidate.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
 
     const domMatches = parsed.dom.allowedValues.has(currentDom);
     const dowMatches = parsed.dow.allowedValues.has(currentDow);
@@ -277,34 +327,31 @@ export function getNextCronOccurrence(
 
     if (!dayMatches) {
       // Advance to next day at 00:00:00
-      candidate.setDate(candidate.getDate() + 1);
-      candidate.setHours(0, 0, 0, 0);
+      candidate.setUTCDate(candidate.getUTCDate() + 1);
+      candidate.setUTCHours(0, 0, 0, 0);
       continue;
     }
 
     // 3. Check Hour (0-23)
-    const currentHour = candidate.getHours();
+    const currentHour = candidate.getUTCHours();
     if (!parsed.hour.allowedValues.has(currentHour)) {
-      const prevMs = candidate.getTime();
-      candidate.setHours(candidate.getHours() + 1, 0, 0, 0);
-      // DST fall-back guard: ensure monotonic forward epoch progress
-      if (candidate.getTime() <= prevMs) {
-        candidate.setTime(prevMs + 3600_000);
-        candidate.setMinutes(0, 0, 0);
-      }
+      candidate.setUTCHours(candidate.getUTCHours() + 1, 0, 0, 0);
       continue;
     }
 
     // 4. Check Minute (0-59)
-    const currentMinute = candidate.getMinutes();
+    const currentMinute = candidate.getUTCMinutes();
     if (!parsed.minute.allowedValues.has(currentMinute)) {
       const prevMs = candidate.getTime();
       candidate.setTime(prevMs + 60_000);
       continue;
     }
 
-    // All fields matched!
-    return candidate;
+    // A wall time in a DST gap has no occurrence. A repeated wall time is
+    // eligible only at its first occurrence, even when resuming mid-fold.
+    const epoch = calendar.firstOccurrence(candidate.getTime());
+    if (epoch !== undefined && epoch > fromMs) return new Date(epoch);
+    candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
   }
 
   throw new Error(`No matching occurrence found within 5 years for cron expression '${expression}'`);

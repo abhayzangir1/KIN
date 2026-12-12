@@ -196,7 +196,11 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
   });
 
   it('WorktreeManager supports getHeadSha, undoLastTurn, redoLastTurn, and forkWorktree', async () => {
-    const repoDir = mkTempDir('kin-git-wt-');
+    const wrapper = mkTempDir('kin-git-wt-');
+    const canonicalRepo = path.join(wrapper, 'repo');
+    const repoDir = path.join(wrapper, 'project-alias');
+    fs.mkdirSync(canonicalRepo);
+    fs.symlinkSync(canonicalRepo, repoDir, process.platform === 'win32' ? 'junction' : 'dir');
     execFileSync('git', ['init', '--initial-branch=main'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.name', 'KIN Test'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.email', 'test@kin.local'], { cwd: repoDir });
@@ -212,10 +216,25 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     const sha2 = await WorktreeManager.getHeadSha(repoDir);
 
     const wm = new WorktreeManager(repoDir);
+    const file = path.join(repoDir, 'a.txt');
+    fs.writeFileSync(file, 'operator edit');
+    expect(await wm.undoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('Commit or stash') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(sha2);
+    expect(fs.readFileSync(file, 'utf8')).toBe('operator edit');
+    fs.writeFileSync(file, 'v2');
+
     const undoRes = await wm.undoLastTurn(repoDir);
     expect(undoRes.success).toBe(true);
     expect(undoRes.currentSha).toBe(sha1);
     expect(fs.readFileSync(path.join(repoDir, 'a.txt'), 'utf-8')).toBe('v1');
+
+    fs.writeFileSync(file, 'staged operator edit');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+    expect(await wm.redoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('Commit or stash') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(sha1);
+    expect(execFileSync('git', ['show', ':a.txt'], { cwd: repoDir, encoding: 'utf8' })).toBe('staged operator edit');
+    fs.writeFileSync(file, 'v1');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
 
     const redoRes = await wm.redoLastTurn(repoDir);
     expect(redoRes.success).toBe(true);
@@ -227,6 +246,15 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     expect(forkRes.branch).toBe('fork/exp-branch');
     expect(fs.existsSync(forkRes.worktreePath!)).toBe(true);
     await wm.removeWorktree(forkRes.worktreePath!);
+
+    expect(await wm.undoLastTurn(repoDir)).toMatchObject({ success: true, currentSha: sha1 });
+    fs.writeFileSync(file, 'new project history');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'operator choice'], { cwd: repoDir });
+    const operatorHead = await WorktreeManager.getHeadSha(repoDir);
+    expect(await wm.redoLastTurn(repoDir)).toMatchObject({ success: false, error: expect.stringContaining('no longer follows') });
+    expect(await WorktreeManager.getHeadSha(repoDir)).toBe(operatorHead);
+    expect(fs.readFileSync(file, 'utf8')).toBe('new project history');
   });
 
   it('runQuickJSWorker executes isolated JS with zero Node globals and supports callTool PTC', async () => {
@@ -249,23 +277,13 @@ describe('Wave 2 Ecosystem, Sandbox & Security Verification', () => {
     expect(res.output).toEqual({ hasProcess: false, sum: 42 });
   });
 
-  it('OAuthHandler builds RFC 8707 + CIMD OAuth 2.1 URLs and McpClientManager resolves elicitation', async () => {
-    const auth = OAuthHandler.buildMcpOAuth21AuthUrl({
-      authorizationEndpoint: 'https://auth.example.com/authorize',
-      clientIdMetadataUrl: 'https://kin.local/client-metadata.json',
-      redirectUri: 'http://127.0.0.1:54321/api/oauth/callback',
-      resource: 'https://mcp.example.com/sse',
-      scope: 'mcp:tools',
-    });
-    const parsed = new URL(auth.authUrl);
-    expect(parsed.searchParams.get('client_id')).toBe('https://kin.local/client-metadata.json');
-    expect(parsed.searchParams.get('resource')).toBe('https://mcp.example.com/sse');
-    expect(parsed.searchParams.get('code_challenge_method')).toBe('S256');
-
+  it('McpClientManager reports an unknown elicitation ID', () => {
     const mcp = new McpClientManager(process.cwd());
     expect(mcp.listPendingElicitations()).toEqual([]);
     expect(mcp.resolveElicitation('missing-id', { action: 'decline' })).toBe(false);
+  });
 
+  it('OAuth discovery rejects private metadata hosts', async () => {
     await expect(OAuthHandler.discoverOAuthMetadata('http://169.254.169.254/latest/meta-data')).rejects.toThrow(/SSRF blocked/i);
     await expect(OAuthHandler.discoverOAuthMetadata('http://127.0.0.1:8080/mcp')).rejects.toThrow(/SSRF blocked/i);
     await expect(OAuthHandler.discoverOAuthMetadata('http://10.0.0.1/mcp')).rejects.toThrow(/SSRF blocked/i);

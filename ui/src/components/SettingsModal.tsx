@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useKinStore } from '../store/kinStore.js';
 import { requestConfirmation } from './ConfirmDialog.js';
@@ -116,6 +116,64 @@ export const SettingsModal: React.FC = () => {
   const [isQueryingModels, setIsQueryingModels] = useState(false);
   const [vacuumStatus, setVacuumStatus] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState(false);
+  const [releaseStatus, setReleaseStatus] = useState('');
+  const [releaseAction, setReleaseAction] = useState<'check' | 'download' | null>(null);
+  const [availableRelease, setAvailableRelease] = useState<{ tag: string; installers: { name: string; sha256: string }[] } | null>(null);
+  const releaseRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => releaseRequest.current?.abort(), [isSettingsModalOpen, activeTab]);
+
+  const runReleaseAction = async (selection?: { tag: string; name: string; sha256: string }) => {
+    if (releaseRequest.current) {
+      releaseRequest.current.abort();
+      return;
+    }
+    const request = new AbortController();
+    releaseRequest.current = request;
+    setReleaseAction(selection ? 'download' : 'check');
+    setReleaseStatus(selection ? 'Downloading and verifying the installer…' : 'Checking for updates…');
+    if (!selection) setAvailableRelease(null);
+    try {
+      const response = await fetch(`/api/system/desktop-update/${selection ? 'download' : 'check'}`, {
+        method: 'POST',
+        signal: request.signal,
+        ...(selection && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selection) }),
+      });
+      if (!response.ok) {
+        const result = await response.json();
+        if (selection && response.status === 409) setAvailableRelease(null);
+        throw new Error(result.error || 'The update request failed.');
+      }
+      if (selection) {
+        const installer = await response.blob();
+        request.signal.throwIfAborted();
+        const url = URL.createObjectURL(installer);
+        try {
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = selection.name;
+          link.click();
+          setReleaseStatus('Installer verified. Check your downloads for the file.');
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        }
+      } else {
+        const result = await response.json();
+        if (result.status === 'available') {
+          setAvailableRelease({ tag: result.tag, installers: result.installers });
+          setReleaseStatus(`A signed release manifest is available for ${result.tag}.`);
+        } else {
+          setReleaseStatus(`No newer stable release. Running version ${result.currentVersion}.`);
+        }
+      }
+    } catch (error) {
+      setReleaseStatus(request.signal.aborted
+        ? (selection ? 'Update download canceled.' : 'Update check canceled.')
+        : error instanceof Error ? error.message : 'The update request failed.');
+    } finally {
+      releaseRequest.current = null;
+      setReleaseAction(null);
+    }
+  };
 
   // Provider testing & inspection states
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
@@ -313,9 +371,10 @@ export const SettingsModal: React.FC = () => {
         {/* Modal Body with Left Navigation & Right Content */}
         <div className="flex flex-1 overflow-hidden min-h-[420px]">
           {/* Settings Left Tabs Sidebar */}
-          <div role="tablist" aria-label="Settings sections" className="w-52 border-r border-kin-border bg-kin-card p-3 flex flex-col space-y-1 shrink-0 select-none">
+          <nav aria-label="Settings sections" className="w-52 border-r border-kin-border bg-kin-card p-3 flex flex-col space-y-1 shrink-0 select-none">
             <button
               onClick={() => setActiveTab('general')}
+              aria-current={activeTab === 'general' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'general'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -328,6 +387,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('appearance')}
+              aria-current={activeTab === 'appearance' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'appearance'
                   ? 'bg-cyan-600/20 text-cyan-400 border border-cyan-500/30'
@@ -340,6 +400,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('models')}
+              aria-current={activeTab === 'models' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'models'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -352,6 +413,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('credentials')}
+              aria-current={activeTab === 'credentials' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'credentials'
                   ? 'bg-amber-600/20 text-amber-400 border border-amber-500/30'
@@ -364,6 +426,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('egress')}
+              aria-current={activeTab === 'egress' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'egress'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -376,6 +439,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('skills')}
+              aria-current={activeTab === 'skills' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'skills'
                   ? 'bg-purple-600/20 text-purple-400 border border-purple-500/30'
@@ -388,6 +452,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('connectors')}
+              aria-current={activeTab === 'connectors' ? 'true' : undefined}
               className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'connectors'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -405,6 +470,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('desktop')}
+              aria-current={activeTab === 'desktop' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'desktop'
                   ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
@@ -417,6 +483,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('evaluations')}
+              aria-current={activeTab === 'evaluations' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'evaluations'
                   ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
@@ -429,6 +496,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('layout')}
+              aria-current={activeTab === 'layout' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'layout'
                   ? 'bg-purple-600/20 text-purple-400 border border-purple-500/30'
@@ -441,6 +509,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('database')}
+              aria-current={activeTab === 'database' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'database'
                   ? 'bg-amber-600/20 text-amber-400 border border-amber-500/30'
@@ -453,6 +522,7 @@ export const SettingsModal: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('about')}
+              aria-current={activeTab === 'about' ? 'true' : undefined}
               className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition text-left ${
                 activeTab === 'about'
                   ? 'bg-cyan-600/20 text-cyan-400 border border-cyan-500/30'
@@ -462,7 +532,7 @@ export const SettingsModal: React.FC = () => {
               <Info className="w-4 h-4 shrink-0" />
               <span>Diagnostics & System</span>
             </button>
-          </div>
+          </nav>
 
           {/* Settings Right Tab Pane */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-kin-surface">
@@ -1237,7 +1307,7 @@ export const SettingsModal: React.FC = () => {
                       <span>Model Context Protocol (MCP) Connectors</span>
                     </h3>
                     <p className="text-xs text-kin-muted">
-                      Configure and supervise external tools, databases, and APIs in Global (~/.kin/mcp.json) and Project (.kin/mcp.json) scopes.
+                      Manage external tools, databases, and APIs for the current profile or project.
                     </p>
                   </div>
                   <button
@@ -1508,7 +1578,7 @@ export const SettingsModal: React.FC = () => {
                   )}
                   <div className="pt-2 border-t border-kin-border flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[11px] text-kin-muted">
-                      Download a consistent SQLite snapshot or restore from a backup file.
+                      Download a consistent SQLite snapshot or stage a restore. KIN saves the previous database before applying a restore on restart.
                     </div>
                     <div className="flex items-center space-x-2">
                       <button
@@ -1563,14 +1633,13 @@ export const SettingsModal: React.FC = () => {
                           setIsOptimizing(true);
                           setVacuumStatus('Validating & staging SQLite snapshot...');
                           try {
-                            const buf = await file.arrayBuffer();
                             const res = await fetch('/api/system/restore', {
                               method: 'POST',
                               headers: {
                                 'Content-Type': 'application/octet-stream',
                                 'x-kin-restore': '1',
                               },
-                              body: buf,
+                              body: file,
                             });
                             const data = await res.json().catch(() => ({}));
                             if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1602,6 +1671,27 @@ export const SettingsModal: React.FC = () => {
                   <p className="text-xs text-kin-muted">
                     Telemetry and architectural specifications of KIN Platform.
                   </p>
+                </div>
+
+                <div className="rounded-lg bg-kin-card border border-kin-border p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-kin-muted">Check GitHub for a newer signed release.</p>
+                    <button type="button" onClick={() => void runReleaseAction()} className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50">
+                      {releaseAction === 'download' ? 'Cancel update download' : releaseAction === 'check' ? 'Cancel update check' : 'Check for updates'}
+                    </button>
+                  </div>
+                  <p role="status" className="text-xs text-kin-muted">{releaseStatus}</p>
+                  {availableRelease && (
+                    <div className="flex flex-wrap gap-2">
+                      {availableRelease.installers.map(installer => (
+                        <button key={installer.name} type="button" disabled={Boolean(releaseAction)}
+                          onClick={() => void runReleaseAction({ tag: availableRelease.tag, ...installer })}
+                          className="px-3 py-1.5 rounded-lg bg-kin-surface border border-kin-border text-xs text-kin-text hover:border-kin-accent/50 disabled:opacity-50">
+                          Download {installer.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="p-4 rounded-lg bg-kin-card border border-kin-border space-y-3 text-xs font-mono">

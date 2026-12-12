@@ -16,13 +16,12 @@ This directory contains practical, step-by-step guides for orchestrating autonom
    How KIN provisions isolated Git worktrees (`.kin/worktrees/`) for parallel coding tasks, executes automated test suites in temporary branches, serializes filesystem operations, and merges verified diffs cleanly.
 
 4. **[Tutorial 4: Compound Workflows, Architectural Decisions, and Quota Guard](TUTORIALS/04-advanced-workflows.md)**  
-   Advanced patterns: chaining compound slash commands (`/plan /boost /teamwork-preview /goal`), capturing Architectural Decision Records (ADRs) with automatic memory propagation, 1-click Ollama failover under provider quota limits, and recovering from unexpected daemon crashes.
+   Advanced patterns: chaining compound slash commands (`/plan /boost /teamwork-preview /goal`), capturing Architectural Decision Records (ADRs), switching a quota-paused run to Ollama, and recovering after an unexpected daemon exit.
 
 ---
 
 ## Prerequisites & Operational Setup
 Before executing these workflows, ensure your local environment is configured:
-- KIN Core Daemon running on `http://127.0.0.1:54321` (`npm run daemon --workspace=core`).
-- KIN React UI running on `http://127.0.0.1:5173` (`npm run dev --workspace=ui`) or launched via the Tauri desktop app.
+- Open the KIN desktop app or run the source launcher (`start.bat` on Windows, `./start.sh` on macOS or Linux). For a source launch, open the workbench address printed in the terminal and pair the browser with the IPC token. See [launch instructions](OPERATIONS.md#step-2-launch-kin).
 - For local offline inference, start Ollama (`ollama serve`) and pull a recommended coding model (`ollama pull qwen2.5-coder:7b`).
-- For cloud inference, configure your API keys in **Settings & Credentials** (stored in encrypted SQLite vault).
+- For cloud inference, add your API key in **Settings → BYOK Credentials**, then open **Cloud Egress Consent** to authorize cloud egress and choose which types of data may be sent.

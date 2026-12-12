@@ -142,19 +142,21 @@ export const WorkbenchLayout: React.FC<WorkbenchLayoutProps> = ({ isCompact = fa
 
       {/* Pane 3: Central Execution Canvas & Timeline */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        {!isArtifactPaneOpen && (
+          <div className="flex shrink-0 justify-end border-b border-kin-border bg-kin-surface px-4 py-1.5">
+            <button
+              type="button"
+              onClick={() => setIsArtifactPaneOpen(true)}
+              className="px-3 py-1 rounded-full border border-kin-border text-xs font-semibold text-cyan-400 hover:bg-kin-cardHover cursor-pointer"
+              title="Open Artifacts & Review Pane"
+            >
+              Artifacts
+            </button>
+          </div>
+        )}
         <ErrorBoundary name="Central Execution Workspace">
           <CenterView />
         </ErrorBoundary>
-        {!isArtifactPaneOpen && (
-          <button
-            type="button"
-            onClick={() => setIsArtifactPaneOpen(true)}
-            className="absolute top-14 right-4 z-20 px-3 py-1 rounded-full bg-kin-surface/95 border border-kin-border text-xs font-semibold text-cyan-400 hover:bg-kin-cardHover shadow-md backdrop-blur-xs cursor-pointer"
-            title="Open Artifacts & Review Pane"
-          >
-            Artifacts
-          </button>
-        )}
       </div>
 
       {/* Pane 4: Right Inspector & Telemetry */}

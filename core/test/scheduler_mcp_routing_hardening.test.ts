@@ -11,6 +11,8 @@
 // ============================================================================
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -56,6 +58,119 @@ describe('KIN Hardening: Scheduler, MCP Supervision, and Routing Observability',
   // GAP 1: Scheduler Dispatch Status & Attempt History
   // ==========================================================================
   describe('Gap 1: Scheduler Dispatch Status & Attempt History', () => {
+    it('rolls back a partially staged dispatch and exposes success after commit only', async () => {
+      const scheduler = new SchedulerService(db);
+      const otherDb = new KinDatabase(tempDbPath);
+      const schedule = scheduler.createOneShotTimer({
+        projectId: 'proj-kin',
+        channelId: 'chan-general',
+        prompt: 'Use durable wakeup',
+        durationSeconds: 60,
+      });
+      let fail = true;
+      let visibleAfterCommit: string | undefined;
+      scheduler.stageScheduleDispatch(() => {
+        db.execute("UPDATE channels SET name = 'staged' WHERE id = 'chan-general'");
+        expect(otherDb.queryOne<{ name: string }>("SELECT name FROM channels WHERE id = 'chan-general'")?.name).toBe('general');
+        if (fail) throw new Error('Issue staging queue');
+        return () => {
+          visibleAfterCommit = otherDb.queryOne<{ status: string }>('SELECT status FROM schedules WHERE id = ?', schedule.id)?.status;
+        };
+      });
+      try {
+        await expect(scheduler.triggerScheduleNow(schedule.id)).rejects.toThrow('Issue staging queue');
+        expect(otherDb.queryOne<{ name: string }>("SELECT name FROM channels WHERE id = 'chan-general'")?.name).toBe('general');
+        expect(visibleAfterCommit).toBeUndefined();
+        fail = false;
+        expect(await scheduler.retrySchedule(schedule.id)).toMatchObject({ status: 'completed', currentIterations: 1 });
+        expect(otherDb.queryOne<{ name: string }>("SELECT name FROM channels WHERE id = 'chan-general'")?.name).toBe('staged');
+        expect(visibleAfterCommit).toBe('completed');
+      } finally {
+        otherDb.close();
+      }
+    });
+
+    it.each(['timer', 'manual'] as const)('claims a due one-shot across SQLite connections when %s wins', async (winner) => {
+      const scheduler = new SchedulerService(db);
+      const otherDb = new KinDatabase(tempDbPath);
+      const otherScheduler = new SchedulerService(otherDb);
+      let releaseDispatch!: () => void;
+      const holdDispatch = new Promise<void>((resolve) => { releaseDispatch = resolve; });
+      let dispatchCount = 0;
+      scheduler.onScheduleFired(async () => {
+        dispatchCount++;
+        await holdDispatch;
+      });
+      otherScheduler.onScheduleFired(() => { dispatchCount++; });
+      const schedule = scheduler.createOneShotTimer({
+        projectId: 'proj-kin',
+        channelId: 'chan-general',
+        prompt: 'One-shot test occurrence',
+        durationSeconds: 1,
+      });
+      db.execute('UPDATE schedules SET next_run_at = ? WHERE id = ?', Date.now() - 1000, schedule.id);
+
+      const started = winner === 'timer'
+        ? scheduler.evaluatePendingSchedules()
+        : scheduler.triggerScheduleNow(schedule.id);
+      try {
+        expect(otherScheduler.getSchedule(schedule.id)?.dispatchInProgress).toBe(true);
+        if (winner === 'timer') {
+          await expect(otherScheduler.triggerScheduleNow(schedule.id)).rejects.toThrow('already in progress');
+        } else {
+          await expect(otherScheduler.evaluatePendingSchedules()).resolves.toEqual([]);
+        }
+        expect(otherScheduler.cancelSchedule(schedule.id)).toBe(false);
+        expect(dispatchCount).toBe(1);
+      } finally {
+        releaseDispatch();
+        try {
+          await started;
+        } finally {
+          otherDb.close();
+        }
+      }
+
+      expect(scheduler.getSchedule(schedule.id)).toMatchObject({ status: 'completed', currentIterations: 1 });
+      expect(scheduler.getSchedule(schedule.id)?.dispatchInProgress).toBeUndefined();
+      expect(scheduler.getScheduleAttempts(schedule.id)).toMatchObject([{ status: 'success', attemptNumber: 1 }]);
+    });
+
+    it('upgrades existing schedules and pauses an interrupted dispatch without replay', async () => {
+      const scheduler = new SchedulerService(db);
+      const schedule = scheduler.createOneShotTimer({
+        projectId: 'proj-kin',
+        channelId: 'chan-general',
+        prompt: 'Recover interrupted dispatch',
+        durationSeconds: 1,
+      });
+      db.exec('ALTER TABLE schedules DROP COLUMN dispatch_claim_id; ALTER TABLE schedules DROP COLUMN dispatch_owner_pid;');
+      new MigrationRunner(db, { forceEmbedded: true }).runMigrations();
+      expect(scheduler.getSchedule(schedule.id)?.prompt).toBe(schedule.prompt);
+      const oldWorker = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore', windowsHide: true });
+      await once(oldWorker, 'exit');
+      expect(oldWorker.pid).toBeGreaterThan(0);
+      db.execute(
+        'UPDATE schedules SET next_run_at = 0, dispatch_claim_id = ?, dispatch_owner_pid = ? WHERE id = ?',
+        'interrupted-claim',
+        oldWorker.pid!,
+        schedule.id
+      );
+
+      let dispatchCount = 0;
+      scheduler.onScheduleFired(() => { dispatchCount++; });
+      expect(await scheduler.evaluatePendingSchedules()).toEqual([]);
+      expect(dispatchCount).toBe(0);
+      expect(scheduler.getSchedule(schedule.id)).toMatchObject({
+        status: 'paused',
+        currentIterations: 0,
+        lastError: expect.stringContaining('Dispatch was interrupted'),
+      });
+      expect(scheduler.getSchedule(schedule.id)?.dispatchInProgress).toBeUndefined();
+      await expect(scheduler.retrySchedule(schedule.id)).rejects.toThrow(/status is 'paused'/);
+      expect(scheduler.cancelSchedule(schedule.id)).toBe(true);
+    });
+
     it('records failed attempt in SQLite and leaves one-shot in failed status when dispatch throws', async () => {
       const scheduler = new SchedulerService(db);
 

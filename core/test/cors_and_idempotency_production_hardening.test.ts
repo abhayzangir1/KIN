@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { CoreServer } from '../src/server/core_server.js';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
@@ -52,6 +52,7 @@ describe('CORS Clobbering Fix & Project Creation Idempotency', () => {
         }
       );
       req.on('error', reject);
+      req.setTimeout(3000, () => req.destroy(new Error(`Timed out waiting for ${method} ${u.pathname}`)));
       if (body) {
         req.write(JSON.stringify(body));
       }
@@ -92,6 +93,26 @@ describe('CORS Clobbering Fix & Project Creation Idempotency', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers['access-control-allow-origin']).toBe('null');
+  });
+
+  it('exchanges header authentication for one origin-bound event stream connection', async () => {
+    const token = server.getIpcAuthToken();
+    expect((await makeRequest('POST', '/api/events/ticket')).status).toBe(401);
+    expect((await makeRequest('GET', `/api/events?token=${token}`)).status).toBe(401);
+    expect((await makeRequest('OPTIONS', '/api/events/ticket', { Origin: 'http://localhost:65432' })).status).toBe(403);
+
+    const issued = await makeRequest('POST', '/api/events/ticket', { Origin: baseUrl, 'X-IPC-Token': token });
+    expect(issued.status).toBe(201);
+    expect(issued.headers['cache-control']).toBe('no-store');
+    expect(issued.data.ticket).toMatch(/^[\w-]{43}$/);
+    const stream = `/api/events?ticket=${issued.data.ticket}`;
+    expect((await makeRequest('GET', stream, { Origin: 'http://tauri.localhost' })).status).toBe(401);
+
+    const connected = await fetch(`${baseUrl}${stream}`);
+    expect(connected.status).toBe(200);
+    expect(connected.headers.get('content-type')).toContain('text/event-stream');
+    await connected.body?.cancel();
+    expect((await makeRequest('GET', stream)).status).toBe(401);
   });
 
   it('4. Project creation idempotency: repeated POST with same name returns 200 and existing project', async () => {
@@ -136,4 +157,39 @@ describe('CORS Clobbering Fix & Project Creation Idempotency', () => {
       try { fs.rmdirSync(repoPath); } catch {}
     }
   });
+});
+
+it('drains an admitted diagnostics request before closing SQLite and rejects new work', async () => {
+  const server = new CoreServer({ port: 0, dbPath: ':memory:', requireIpcAuth: true });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(server, 'getLocalOllamaModels').mockResolvedValue({ online: false, models: [] });
+  vi.spyOn(server, 'execCommand').mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    return { stdout: 'git version integration-fixture', stderr: '', exitCode: 0 };
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${await server.start()}`;
+    const headers = { 'x-ipc-token': server.getIpcAuthToken() };
+    const diagnostics = fetch(`${origin}/api/system/health`, { headers, signal: AbortSignal.timeout(4000) });
+    await Promise.race([entered.promise, diagnostics.then(response => {
+      throw new Error(`Diagnostics returned ${response.status} before reaching the Git probe.`);
+    })]);
+    const shutdown = server.stop();
+    const refused = await fetch(`${origin}/api/state`, { headers, signal: AbortSignal.timeout(1000) });
+    expect(refused.status).toBe(503);
+    expect(server.stop()).toBe(shutdown);
+    expect(server.getDatabase().closed).toBe(false);
+    release.resolve();
+    const response = await diagnostics;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ checks: { sqlite: { status: 'ok' } } });
+    await shutdown;
+    expect(server.getDatabase().closed).toBe(true);
+  } finally {
+    release.resolve();
+    await server.stop();
+  }
 });

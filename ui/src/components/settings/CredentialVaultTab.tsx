@@ -12,6 +12,7 @@ import {
   Shield,
 } from 'lucide-react';
 import { useKinStore, ManagedCredentialItem } from '../../store/kinStore.js';
+import { useShallow } from 'zustand/react/shallow';
 import { ProviderIcon } from '../ProviderIcon.js';
 import { requestConfirmation } from '../ConfirmDialog.js';
 
@@ -25,7 +26,16 @@ export const CredentialVaultTab: React.FC = () => {
     verifyProviderKey,
     agents,
     addToast,
-  } = useKinStore();
+  } = useKinStore(useShallow(state => ({
+    credentials: state.credentials,
+    credentialsLoading: state.credentialsLoading,
+    addCredential: state.addCredential,
+    updateCredential: state.updateCredential,
+    deleteCredential: state.deleteCredential,
+    verifyProviderKey: state.verifyProviderKey,
+    agents: state.agents,
+    addToast: state.addToast,
+  })));
 
   const [showCredForm, setShowCredForm] = useState(false);
   const [editingCredId, setEditingCredId] = useState<string | null>(null);
@@ -38,9 +48,9 @@ export const CredentialVaultTab: React.FC = () => {
   const [credError, setCredError] = useState<string | null>(null);
   const [credSaving, setCredSaving] = useState(false);
 
-  // Scoped Agent Grants: default to All Agents ('*') to avoid SecretBroker default-deny lockout
-  const [grantAllAgents, setGrantAllAgents] = useState(true);
+  const [grantAllAgents, setGrantAllAgents] = useState(false);
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
+  const [connectorGrants, setConnectorGrants] = useState('');
 
   const handleOpenAdd = () => {
     setEditingCredId(null);
@@ -49,8 +59,9 @@ export const CredentialVaultTab: React.FC = () => {
     setCredApiKey('');
     setCredBaseUrl('');
     setCredQuota(5000000);
-    setGrantAllAgents(true);
+    setGrantAllAgents(false);
     setSelectedAgentIds([]);
+    setConnectorGrants('');
     setShowCredKey(false);
     setCredError(null);
     setShowCredForm(true);
@@ -63,25 +74,20 @@ export const CredentialVaultTab: React.FC = () => {
     setCredApiKey('');
     setCredBaseUrl(cred.baseUrl || (cred as any).endpointUrl || '');
     setCredQuota(cred.monthlyQuotaTokens || cred.maxSpendTokens || 5000000);
-    const grants = cred.scopedAgentIds || (cred as any).scopedGrants || [];
-    if (!grants || grants.length === 0 || grants.includes('*')) {
-      setGrantAllAgents(true);
-      setSelectedAgentIds([]);
-    } else {
-      setGrantAllAgents(false);
-      setSelectedAgentIds(grants);
-    }
+    const grants = cred.scopedAgentIds ?? cred.scopedGrants ?? [];
+    const isConnector = (grant: string) => grant === 'mcp' || grant.startsWith('mcp:');
+    setGrantAllAgents(grants.includes('*'));
+    setSelectedAgentIds(grants.filter(grant => grant !== '*' && !isConnector(grant)));
+    setConnectorGrants(grants.filter(isConnector).join(', '));
     setShowCredKey(false);
     setCredError(null);
     setShowCredForm(true);
   };
 
   const toggleAgentGrant = (agentId: string) => {
-    if (selectedAgentIds.includes(agentId)) {
-      setSelectedAgentIds(selectedAgentIds.filter((id) => id !== agentId));
-    } else {
-      setSelectedAgentIds([...selectedAgentIds, agentId]);
-    }
+    setSelectedAgentIds(previous => previous.includes(agentId)
+      ? previous.filter(id => id !== agentId)
+      : [...previous, agentId]);
   };
 
   const isZeroAuthAllowed = ['lmstudio', 'vllm', 'custom', 'openai_compatible', 'ollama'].includes(
@@ -100,14 +106,18 @@ export const CredentialVaultTab: React.FC = () => {
       return;
     }
 
-    // Determine scopedAgentIds: '*' if all agents or explicit list
-    const finalScopedAgents = grantAllAgents || selectedAgentIds.length === 0 ? ['*'] : selectedAgentIds;
+    const connectors = connectorGrants.split(/[\s,]+/).filter(Boolean);
+    if (!grantAllAgents && connectors.some(grant => !/^mcp(?::[a-zA-Z0-9_.-]+)?$/.test(grant))) {
+      setCredError('Enter mcp for stdio connectors or mcp:<connector-name> for HTTP connectors.');
+      return;
+    }
+    const finalScopedAgents = grantAllAgents ? ['*'] : [...new Set([...selectedAgentIds, ...connectors])];
 
     setCredSaving(true);
     setCredError(null);
 
     try {
-      if (credApiKey.trim()) {
+      if (credApiKey.trim() && credProvider !== 'mcp') {
         const verifyRes = await verifyProviderKey(
           credProvider,
           credApiKey.trim(),
@@ -128,11 +138,7 @@ export const CredentialVaultTab: React.FC = () => {
         const res = await updateCredential(editingCredId, {
           provider: credProvider,
           keyName: credKeyName.trim(),
-          apiKey: credApiKey.trim()
-            ? credApiKey.trim()
-            : isZeroAuthAllowed && !credApiKey
-            ? 'local-no-key'
-            : undefined,
+          apiKey: credApiKey.trim() || undefined,
           baseUrl: credBaseUrl.trim() || undefined,
           monthlyQuotaTokens: credQuota,
           scopedAgentIds: finalScopedAgents,
@@ -194,7 +200,7 @@ export const CredentialVaultTab: React.FC = () => {
             <span>BYOK Universal Credential Vault</span>
           </h3>
           <p className="text-xs text-kin-muted mt-0.5">
-            Encrypted with HMAC in SQLite WAL. Configured with Scoped Agent Grants to prevent default-deny lockout while enforcing least privilege.
+            Store encrypted credentials and choose which agents or connectors may use them.
           </p>
         </div>
         {!showCredForm && (
@@ -242,8 +248,9 @@ export const CredentialVaultTab: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {/* Provider Selector */}
             <div>
-              <label className="block text-[11px] font-medium text-kin-text mb-1">Provider</label>
+              <label htmlFor="credential-provider" className="block text-[11px] font-medium text-kin-text mb-1">Provider</label>
               <select
+                id="credential-provider"
                 value={credProvider}
                 onChange={(e) => setCredProvider(e.target.value)}
                 disabled={Boolean(editingCredId)}
@@ -268,13 +275,15 @@ export const CredentialVaultTab: React.FC = () => {
                 <option value="ollama">Ollama (Local)</option>
                 <option value="openai_compatible">OpenAI Compatible (Local/Remote)</option>
                 <option value="custom">Custom Provider</option>
+                <option value="mcp">MCP Connector</option>
               </select>
             </div>
 
             {/* Key Alias */}
             <div>
-              <label className="block text-[11px] font-medium text-kin-text mb-1">Key Label / Alias</label>
+              <label htmlFor="credential-alias" className="block text-[11px] font-medium text-kin-text mb-1">Key Label / Alias</label>
               <input
+                id="credential-alias"
                 type="text"
                 value={credKeyName}
                 onChange={(e) => setCredKeyName(e.target.value)}
@@ -285,7 +294,7 @@ export const CredentialVaultTab: React.FC = () => {
             </div>
 
             {/* Base URL */}
-            <div>
+            {credProvider !== 'mcp' && <div>
               <label className="block text-[11px] font-medium text-kin-text mb-1">Base URL (Optional)</label>
               <input
                 type="text"
@@ -294,13 +303,13 @@ export const CredentialVaultTab: React.FC = () => {
                 placeholder="e.g. http://localhost:1234/v1"
                 className="w-full bg-kin-surface border border-kin-border rounded px-2.5 py-1.5 text-xs text-kin-text font-mono focus:outline-none focus:border-emerald-500"
               />
-            </div>
+            </div>}
           </div>
 
           {/* API Key */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] font-medium text-kin-text">
+              <label htmlFor="credential-secret" className="text-[11px] font-medium text-kin-text">
                 API Key{' '}
                 {editingCredId ? (
                   <span className="text-[10px] text-kin-muted">(Leave blank to keep existing key)</span>
@@ -318,6 +327,7 @@ export const CredentialVaultTab: React.FC = () => {
               </button>
             </div>
             <input
+              id="credential-secret"
               type={showCredKey ? 'text' : 'password'}
               value={credApiKey}
               onChange={(e) => setCredApiKey(e.target.value)}
@@ -368,34 +378,28 @@ export const CredentialVaultTab: React.FC = () => {
             <div className="flex items-center justify-between">
               <div className="flex items-center space-x-1.5 text-xs font-bold text-kin-text">
                 <Shield className="w-3.5 h-3.5 text-blue-500" />
-                <span>Scoped Agent Grants (SecretBroker Authorization)</span>
+                <span>Credential access</span>
               </div>
               <span className="text-[10px] font-mono text-kin-muted">
-                Default: All Agents (*)
+                Default: No grants
               </span>
             </div>
-
-            <p className="text-[11px] text-kin-muted">
-              Control which agents are authorized to use this credential. Saving with <strong>All Agents (`*`)</strong> ensures no specialist is blocked by SecretBroker default-deny.
-            </p>
 
             <div className="space-y-2">
               <label className="flex items-center space-x-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={grantAllAgents}
-                  onChange={(e) => {
-                    setGrantAllAgents(e.target.checked);
-                    if (e.target.checked) setSelectedAgentIds([]);
-                  }}
+                  onChange={(e) => setGrantAllAgents(e.target.checked)}
                   className="rounded text-blue-600 focus:ring-0 cursor-pointer"
                 />
                 <span className="font-semibold text-kin-text">
-                  Grant to All Agents (`*`) — Recommended
+                  Grant to all agents and connectors (*)
                 </span>
               </label>
 
               {!grantAllAgents && (
+                <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pl-6 pt-1">
                   {agents.map((agent) => {
                     const isChecked = selectedAgentIds.includes(agent.id);
@@ -415,6 +419,17 @@ export const CredentialVaultTab: React.FC = () => {
                     );
                   })}
                 </div>
+                <label className="block space-y-1 text-[11px] text-kin-muted">
+                  <span>Connector grants</span>
+                  <input
+                    value={connectorGrants}
+                    onChange={(e) => setConnectorGrants(e.target.value)}
+                    placeholder="mcp:connector-name"
+                    className="block w-full bg-kin-card border border-kin-border rounded px-2.5 py-1.5 font-mono text-kin-text"
+                  />
+                  <span>Separate entries with commas. Use mcp for stdio connectors.</span>
+                </label>
+                </>
               )}
             </div>
           </div>
@@ -458,8 +473,8 @@ export const CredentialVaultTab: React.FC = () => {
           </div>
         ) : (
           credentials.map((cred) => {
-            const grants = cred.scopedAgentIds || (cred as any).scopedGrants || ['*'];
-            const grantDisplay = grants.includes('*') ? 'All Agents (*)' : `${grants.length} specific agents`;
+            const grants = cred.scopedAgentIds ?? cred.scopedGrants ?? [];
+            const grantDisplay = grants.includes('*') ? 'All agents and connectors (*)' : grants.join(', ') || 'None';
 
             return (
               <div
@@ -482,7 +497,11 @@ export const CredentialVaultTab: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-kin-muted font-mono">
                       <span>Grants: <strong className="text-kin-text">{grantDisplay}</strong></span>
                       <span>•</span>
-                      <span>Quota: {cred.monthlyQuotaTokens ? `${(cred.monthlyQuotaTokens / 1000000).toFixed(1)}M` : 'Unlimited'}</span>
+                      <span>
+                        This month: {(cred.usedTokens ?? 0).toLocaleString()}
+                        {cred.monthlyQuotaTokens ? ` / ${cred.monthlyQuotaTokens.toLocaleString()}` : ''} tokens
+                      </span>
+                      {cred.status === 'quota_exhausted' && <span className="text-amber-600 dark:text-amber-400">Quota exhausted</span>}
                       {cred.baseUrl && (
                         <>
                           <span>•</span>
@@ -494,14 +513,16 @@ export const CredentialVaultTab: React.FC = () => {
                 </div>
 
                 <div className="flex items-center space-x-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenEdit(cred)}
-                    className="p-1.5 rounded bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-muted hover:text-kin-text transition cursor-pointer"
-                    title="Edit credential"
-                  >
-                    <Edit2 className="w-3.5 h-3.5" />
-                  </button>
+                  {cred.provider !== 'mcp-oauth' && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEdit(cred)}
+                      className="p-1.5 rounded bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-muted hover:text-kin-text transition cursor-pointer"
+                      title="Edit credential"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleDelete(cred.id, cred.keyName || cred.provider)}

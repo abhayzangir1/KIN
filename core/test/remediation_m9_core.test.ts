@@ -173,15 +173,15 @@ describe('Milestone 9: Core Subsystem Remediations Verification Suite', () => {
       delete process.env.KIN_GOOGLE_CLIENT_ID;
       delete process.env.KIN_SLACK_CLIENT_ID;
 
-      expect(() => OAuthHandler.startAuth('github', 54321)).toThrowError(
+      expect(() => OAuthHandler.startAuthFlow('github', server.db, port, () => undefined)).toThrowError(
         'OAuth provider "github" is not configured. Missing KIN_GITHUB_CLIENT_ID environment variable.'
       );
 
-      expect(() => OAuthHandler.startAuth('google', 54321)).toThrowError(
+      expect(() => OAuthHandler.startAuthFlow('google', server.db, port, () => undefined)).toThrowError(
         'OAuth provider "google" is not configured. Missing KIN_GOOGLE_CLIENT_ID environment variable.'
       );
 
-      expect(() => OAuthHandler.startAuth('slack', 54321)).toThrowError(
+      expect(() => OAuthHandler.startAuthFlow('slack', server.db, port, () => undefined)).toThrowError(
         'OAuth provider "slack" is not configured. Missing KIN_SLACK_CLIENT_ID environment variable.'
       );
     } finally {

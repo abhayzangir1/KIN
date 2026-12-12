@@ -162,23 +162,26 @@ export class CredentialScanner {
       const normProvider = String(cred.provider || '').trim().toLowerCase();
       const secretHash = vault.encrypt(cred.token);
       const keyFingerprint = crypto.createHash('sha256').update(cred.token.trim()).digest('hex');
-      const maskedKey = `${cred.token.slice(0, 4)}••••${cred.token.slice(-4)}`;
+      const maskedKey = cred.token.length > 8 ? `${cred.token.slice(0, 4)}••••${cred.token.slice(-4)}` : '••••';
       const id = `cred-${normProvider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const now = Date.now();
 
       // Check if duplicate exists
       const existing = db.queryOne(
-        'SELECT id FROM managed_credentials WHERE key_fingerprint = ? OR (LOWER(TRIM(provider)) = LOWER(TRIM(?)) AND key_alias = ?)',
-        keyFingerprint,
+        `SELECT id FROM managed_credentials WHERE LOWER(TRIM(provider)) = ? AND (key_fingerprint = ? OR key_alias = ?)
+         ORDER BY CASE WHEN key_fingerprint = ? THEN 0 ELSE 1 END, created_at DESC LIMIT 1`,
         normProvider,
-        cred.keyAlias
+        keyFingerprint,
+        cred.keyAlias,
+        keyFingerprint,
       );
 
       if (existing) {
         db.execute(
-          'UPDATE managed_credentials SET secret_hash = ?, masked_key = ?, is_active = 1, updated_at = ? WHERE id = ?',
+          'UPDATE managed_credentials SET secret_hash = ?, masked_key = ?, key_fingerprint = ?, is_active = 1, updated_at = ? WHERE id = ?',
           secretHash,
           maskedKey,
+          keyFingerprint,
           now,
           existing.id
         );

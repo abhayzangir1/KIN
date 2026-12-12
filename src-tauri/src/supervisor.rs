@@ -6,11 +6,65 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn find_sidecar(exe_dir: Option<&Path>, dev_dir: Option<&Path>, names: &[&str]) -> Option<PathBuf> {
+    let mut search_dirs = Vec::new();
+    if let Some(dir) = exe_dir {
+        search_dirs.push(dir.to_path_buf());
+        search_dirs.push(dir.join("binaries"));
+        #[cfg(target_os = "macos")]
+        search_dirs.push(dir.join("../Resources"));
+    }
+    if let Some(dir) = dev_dir {
+        search_dirs.push(dir.join("src-tauri").join("binaries"));
+        search_dirs.push(dir.join("binaries"));
+        search_dirs.push(dir.to_path_buf());
+    }
+    search_dirs.into_iter().find_map(|dir| {
+        names.iter().map(|name| dir.join(name)).find(|candidate| candidate.is_file())
+    })
+}
+
+#[cfg(test)]
+mod sidecar_resolution_tests {
+    use super::find_sidecar;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cwd_candidates_are_considered_only_for_development() {
+        let temp = std::env::temp_dir().canonicalize().expect("temporary directory");
+        let root = temp.join(format!(
+            "kin-sidecar-resolution-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let packaged = root.join("packaged");
+        let work = root.join("working-directory");
+        fs::create_dir_all(&packaged).expect("package fixture directory");
+        fs::create_dir_all(&work).expect("working directory fixture");
+        let default_name = "sidecar-fixture";
+        let working_copy = work.join(default_name);
+        let packaged_copy = packaged.join(default_name);
+        fs::write(&working_copy, b"source fixture").expect("source fixture");
+        let packaged_missing = find_sidecar(Some(&packaged), None, &[default_name]);
+        let dev_match = find_sidecar(Some(&packaged), Some(&work), &[default_name]);
+        fs::write(&packaged_copy, b"package fixture").expect("package fixture");
+        let packaged_match = find_sidecar(Some(&packaged), Some(&work), &[default_name]);
+        let cleanup = root.canonicalize().expect("fixture root");
+        assert_eq!(cleanup.parent(), Some(temp.as_path()));
+        fs::remove_dir_all(cleanup).expect("remove fixture");
+
+        assert_eq!(packaged_missing, None);
+        assert_eq!(dev_match, Some(working_copy));
+        assert_eq!(packaged_match, Some(packaged_copy));
+    }
+}
 
 #[cfg(windows)]
 mod windows_impl {
@@ -293,6 +347,8 @@ const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
 
 static GLOBAL_SUPERVISOR: OnceLock<Mutex<Option<ProcessSupervisor>>> = OnceLock::new();
 static TRACKED_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static READY_IPC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+static STARTUP_MUTEX: Mutex<()> = Mutex::new(());
 static SHUTDOWN_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 static SUPERVISOR_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -306,6 +362,16 @@ fn get_tracked_child() -> &'static Mutex<Option<Child>> {
 
 fn get_shutdown_mutex() -> &'static Mutex<()> {
     SHUTDOWN_MUTEX.get_or_init(|| Mutex::new(()))
+}
+
+fn configure_desktop_session(command: &mut Command) -> Result<(String, String), String> {
+    let mut secret = [0u8; 64];
+    getrandom::fill(&mut secret).map_err(|_| "Failed to generate desktop launch credentials".to_string())?;
+    let token: String = secret[..32].iter().map(|byte| format!("{byte:02x}")).collect();
+    let instance: String = secret[32..].iter().map(|byte| format!("{byte:02x}")).collect();
+    command.env("KIN_INTERNAL_DESKTOP_TOKEN", &token);
+    command.env("KIN_INTERNAL_DESKTOP_INSTANCE", &instance);
+    Ok((token, instance))
 }
 
 impl ProcessSupervisor {
@@ -331,6 +397,7 @@ impl ProcessSupervisor {
     pub fn track_child(child: Child) {
         // Strict global lock order: SHUTDOWN_MUTEX -> TRACKED_CHILD.
         let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        *READY_IPC_TOKEN.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let previous = {
             let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
             guard.replace(child)
@@ -419,6 +486,7 @@ impl ProcessSupervisor {
         // Serializes concurrent callers so a second caller cannot exit app(0) before the
         // first caller finishes waiting for graceful daemon teardown / WAL checkpoint.
         let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        *READY_IPC_TOKEN.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
         let maybe_child = {
             let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
@@ -466,10 +534,10 @@ impl ProcessSupervisor {
     }
 
     pub fn is_daemon_active(port: u16) -> bool {
-        Self::probe_health_endpoint(port)
+        Self::probe_health_endpoint(port, None)
     }
 
-    fn probe_health_endpoint(port: u16) -> bool {
+    fn probe_health_endpoint(port: u16, expected_instance: Option<&str>) -> bool {
         if port == 0 {
             return false;
         }
@@ -524,6 +592,9 @@ impl ProcessSupervisor {
             Some(m) => m,
             None => return false,
         };
+        if expected_instance.is_some_and(|expected| meta.daemon_instance.as_deref() != Some(expected)) {
+            return false;
+        }
 
         let mut body_raw = buf[hdr_end + delim_len..].to_vec();
 
@@ -658,6 +729,7 @@ impl ProcessSupervisor {
     fn clear_and_terminate_tracked_on_abort() {
         // Strict global lock order: SHUTDOWN_MUTEX -> TRACKED_CHILD.
         let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        *READY_IPC_TOKEN.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let maybe_child = {
             let mut guard = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
             guard.take()
@@ -669,20 +741,45 @@ impl ProcessSupervisor {
         }
     }
 
+    pub fn ready_ipc_token() -> Option<String> {
+        let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+        let mut ready = READY_IPC_TOKEN.lock().unwrap_or_else(|p| p.into_inner());
+        if !child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) {
+            *ready = None;
+        }
+        ready.clone()
+    }
+
+    fn publish_ipc_token(start_epoch: u64, token: &str) -> Result<(), String> {
+        let _shutdown_guard = get_shutdown_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = get_tracked_child().lock().unwrap_or_else(|p| p.into_inner());
+        if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch ||
+            !child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) {
+            return Err("The verified KIN sidecar stopped during startup".to_string());
+        }
+        *READY_IPC_TOKEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.to_string());
+        Ok(())
+    }
+
     pub fn spawn_core_daemon_if_needed() -> Result<(), String> {
+        let _startup_guard = STARTUP_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
         let start_epoch = SUPERVISOR_EPOCH.load(Ordering::SeqCst);
         let port = Self::resolve_port();
-        if Self::is_daemon_active(port) {
-            crate::log_diagnostic(&format!("[KIN SUPERVISOR] Daemon is already active on port {}", port));
+        if Self::ready_ipc_token().is_some() {
             return Ok(());
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&addr, HEALTH_CONNECT_TIMEOUT).is_ok() {
+            return Err(format!("Port {port} is already in use. Close the other listener or start KIN with a different KIN_PORT."));
         }
 
         crate::log_diagnostic(&format!(
-            "[KIN SUPERVISOR] Daemon not detected on port {}. Checking for sidecar or dev script...",
+            "[KIN SUPERVISOR] Daemon not detected on port {}. Checking for the sidecar...",
             port
         ));
 
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dev_dir = if cfg!(debug_assertions) { std::env::current_dir().ok() } else { None };
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
         // 1. Check for standalone sidecar binary matching current target OS/arch
@@ -708,29 +805,7 @@ impl ProcessSupervisor {
         )))]
         let sidecar_names = ["kin-core"];
 
-        let mut sidecar_search_dirs = Vec::new();
-        if let Some(ref ed) = exe_dir {
-            sidecar_search_dirs.push(ed.clone());
-            sidecar_search_dirs.push(ed.join("binaries"));
-            sidecar_search_dirs.push(ed.join("../Resources"));
-            sidecar_search_dirs.push(ed.join("../MacOS"));
-        }
-        sidecar_search_dirs.push(current_dir.join("src-tauri").join("binaries"));
-        sidecar_search_dirs.push(current_dir.join("binaries"));
-        sidecar_search_dirs.push(current_dir.clone());
-
-        let mut found_sidecar: Option<PathBuf> = None;
-        'outer: for dir in &sidecar_search_dirs {
-            for name in &sidecar_names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    found_sidecar = Some(candidate);
-                    break 'outer;
-                }
-            }
-        }
-
-        if let Some(sidecar_path) = found_sidecar {
+        if let Some(sidecar_path) = find_sidecar(exe_dir.as_deref(), dev_dir.as_deref(), &sidecar_names) {
             if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
                 return Err("Shutdown invoked during daemon startup".to_string());
             }
@@ -738,6 +813,7 @@ impl ProcessSupervisor {
             println!("[KIN SUPERVISOR] Found standalone sidecar binary at: {:?}", sidecar_path);
             let mut command = Command::new(&sidecar_path);
             command.env("KIN_PORT", port.to_string());
+            let (token, instance) = configure_desktop_session(&mut command)?;
             let kin_data_dir = Self::resolve_data_dir();
             let _ = std::fs::create_dir_all(&kin_data_dir);
             command.env("KIN_DATA_DIR", kin_data_dir.to_string_lossy().to_string());
@@ -821,16 +897,18 @@ impl ProcessSupervisor {
                 if exited_prematurely {
                     break;
                 }
-                if Self::is_daemon_active(port) {
+                if Self::probe_health_endpoint(port, Some(&instance)) {
                     println!("[KIN SUPERVISOR] Sidecar daemon successfully bound to port {}", port);
-                    return Ok(());
+                    return Self::publish_ipc_token(start_epoch, &token);
                 }
             }
 
-            println!("[KIN SUPERVISOR] Sidecar failed to bind to port {}. Falling back to development runner...", port);
             Self::clear_and_terminate_tracked_on_abort();
             if SUPERVISOR_EPOCH.load(Ordering::SeqCst) != start_epoch {
                 return Err("Shutdown invoked during daemon startup".to_string());
+            }
+            if dev_dir.is_none() {
+                return Err("The packaged KIN sidecar did not become ready. Inspect kin-core.log for the startup error.".to_string());
             }
         }
 
@@ -838,13 +916,14 @@ impl ProcessSupervisor {
             return Err("Shutdown invoked during daemon startup".to_string());
         }
 
-        // 2. Fall back to development start_daemon.js via Node
+        // 2. Source development can fall back to the local Node runner.
+        let Some(current_dir) = dev_dir else {
+            return Err("The packaged KIN sidecar is missing. Repair the desktop installation.".to_string());
+        };
         let candidate_paths = [
             current_dir.join("core").join("dist").join("start_daemon.js"),
             current_dir.join("dist").join("start_daemon.js"),
             current_dir.join("..").join("core").join("dist").join("start_daemon.js"),
-            PathBuf::from("core/dist/start_daemon.js"),
-            PathBuf::from("dist/start_daemon.js"),
         ];
 
         let mut found_script: Option<PathBuf> = None;
@@ -879,6 +958,7 @@ impl ProcessSupervisor {
         command.arg(&script_path);
         command.current_dir(&working_dir);
         command.env("KIN_PORT", port.to_string());
+        let (token, instance) = configure_desktop_session(&mut command)?;
         let kin_data_dir = Self::resolve_data_dir();
         let _ = std::fs::create_dir_all(&kin_data_dir);
         command.env("KIN_DATA_DIR", kin_data_dir.to_string_lossy().to_string());
@@ -956,9 +1036,9 @@ impl ProcessSupervisor {
                 eprintln!("{}", err_msg);
                 return Err(err_msg);
             }
-            if Self::is_daemon_active(port) {
+            if Self::probe_health_endpoint(port, Some(&instance)) {
                 println!("[KIN SUPERVISOR] Daemon successfully bound to port {}", port);
-                return Ok(());
+                return Self::publish_ipc_token(start_epoch, &token);
             }
         }
 
@@ -981,7 +1061,7 @@ impl ProcessSupervisor {
             return Err(err_msg);
         }
 
-        if !Self::is_daemon_active(port) {
+        if !Self::probe_health_endpoint(port, Some(&instance)) {
             Self::clear_and_terminate_tracked_on_abort();
             let err_msg = format!(
                 "[KIN SUPERVISOR ERROR] Daemon failed to bind to port {} within timeout limit",
@@ -991,13 +1071,14 @@ impl ProcessSupervisor {
             return Err(err_msg);
         }
 
-        Ok(())
+        Self::publish_ipc_token(start_epoch, &token)
     }
 }
 
 struct HttpResponseHead {
     content_length: Option<usize>,
     is_chunked: bool,
+    daemon_instance: Option<String>,
 }
 
 enum ChunkedParse {
@@ -1035,6 +1116,7 @@ fn parse_http_response_head(head: &str) -> Option<HttpResponseHead> {
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut daemon_instance = None;
 
     for line in lines {
         if line.is_empty() {
@@ -1054,6 +1136,10 @@ fn parse_http_response_head(head: &str) -> Option<HttpResponseHead> {
             {
                 is_chunked = true;
             }
+        } else if name_lower == "x-kin-daemon-instance" {
+            if daemon_instance.replace(val_trimmed.to_string()).is_some() {
+                return None;
+            }
         } else if name_lower == "content-length" {
             if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -1071,6 +1157,7 @@ fn parse_http_response_head(head: &str) -> Option<HttpResponseHead> {
     Some(HttpResponseHead {
         content_length,
         is_chunked,
+        daemon_instance,
     })
 }
 

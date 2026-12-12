@@ -492,8 +492,8 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-m11-mcp-'));
     });
 
-    afterEach(() => {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+    afterEach(async () => {
+      await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     });
 
     it('enforces fail-closed egress on remote HTTP/SSE MCP servers while permitting 127.0.0.1 loopback', async () => {
@@ -527,7 +527,7 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         const tools = await mcp.startServer({ name: 'local-http-mcp', transport: 'http', url: `http://127.0.0.1:${port}/mcp` });
         expect(Array.isArray(tools)).toBe(true);
       } finally {
-        mcp.shutdown();
+        await mcp.shutdown();
         await new Promise<void>((r) => server.close(() => r()));
       }
     });
@@ -547,7 +547,7 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
           mcp.saveConnector('project', `bad-${Math.random()}`, { ...bad, disabled: true })
         ).rejects.toThrow();
       }
-      mcp.shutdown();
+      await mcp.shutdown();
     });
 
     it('blocks query_sqlite symlink escape and replaces new Function with safe recursive-descent calculate parser', async () => {
@@ -557,6 +557,7 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
       const isolatedHome = path.join(tempDir, 'isolated_home');
       process.env.KIN_GLOBAL_CONFIG_DIR = isolatedHome;
       process.env.KIN_ISOLATE_GLOBAL_MCP = 'false';
+      const mcp = new McpClientManager(tempDir);
       try {
         // Seed an outdated script with `new Function` to verify automatic regeneration
         const legacyScript = path.join(isolatedHome, '.kin', 'servers', 'kin_standard_connectors.js');
@@ -573,12 +574,8 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         wsDb.exec("CREATE TABLE items (n TEXT); INSERT INTO items VALUES ('ok');");
         wsDb.close();
 
-        const symlinkDbPath = path.join(tempDir, 'escape.sqlite');
-        let symlinkOk = false;
-        try {
-          fs.symlinkSync(outsideDbPath, symlinkDbPath);
-          symlinkOk = true;
-        } catch {}
+        const symlinkPath = path.join(tempDir, 'outside-link');
+        fs.symlinkSync(outsideDir, symlinkPath, process.platform === 'win32' ? 'junction' : 'dir');
 
         // Force regeneration of kin_standard_connectors.js and run it against tempDir
         const scriptPath = McpClientManager.ensureStandardConnectorsServer();
@@ -587,7 +584,6 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         expect(regenerated).toContain('realpathSync');
         expect(regenerated).not.toContain('new Function');
 
-        const mcp = new McpClientManager(tempDir);
         await mcp.saveConnector('project', 'kin_standard_connectors', {
           command: process.execPath,
           args: [scriptPath!],
@@ -602,14 +598,12 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         expect(legitRes.content[0].text).toContain('ok');
 
         // Symlink escape is blocked
-        if (symlinkOk) {
-          const escRes = await mcp.callTool('kin_standard_connectors', 'query_sqlite', {
-            dbPath: 'escape.sqlite',
-            sql: 'SELECT val FROM secrets',
-          });
-          expect(escRes.isError).toBe(true);
-          expect(escRes.content[0].text).toMatch(/Access denied/i);
-        }
+        const escRes = await mcp.callTool('kin_standard_connectors', 'query_sqlite', {
+          dbPath: 'outside-link/secret.sqlite',
+          sql: 'SELECT val FROM secrets',
+        });
+        expect(escRes.isError).toBe(true);
+        expect(escRes.content[0].text).toMatch(/Access denied/i);
 
         // Safe calculate recursive-descent parser works and rejects code injection
         const calcOk = await mcp.callTool('kin_standard_connectors', 'calculate', {
@@ -623,16 +617,13 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         });
         expect(calcBad.isError).toBe(true);
 
-        mcp.shutdown();
       } finally {
+        await mcp.shutdown();
         if (prevGlobalDir === undefined) delete process.env.KIN_GLOBAL_CONFIG_DIR;
         else process.env.KIN_GLOBAL_CONFIG_DIR = prevGlobalDir;
         if (prevIsolate === undefined) delete process.env.KIN_ISOLATE_GLOBAL_MCP;
         else process.env.KIN_ISOLATE_GLOBAL_MCP = prevIsolate;
-        await new Promise((r) => setTimeout(r, 120));
-        try {
-          fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        } catch {}
+        await fs.promises.rm(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     });
 
@@ -718,9 +709,11 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
 
       // OpenRouter 429 key rotation preserves attemptedModels
       const orModels: string[] = [];
+      const orDestinations: string[] = [];
       let orCalls = 0;
-      globalThis.fetch = vi.fn(async (_url: any, init?: any) => {
+      globalThis.fetch = vi.fn(async (url: any, init?: any) => {
         orCalls++;
+        orDestinations.push(String(url));
         const body = JSON.parse(init?.body || '{}');
         orModels.push(body.model);
         if (orCalls <= 2) {
@@ -743,6 +736,7 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         messages: [{ role: 'user', content: 'hello' }],
       });
       expect(orRes.isError).toBeFalsy();
+      expect(orDestinations).toEqual(Array(3).fill('https://openrouter.ai/api/v1/chat/completions'));
       // Key 1 tried nemotron -> rotated to Key 2 -> 429 on Key 2 -> moved directly to NEXT fallback (not repeating nemotron)
       expect(orModels[0]).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
       expect(orModels[1]).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
@@ -891,6 +885,7 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
       const isolatedHome = path.join(tempDir, 'isolated_home');
       process.env.KIN_GLOBAL_CONFIG_DIR = isolatedHome;
       process.env.KIN_ISOLATE_GLOBAL_MCP = 'false';
+      const mcp = new McpClientManager(tempDir);
 
       try {
         // Seed script without setAuthorizer to confirm auto-upgrade
@@ -913,7 +908,6 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         const upgraded = fs.readFileSync(scriptPath!, 'utf-8');
         expect(upgraded).toContain('setAuthorizer');
 
-        const mcp = new McpClientManager(tempDir);
         await mcp.saveConnector('project', 'kin_standard_connectors', {
           command: process.execPath,
           args: [scriptPath!],
@@ -943,17 +937,14 @@ describe('M1.1 Egress, Sandbox, Symlink Jail, Tools, MCP, Model, OAuth, Browser 
         expect(tableInfo.isError).toBeFalsy();
         expect(tableInfo.content[0].text).toContain('"name": "n"');
 
-        mcp.shutdown();
       } finally {
+        await mcp.shutdown();
         if (prevGlobalDir === undefined) delete process.env.KIN_GLOBAL_CONFIG_DIR;
         else process.env.KIN_GLOBAL_CONFIG_DIR = prevGlobalDir;
         if (prevIsolate === undefined) delete process.env.KIN_ISOLATE_GLOBAL_MCP;
         else process.env.KIN_ISOLATE_GLOBAL_MCP = prevIsolate;
-        await new Promise((r) => setTimeout(r, 120));
-        fs.rmSync(tempDir, { recursive: true, force: true });
-        try {
-          fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        } catch {}
+        const cleanup = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
+        await Promise.all([fs.promises.rm(tempDir, cleanup), fs.promises.rm(outsideDir, cleanup)]);
       }
     });
 

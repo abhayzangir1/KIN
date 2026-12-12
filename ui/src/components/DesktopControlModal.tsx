@@ -49,7 +49,8 @@ export const DesktopControlModal: React.FC = () => {
   const [targetUrl, setTargetUrl] = useState('');
   const [isNavigating, setIsNavigating] = useState(false);
   const [screenshotPreview, setScreenshotPreview] = useState<string | null>(null);
-  const [screenshotMeta, setScreenshotMeta] = useState<{ isHeadless?: boolean; notice?: string; sessionId?: number } | null>(null);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const captureRef = useRef<AbortController | null>(null);
   const [launchFeedback, setLaunchFeedback] = useState<{ name: string; success: boolean; msg?: string } | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -68,14 +69,22 @@ export const DesktopControlModal: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!isDesktopControlModalOpen) return;
+    if (!isDesktopControlModalOpen) {
+      setIsCapturing(false);
+      setScreenshotPreview(null);
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setDesktopControlModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      captureRef.current?.abort();
+      captureRef.current = null;
+    };
   }, [isDesktopControlModalOpen, setDesktopControlModalOpen]);
 
   // New Routine Form State
@@ -171,15 +180,20 @@ export const DesktopControlModal: React.FC = () => {
   };
 
   const handleCaptureScreen = async () => {
-    const result = await captureDesktopScreenshot();
-    if (result) {
-      if (typeof result === 'object' && result.dataUri) {
-        setScreenshotPreview(result.dataUri);
-        setScreenshotMeta({ isHeadless: result.isHeadless, notice: result.notice, sessionId: result.sessionId });
-      } else if (typeof result === 'string') {
-        setScreenshotPreview(result);
-        setScreenshotMeta(null);
-      }
+    if (captureRef.current) return;
+    const controller = new AbortController();
+    captureRef.current = controller;
+    setScreenshotPreview(null);
+    setIsCapturing(true);
+    const result = await captureDesktopScreenshot(controller.signal);
+    if (captureRef.current !== controller) return;
+    captureRef.current = null;
+    setIsCapturing(false);
+    if ('dataUri' in result) {
+      setScreenshotPreview(result.dataUri);
+    } else {
+      setLaunchFeedback({ name: 'Screen capture', success: false, msg: result.error });
+      scheduleFeedbackClear(6000);
     }
   };
 
@@ -281,6 +295,7 @@ export const DesktopControlModal: React.FC = () => {
         {/* Launch Feedback Banner */}
         {launchFeedback && (
           <div
+            role={launchFeedback.success ? 'status' : 'alert'}
             className={`px-6 py-2 flex items-center space-x-2 text-xs ${
               launchFeedback.success
                 ? 'bg-emerald-950/60 border-b border-emerald-500/40 text-emerald-300'
@@ -307,26 +322,14 @@ export const DesktopControlModal: React.FC = () => {
                   <Monitor className="w-3.5 h-3.5 text-kin-accent" />
                   Screen Capture Preview
                 </span>
-                {screenshotMeta?.isHeadless ? (
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                    Headless Session ({screenshotMeta.sessionId !== undefined ? `Session ${screenshotMeta.sessionId}` : 'Virtual Display'})
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                    Live GDI+ Desktop Display
-                  </span>
-                )}
               </div>
               <button
-                onClick={() => { setScreenshotPreview(null); setScreenshotMeta(null); }}
+                onClick={() => setScreenshotPreview(null)}
                 className="text-[11px] text-kin-muted hover:text-kin-text px-2 py-0.5 rounded bg-kin-surface hover:bg-kin-cardHover border border-kin-border transition cursor-pointer"
               >
                 Dismiss
               </button>
             </div>
-            {screenshotMeta?.notice && (
-              <p className="text-[11px] text-kin-muted font-mono italic px-1">{screenshotMeta.notice}</p>
-            )}
             <img
               src={screenshotPreview}
               alt="Desktop Screenshot"
@@ -353,11 +356,12 @@ export const DesktopControlModal: React.FC = () => {
               <div className="flex items-center space-x-2 shrink-0">
                 <button
                   onClick={handleCaptureScreen}
+                  disabled={isCapturing}
                   className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover border border-kin-border text-kin-text font-medium transition cursor-pointer"
                   title="Capture live screenshot of primary display"
                 >
                   <Monitor className="w-3.5 h-3.5 text-kin-accent" />
-                  <span>Capture Screen</span>
+                  <span>{isCapturing ? 'Capturing…' : 'Capture Screen'}</span>
                 </button>
 
                 <button

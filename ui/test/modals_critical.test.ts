@@ -98,7 +98,9 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     });
     expect(resolveAndSanitizePreviewUrl('blob:http://127.0.0.1/abc-123').isUnsafe).toBe(false);
     expect(resolveAndSanitizePreviewUrl('data:image/png;base64,iVBORw0KGgo=').isUnsafe).toBe(false);
-    expect(resolveAndSanitizePreviewUrl('https://example.com/doc.pdf').isUnsafe).toBe(false);
+    expect(resolveAndSanitizePreviewUrl('https://example.com/doc.pdf')).toEqual({ url: null, isUnsafe: true });
+    expect(resolveAndSanitizePreviewUrl('/api/projects/p1/artifacts/%2e%2e/%2e%2e/%2e%2e/system/models')).toEqual({ url: null, isUnsafe: true });
+    expect(resolveAndSanitizePreviewUrl('/api/system/models')).toEqual({ url: null, isUnsafe: true });
 
     expect(resolveAndSanitizePreviewUrl('javascript:alert(1)')).toEqual({ url: null, isUnsafe: true });
     expect(resolveAndSanitizePreviewUrl('vbscript:msgbox(1)')).toEqual({ url: null, isUnsafe: true });
@@ -156,19 +158,21 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     expect(csvHtml).toContain('alpha');
     expect(csvHtml).toContain('98');
 
-    // HTML sandbox preview (must have sandbox="allow-scripts" and NOT allow-same-origin)
+    // Static HTML previews get an iframe without any sandbox permissions.
     setSsrStoreState(useKinStore, {
       previewFile: { filename: 'report.html', content: '<h1>Report</h1>' },
     });
     const htmlSandbox = renderToStaticMarkup(React.createElement(FilePreviewModal));
-    expect(htmlSandbox).toContain('sandbox="allow-scripts"');
-    expect(htmlSandbox).not.toContain('allow-same-origin');
+    expect(htmlSandbox).toContain('sandbox=""');
+    expect(htmlSandbox).toContain('Static HTML only');
 
     // PDF, Office, Archive, Code
     setSsrStoreState(useKinStore, {
       previewFile: { filename: 'spec.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQK' },
     });
-    expect(renderToStaticMarkup(React.createElement(FilePreviewModal))).toContain('<iframe');
+    const pendingPdf = renderToStaticMarkup(React.createElement(FilePreviewModal));
+    expect(pendingPdf).toContain('PDF Document: spec.pdf');
+    expect(pendingPdf).not.toContain('<iframe');
 
     setSsrStoreState(useKinStore, {
       previewFile: { filename: 'deck.docx', size: 2048 },
@@ -188,7 +192,7 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     expect(codeHtml.replace(/<[^>]+>/g, '')).toContain('export const x = 42;');
   });
 
-  it('FilePreviewModal & MessageItem never leak IPC auth tokens to external URLs and block unsafe attachment URLs before fetch()', async () => {
+  it('keeps attachment downloads on the authenticated file API and rejects redirects', async () => {
     const env = installBrowserEnv({
       isTauri: true,
       origin: 'http://tauri.localhost',
@@ -196,7 +200,7 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     });
     env.localStorage.setItem('kin_ipc_token', 'SECRET_IPC_TOKEN');
 
-    const capturedFetches: Array<{ url: string; auth: string | null; kinAuth: string | null }> = [];
+    const capturedFetches: Array<{ url: string; auth: string | null; kinAuth: string | null; redirect?: RequestRedirect }> = [];
     env.fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const headers = new Headers(init?.headers || (typeof input === 'object' && !(input instanceof URL) ? input.headers : {}));
@@ -204,6 +208,7 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
         url,
         auth: headers.get('Authorization'),
         kinAuth: headers.get('x-kin-auth'),
+        redirect: init?.redirect,
       });
       return new Response(new Blob(['ok']), { status: 200 });
     });
@@ -212,70 +217,29 @@ describe('Critical Modals (NewProject, AddAgent, FilePreview, Connectors)', () =
     const revokeObjSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 
     try {
-      // 1. FilePreviewModal download to external URL must NOT leak IPC tokens or append ?download=true
-      await downloadPreviewFileTarget({
-        filename: 'report.pdf',
-        resolvedRawUrl: 'https://evil.com/report.pdf',
-      });
-      expect(capturedFetches[0]).toEqual({
-        url: 'https://evil.com/report.pdf',
-        auth: null,
-        kinAuth: null,
-      });
+      for (const url of [
+        'https://example.invalid/report.pdf',
+        'http://127.0.0.1:54322/api/projects/p1/artifacts?path=local.pdf',
+        'http://127.0.0.1.example.invalid/api/projects/p1/artifacts?path=local.pdf',
+      ]) {
+        expect(await downloadPreviewFileTarget({ filename: 'report.pdf', resolvedRawUrl: url })).toBe(false);
+        expect(await downloadMessageAttachment({ id: 'external', filename: 'report.pdf', url }, 'p1')).toBe(false);
+      }
+      expect(capturedFetches).toEqual([]);
 
-      // 2. Spoofed host containing port must NOT leak IPC tokens
-      await downloadPreviewFileTarget({
-        filename: 'spoof.pdf',
-        resolvedRawUrl: 'http://127.0.0.1:54321.evil.com/api/report.pdf',
-      });
-      expect(capturedFetches[1]).toEqual({
-        url: 'http://127.0.0.1:54321.evil.com/api/report.pdf',
-        auth: null,
-        kinAuth: null,
-      });
-
-      // 3. Local KIN API download DOES attach IPC tokens and ?download=true
-      await downloadPreviewFileTarget({
+      expect(await downloadPreviewFileTarget({
         filename: 'local.pdf',
         resolvedRawUrl: '/api/projects/p1/artifacts?path=local.pdf',
-      });
-      expect(capturedFetches[2].url).toBe('http://127.0.0.1:54321/api/projects/p1/artifacts?path=local.pdf&download=true');
-      expect(capturedFetches[2].auth).toBe('Bearer tauri-ipc-secret-token');
-      expect(capturedFetches[2].kinAuth).toBe('tauri-ipc-secret-token');
-
-      // 4. MessageItem attachment download to external URL & spoofed host must NOT leak IPC tokens
-      await downloadMessageAttachment(
-        { id: 'a1', filename: 'ext.pdf', url: 'https://evil.com/leak.pdf' },
-        'p1'
-      );
-      expect(capturedFetches[3]).toEqual({
-        url: 'https://evil.com/leak.pdf',
-        auth: null,
-        kinAuth: null,
-      });
-
-      await downloadMessageAttachment(
-        { id: 'a2', filename: 'spoof.pdf', url: 'http://127.0.0.1:54321.evil.com/api/leak.pdf' },
-        'p1'
-      );
-      expect(capturedFetches[4]).toEqual({
-        url: 'http://127.0.0.1:54321.evil.com/api/leak.pdf',
-        auth: null,
-        kinAuth: null,
-      });
-
-      // 5. MessageItem local attachment download DOES attach IPC tokens
-      await downloadMessageAttachment(
+      })).toBe(true);
+      expect(await downloadMessageAttachment(
         { id: 'a3', filename: 'local-att.pdf', path: 'docs/local-att.pdf' },
         'p1'
-      );
-      expect(capturedFetches[5].url).toBe(
-        'http://127.0.0.1:54321/api/projects/p1/artifacts?path=docs%2Flocal-att.pdf&raw=true&download=true'
-      );
-      expect(capturedFetches[5].auth).toBe('Bearer tauri-ipc-secret-token');
-      expect(capturedFetches[5].kinAuth).toBe('tauri-ipc-secret-token');
+      )).toBe(true);
+      expect(capturedFetches).toEqual([
+        { url: 'http://127.0.0.1:54321/api/projects/p1/artifacts?path=local.pdf&download=true', auth: 'Bearer tauri-ipc-secret-token', kinAuth: 'tauri-ipc-secret-token', redirect: 'error' },
+        { url: 'http://127.0.0.1:54321/api/projects/p1/artifacts?path=docs%2Flocal-att.pdf&raw=true&download=true', auth: 'Bearer tauri-ipc-secret-token', kinAuth: 'tauri-ipc-secret-token', redirect: 'error' },
+      ]);
 
-      // 6. MessageItem attachment download blocks unsafe URLs before calling fetch() and toasts cleanly
       const fetchCountBeforeUnsafe = capturedFetches.length;
       const toasts: Array<{ msg: string; type?: string }> = [];
       for (const badUrl of [

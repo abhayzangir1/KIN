@@ -2,7 +2,7 @@
 
 This document summarizes the architecture represented by the current source. It describes code boundaries, not an assurance that every subsystem is complete or verified in a packaged application. See [Current implementation notes](PROJECT_STATUS.md) for scope and limits. Product and technical requirements are maintained separately in [PRD](../PRD.md) and [TRD](TRD.md).
 
-## AI Agent Harness Architecture (18 Production Layers)
+## Agent Harness Architecture
 
 KIN organizes its agentic architecture into 18 discrete, production-hardened layers from L0 to L18 across `@kin/core` and `@kin/ui`:
 
@@ -133,7 +133,7 @@ sequenceDiagram
 
 ### 2. Transactional EventLedger Subsystem
 
-The EventLedger provides a tamper-evident audit journal of all governance decisions, agent actions, approvals, and mutations:
+The EventLedger provides a tamper-evident journal for recorded governance decisions, agent actions, approvals, and state changes.
 
 ```mermaid
 sequenceDiagram
@@ -156,9 +156,9 @@ sequenceDiagram
 ```
 
 #### EventLedger Invariants:
-1. **Linear Cryptographic Hashing**: Every record stores the SHA-256 digest of the previous record's hash concatenated with event metadata and canonical JSON payload, forming an unbroken cryptographic chain from the genesis record.
-2. **Transactional Concurrency Fencing**: Reading `prevHash`, calculating the digest, and inserting the new record are encapsulated within `this.db.transactionSync()`. Under SQLite WAL mode, this serializes concurrent writes, eliminating hash chain forking under parallel multi-agent activity.
-3. **Chain Integrity Verification**: `verifyChainIntegrity()` traverses the journal sequentially from row 1 to row N, recomputing expected digests. It identifies any payload mutations, deletions, or link corruptions and returns the exact compromised row ID.
+1. **Cryptographic chaining** links each event to the previous record and authenticates its metadata and JSON payload. New keyed records use HMAC-SHA-256 with the vault key. Verification also recognizes older unkeyed SHA-256 records.
+2. **Transactional appends** read the current database tail, compute the next hash, and insert the event in one SQLite transaction. A rolled-back event leaves the chain anchored to the last surviving record.
+3. **Integrity verification** recomputes each retained record and checks its link to the preceding record. Detecting removal of a valid suffix requires a trusted copy of the expected tail hash outside the profile.
 
 ---
 
@@ -204,7 +204,8 @@ stateDiagram-v2
    ```
    Exactly one worker transitions the row; rival workers receive zero changes and stand down.
 5. **TOCTOU-Safe Lease Reclamation**: `reclaimExpiredTaskLeases` includes timestamp fencing (`AND (lease_expires_at IS NULL OR lease_expires_at < ?)`), preventing the scheduler from stealing a task lease that was renewed between candidate selection and update execution.
-6. **ReAct Loop Lease Watchdog**: `AgentLoopRunner` evaluates `options.onRenewLease` at the start of each turn. If lease renewal returns `false`, execution terminates immediately with `interrupted: true`, preventing runaway worker processes.
+6. **ReAct Loop Lease Watchdog**: `AgentLoopRunner` checks ownership before calling the model or dispatching a tool. Renewals run one at a time during model and tool calls. The runner confirms ownership before accepting each result. A rejected renewal or renewal error interrupts the run. SQLite will only renew a lease that is still active.
+7. **Task Finalization**: Automated completion and its review fallback check the run, fencing token, and lease expiry in the same statement that changes task status. The run stays active through evidence verification. Cancelling a run releases only its matching claim. Manual completion requires verified evidence or an explicit operator sign-off.
 7. **DM Auto-Provisioning Concurrency Resilience**: Peer-to-peer direct message channels utilize `INSERT OR IGNORE INTO channels`, eliminating primary key collisions when two agents initiate conversation simultaneously.
 8. **Deterministic Message Ordering**: Channel message retrieval applies composite ordering (`ORDER BY created_at DESC, id DESC` in the subquery and `ORDER BY created_at ASC, id ASC` in the outer query), eliminating non-deterministic display ordering during same-millisecond bursts.
 
@@ -285,6 +286,8 @@ flowchart TD
 ### Core service and persistence
 
 `core/src/server/core_server.ts` alongside `core/src/server/router.ts` and `core/src/server/controllers/*.ts` construct and connect the runtime services, start the local `node:http` server, and expose API routes and SSE events. The default listener uses `127.0.0.1:54321`; the daemon can select another port with `KIN_PORT`.
+
+The native supervisor rejects occupied ports and verifies a per-launch instance identifier in the health response from its child. The WebView receives a credential for that daemon launch through the native bridge. Browser clients pair using the persistent token in `ipc_auth.token`.
 
 `core/src/storage/` initializes SQLite and migrations. Domain repositories manage projects, agents, tasks, goals, channels, and memory. The event ledger records structured events. Application state and project files are local by default, while integrations may make external requests.
 

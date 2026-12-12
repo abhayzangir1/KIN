@@ -33,7 +33,7 @@ Operator Query (Channel: #research)
 ## Step-by-Step Walkthrough
 
 ### Step 1: Create a Dedicated Research Channel
-1. Open KIN in your desktop app or browser UI (`http://127.0.0.1:54321` in production mode, or `http://127.0.0.1:5173` in `--dev` mode).
+1. Open the KIN desktop app or the workbench URL printed by the source launcher.
 2. In the left sidebar under **Channels**, click the **+** button to create a new channel:
    - **Name**: `market-research`
    - **Topic**: `Competitive analysis of local-first agent runtimes`

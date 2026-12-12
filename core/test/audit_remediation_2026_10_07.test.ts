@@ -333,7 +333,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
       }
     });
 
-    it('PATCH /api/tasks/:id/status requires valid IPC token and signature for manual completion', async () => {
+    it.each(['browser', 'desktop'])('requires the %s IPC token and its signature for manual completion', async (client) => {
       taskRepo.createTask({
         id: 't-manual-signoff',
         goalId: 'goal-audit',
@@ -343,7 +343,10 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
         updatedAt: Date.now(),
       });
 
-      const server = new CoreServer({ port: 0, dbPath });
+      const desktopIpc = client === 'desktop'
+        ? { token: crypto.randomBytes(32).toString('hex'), instance: crypto.randomBytes(32).toString('hex') }
+        : undefined;
+      const server = new CoreServer({ port: 0, dbPath, desktopIpc });
       const port = await server.start();
       try {
         // 1. Missing Authorization header -> 401
@@ -366,7 +369,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
         expect(resBadAuth.status).toBe(403);
 
         // 3. Valid IPC token with operator signature -> 200
-        const ipcToken = (server as any).ipcAuthToken;
+        const ipcToken = desktopIpc?.token ?? server.getIpcAuthToken();
         const operatorSig = crypto.createHmac('sha256', ipcToken).update('t-manual-signoff:completed').digest('hex');
         const resValid = await fetch(`http://127.0.0.1:${port}/api/tasks/t-manual-signoff/status`, {
           method: 'PATCH',
@@ -703,7 +706,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
 
   // NEW-15: Version consistency across workspace
   describe('NEW-15: Release Version Reconciliation', () => {
-    it('ensures root and workspace package.json versions are aligned to 0.1.0', () => {
+    it('keeps the root and workspace package versions aligned', () => {
       const rootDir = fs.existsSync(path.resolve(process.cwd(), 'package.json')) && fs.existsSync(path.resolve(process.cwd(), 'core'))
         ? process.cwd()
         : path.resolve(process.cwd(), '..');
@@ -724,7 +727,7 @@ describe('KIN Audit Remediation Suite (2026-10-07 Findings Verification)', () =>
         ? process.cwd()
         : path.resolve(process.cwd(), '..');
       const docsDir = path.resolve(rootDir, 'docs');
-      if (!fs.existsSync(docsDir)) return;
+      expect(fs.statSync(docsDir).isDirectory()).toBe(true);
 
       const banned = ['operating system', 'guarantee', '100%', 'bulletproof'];
       const scan = (dir: string) => {

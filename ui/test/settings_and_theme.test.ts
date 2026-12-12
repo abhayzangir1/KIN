@@ -31,28 +31,35 @@ describe('Settings Tabs, DesktopControl, ToastContainer & Theme Token Hygiene', 
     resetBrowserEnv();
   });
 
-  it('EgressConsentTab defaults to Air-Gapped mode, discloses cloud targets, and contains zero hardcoded dark hexes', () => {
+  it('EgressConsentTab waits for the daemon policy, ignores cached grants, and discloses cloud targets', () => {
     const env = installBrowserEnv();
     setSsrStoreState(useKinStore, {
       activeProjectId: 'proj-sec',
-      activeProject: { id: 'proj-sec', workspaceId: 'w1', name: 'KIN Core', repoPath: 'd:\\KIN', createdAt: 1 },
+      activeProject: { id: 'proj-sec', workspaceId: 'w1', name: 'KIN Core', repoPath: 'C:/fixtures/kin-workspace', createdAt: 1 },
       credentials: [
         { id: 'c1', provider: 'openai', keyName: 'OpenAI Prod', status: 'active' },
-        { id: 'c2', provider: 'ollama', keyName: 'Local Ollama', status: 'active' },
+        { id: 'c2', provider: 'ollama', keyName: 'Local Ollama', status: 'active', baseUrl: 'http://127.0.0.1:11434' },
+        { id: 'c3', provider: 'openai_compatible', keyName: 'Custom API', status: 'active', baseUrl: 'https://fixture-user:fixture-value@example.invalid/v1?fixture=example' },
+        { id: 'c4', provider: 'anthropic', keyName: 'Revoked credential', status: 'revoked', baseUrl: 'https://revoked.example.invalid' },
       ],
     });
 
     const htmlDefault = renderToStaticMarkup(React.createElement(EgressConsentTab));
-    expect(htmlDefault).toContain('Air-Gapped / Local Only');
+    expect(htmlDefault).toContain('Loading cloud egress policy');
+    expect(htmlDefault).toMatch(/<button[^>]*disabled=""[^>]*>Authorize Cloud Egress/);
     expect(htmlDefault).toContain('openai');
+    expect(htmlDefault).toContain('No endpoint saved');
+    expect(htmlDefault).toContain('http://127.0.0.1:11434');
+    expect(htmlDefault).toContain('https://example.invalid');
+    expect(htmlDefault).not.toMatch(/api\.openai\.com|fixture-user|fixture-value|fixture=example|revoked\.example/);
     expect(htmlDefault).not.toMatch(/#0c1220|#070b14|#060911/i);
 
     env.localStorage.setItem(
       'kin_egress_consent_proj-sec',
       JSON.stringify({ masterEgressEnabled: true, allowPrompts: true, allowSharedMemory: true })
     );
-    const htmlEnabled = renderToStaticMarkup(React.createElement(EgressConsentTab));
-    expect(htmlEnabled).toContain('Cloud Enabled');
+    const htmlWithCachedGrant = renderToStaticMarkup(React.createElement(EgressConsentTab));
+    expect(htmlWithCachedGrant).toBe(htmlDefault);
   });
 
   it('CredentialVaultTab renders empty & populated states and exempts local keyless providers from required API key', () => {
@@ -68,14 +75,26 @@ describe('Settings Tabs, DesktopControl, ToastContainer & Theme Token Hygiene', 
           keyName: 'Local Ollama',
           baseUrl: 'http://127.0.0.1:11434',
           monthlyQuotaTokens: 5000000,
+          usedTokens: 5000000,
           scopedAgentIds: ['*'],
+          status: 'quota_exhausted',
+        },
+        {
+          id: 'cred-2',
+          provider: 'mcp',
+          keyName: 'Ungranted connector key',
+          scopedAgentIds: [],
           status: 'active',
         },
       ],
     });
     const listHtml = renderToStaticMarkup(React.createElement(CredentialVaultTab));
     expect(listHtml).toContain('Local Ollama');
-    expect(listHtml).toContain('All Agents (*)');
+    expect(listHtml).toContain('All agents and connectors (*)');
+    expect(listHtml).toContain('This month:');
+    expect(listHtml).toContain('Quota exhausted');
+    expect(listHtml).toContain('Ungranted connector key');
+    expect(listHtml).toMatch(/Grants: <strong[^>]*>None<\/strong>/);
     expect(listHtml).not.toMatch(/#0c1220|#060911|#080d1a|#070b14/i);
 
     // Verify source exemption for zero-auth local providers

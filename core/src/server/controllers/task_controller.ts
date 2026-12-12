@@ -797,7 +797,6 @@ export class TaskController extends BaseController {
           );
           const providedAuthToken = bearerToken || xIpcToken || xKinAuth || (body as any).authToken || (signoff as any)?.authToken || (signoff as any)?.sessionToken;
 
-          const validServerToken = this.ipcAuthToken;
           if (!providedAuthToken) {
             if (currentTask.status !== 'review') {
               this.taskRepo.updateTaskStatus(taskId, 'review');
@@ -809,16 +808,7 @@ export class TaskController extends BaseController {
             });
           }
 
-          let isTokenValid = false;
-          if (providedAuthToken && validServerToken) {
-            const provBuf = Buffer.from(String(providedAuthToken));
-            const validBuf = Buffer.from(String(validServerToken));
-            if (provBuf.length === validBuf.length && crypto.timingSafeEqual(provBuf, validBuf)) {
-              isTokenValid = true;
-            }
-          }
-
-          if (!isTokenValid) {
+          if (!this.server.matchesIpcToken(providedAuthToken)) {
             if (currentTask.status !== 'review') {
               this.taskRepo.updateTaskStatus(taskId, 'review');
               this.broadcastEvent('task:updated', { taskId, status: 'review' });
@@ -828,6 +818,7 @@ export class TaskController extends BaseController {
               status: 'review',
             });
           }
+          const validServerToken = providedAuthToken;
 
           let evidenceId = body.evidenceId || currentTask.evidenceBundleId;
 

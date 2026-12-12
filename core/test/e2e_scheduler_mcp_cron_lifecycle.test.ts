@@ -130,9 +130,29 @@ describe('KIN End-to-End Suite: Scheduler Dispatch, POSIX Cron, and MCP Supervis
       expect(wakeMsg.sender_id).toBe('agent-sec');
       expect(wakeMsg.content).toContain('Audit workspace configurations and file permissions');
 
-      // Verify wakeup item was recorded for the agent
-      const queueStats = (server as any).wakeupQueue.getStats();
-      expect(queueStats.totalEnqueued).toBeGreaterThan(0);
+      // Verify the recipient, trigger and pinned model are durably recorded in the run queue.
+      const runs = db.query(
+        'SELECT agent_id, channel_id, model_id FROM agent_runs WHERE trigger_message_id = ?',
+        wakeMsg.id
+      );
+      expect(runs).toEqual([{
+        agent_id: 'agent-sec',
+        channel_id: 'chan-general',
+        model_id: 'ollama/qwen2.5-coder:3b',
+      }]);
+
+      const removedAgentSchedule = scheduler.createOneShotTimer({
+        projectId: 'proj-kin',
+        channelId: 'chan-general',
+        targetAgentId: 'agent-sec',
+        prompt: 'Original target only',
+        durationSeconds: 600,
+      });
+      db.execute("DELETE FROM agent_identities WHERE id = 'agent-sec'");
+      await expect(scheduler.triggerScheduleNow(removedAgentSchedule.id)).rejects.toThrow('scheduled agent is unavailable');
+      expect(scheduler.getSchedule(removedAgentSchedule.id)?.targetAgentId).toBe('agent-sec');
+      expect(scheduler.getSchedule(removedAgentSchedule.id)?.status).toBe('failed');
+      expect(db.queryOne("SELECT id FROM messages WHERE content LIKE '%Original target only%'")).toBeUndefined();
 
       await server.stop();
     });

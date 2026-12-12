@@ -236,7 +236,7 @@ describe('Adversarial Verification: Milestone 1 (R3, R4, R5)', () => {
       expect(listData.models.some((m: any) => m.id === 'custom/adv-llama3')).toBe(true);
       const customModel = listData.models.find((m: any) => m.id === 'custom/adv-llama3');
       expect(customModel.configured).toBe(true);
-      expect(customModel.validated).toBe(true);
+      expect(customModel.validated).toBe(false);
 
       // With omitUnconfigured=1
       const listRes1 = await fetch(`http://127.0.0.1:${port}/api/models?omitUnconfigured=1`);

@@ -8,7 +8,8 @@ import * as fs from 'node:fs';
 import * as dns from 'node:dns';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import puppeteer, { Browser, Page } from 'puppeteer-core';
+import puppeteer, { Browser, Page, type ConnectionTransport } from 'puppeteer-core';
+import { closeOwnedBrowser } from './close_browser.js';
 import { getDataDirectory } from '../storage/data_directory.js';
 import {
   assertEgressAllowed,
@@ -17,6 +18,45 @@ import {
   type EgressConsentSettings,
 } from '../security/egress_policy.js';
 import { isBlockedSsrfHostOrIp } from '../security/ssrf_guard.js';
+
+async function openDebugTransport(endpoint: URL, assertAllowed: () => void): Promise<ConnectionTransport> {
+  // The WHATWG WebSocket handshake rejects redirects. Puppeteer's default
+  // Node transport follows them without a chance to recheck egress.
+  assertAllowed();
+  const socket = new WebSocket(endpoint);
+  socket.binaryType = 'arraybuffer';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener('open', () => resolve(), { once: true });
+      socket.addEventListener('error', () => reject(new Error('Remote browser WebSocket failed.')), { once: true });
+      timer = setTimeout(() => reject(new Error('Remote browser WebSocket timed out.')), 1500);
+    });
+  } catch (error) {
+    socket.close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  const transport: ConnectionTransport = {
+    send: message => {
+      try { assertAllowed(); }
+      catch (error) {
+        socket.close();
+        throw error;
+      }
+      socket.send(message);
+    },
+    close: () => socket.close(),
+  };
+  socket.addEventListener('message', event => {
+    const { data } = event;
+    if (typeof data === 'string') transport.onmessage?.(data);
+    else if (data instanceof ArrayBuffer) transport.onmessage?.(Buffer.from(data).toString('utf8'));
+  });
+  socket.addEventListener('close', () => transport.onclose?.());
+  return transport;
+}
 
 export interface BrowserSessionInfo {
   active: boolean;
@@ -327,29 +367,42 @@ export class BrowserController {
         // 1. Check if remote debugging is explicitly configured via options or env var
         const remoteUrl = options.remoteDebuggingUrl || process.env.KIN_REMOTE_DEBUG_URL;
         if (remoteUrl) {
+          let transport: ConnectionTransport | undefined;
           try {
-            assertEgressAllowed(remoteUrl, 'browser', this.egressConsentResolver);
-            const resp = await fetch(`${remoteUrl.replace(/\/$/, '')}/json/version`, {
+            const discovery = new URL(remoteUrl);
+            if (discovery.protocol !== 'http:' && discovery.protocol !== 'https:') throw new Error('Invalid CDP discovery URL.');
+            discovery.pathname = `${discovery.pathname.replace(/\/$/, '')}/json/version`;
+            assertEgressAllowed(discovery.href, 'browser', this.egressConsentResolver);
+            const resp = await fetch(discovery, {
+              redirect: 'error',
               signal: AbortSignal.timeout(500),
             });
-            if (resp.ok) {
-              this.browser = await puppeteer.connect({
-                browserURL: remoteUrl,
-                defaultViewport: null,
-              });
-              this.browser.on('disconnected', () => {
-                BrowserController.activeControllers.delete(this);
-                this.browser = null;
-                this.activePage = null;
-              });
-              BrowserController.ensureExitHook();
-              BrowserController.activeControllers.add(this);
-              const pages = await this.browser.pages();
-              this.activePage = pages.find((p) => !p.isClosed()) || (await this.browser.newPage());
-              this.attachRingBuffers(this.activePage);
-              return { browser: this.browser, page: this.activePage };
-            }
-          } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
+            if (!resp.ok) throw new Error('CDP discovery failed.');
+            const { webSocketDebuggerUrl } = await resp.json() as { webSocketDebuggerUrl?: string };
+            if (typeof webSocketDebuggerUrl !== 'string') throw new Error('Missing CDP WebSocket URL.');
+            const endpoint = new URL(webSocketDebuggerUrl);
+            if (endpoint.protocol !== 'ws:' && endpoint.protocol !== 'wss:') throw new Error('Invalid CDP WebSocket URL.');
+            transport = await openDebugTransport(endpoint, () =>
+              assertEgressAllowed(endpoint.href, 'browser', this.egressConsentResolver));
+            const browser = await puppeteer.connect({ transport, defaultViewport: null, protocolTimeout: 8000 });
+            const pages = await browser.pages();
+            const page = pages.find(candidate => !candidate.isClosed()) ?? await browser.newPage();
+            this.browser = browser;
+            this.activePage = page;
+            browser.on('disconnected', () => {
+              if (this.browser !== browser) return;
+              BrowserController.activeControllers.delete(this);
+              this.browser = null;
+              this.activePage = null;
+            });
+            BrowserController.ensureExitHook();
+            BrowserController.activeControllers.add(this);
+            this.attachRingBuffers(page);
+            return { browser, page };
+          } catch {
+            transport?.close();
+            console.debug('[KIN Browser] Remote attachment unavailable. Trying a local browser.');
+          }
         }
 
         const executablePath = this.findBrowserExecutable();
@@ -1131,7 +1184,7 @@ export class BrowserController {
    * Closes the active browser session.
    */
   public async close(): Promise<void> {
-    this.launchPromise = null;
+    await this.launchPromise?.catch(() => {});
     BrowserController.activeControllers.delete(this);
     if (this.onClose) {
       try {
@@ -1144,17 +1197,13 @@ export class BrowserController {
       return;
     }
     if (this.browser) {
-      const proc = typeof (this.browser as any).process === 'function' ? (this.browser as any).process() : null;
-      try {
-        await this.browser.close();
-      } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
-      if (proc && !proc.killed) {
-        try {
-          proc.kill('SIGKILL');
-        } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
-      }
+      const ownedBrowser = this.browser;
       this.browser = null;
       this.activePage = null;
+      try {
+        if (ownedBrowser.process()) await closeOwnedBrowser(ownedBrowser);
+        else await ownedBrowser.disconnect();
+      } catch (err) { console.debug("[browser_controller] Suppressed exception in catch block:", err); }
     }
   }
 

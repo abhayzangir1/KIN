@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
+import { credentialMonthStart, getCredentialQuota } from '../src/domain/credential_quota.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -119,6 +120,29 @@ describe('KIN Phase 0: Storage & Persistence Engine', () => {
     db.execute('DELETE FROM workspaces WHERE id = ?', 'ws-1');
     const agent = db.queryOne('SELECT * FROM agent_identities WHERE id = ?', 'agent-1');
     expect(agent).toBeUndefined();
+  });
+
+  it('migrates credential usage without reopening the current monthly budget', () => {
+    db.exec('ALTER TABLE managed_credentials DROP COLUMN usage_month_start');
+    db.execute(`INSERT INTO managed_credentials
+      (id, provider, key_alias, secret_hash, max_spend_tokens, current_spend_tokens, created_at, updated_at)
+      VALUES ('legacy-quota', 'openai', 'legacy', 'fixture', 20, 20, 1, 1)`);
+    new MigrationRunner(db).runMigrations();
+    const row = db.queryOne<{ usage_month_start: number; current_spend_tokens: number; max_spend_tokens: number }>(
+      'SELECT usage_month_start, current_spend_tokens, max_spend_tokens FROM managed_credentials WHERE id = ?', 'legacy-quota',
+    );
+    expect(row).toMatchObject({ usage_month_start: credentialMonthStart(), current_spend_tokens: 20 });
+    expect(getCredentialQuota(row!)).toEqual({ usedTokens: 20, exhausted: true });
+    const storedMonth = new Date(row!.usage_month_start);
+    const followingMonth = Date.UTC(storedMonth.getUTCFullYear(), storedMonth.getUTCMonth() + 1, 1);
+    expect(getCredentialQuota(row!, credentialMonthStart(followingMonth - 1))).toEqual({ usedTokens: 20, exhausted: true });
+    expect(getCredentialQuota(row!, credentialMonthStart(followingMonth))).toEqual({ usedTokens: 0, exhausted: false });
+
+    const previousMonth = credentialMonthStart(row!.usage_month_start - 1);
+    db.execute('UPDATE managed_credentials SET usage_month_start = ? WHERE id = ?', previousMonth, 'legacy-quota');
+    new MigrationRunner(db).runMigrations();
+    expect(db.queryOne('SELECT usage_month_start FROM managed_credentials WHERE id = ?', 'legacy-quota'))
+      .toMatchObject({ usage_month_start: previousMonth });
   });
 
   it('enforces check constraints on autonomy modes and message sender types', () => {

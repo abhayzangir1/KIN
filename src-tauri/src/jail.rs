@@ -47,12 +47,14 @@ impl FilesystemJail {
             || name.starts_with(".env.")
             || name.ends_with(".env")
             || name == "vault.key"
+            || name.starts_with("vault.key.")
             || name == "ipc_auth.token"
             || name.starts_with("kin_storage.sqlite")
             || name.ends_with(".sqlite")
             || name.ends_with(".sqlite3")
             || name.ends_with(".sqlite-wal")
             || name.ends_with(".sqlite-shm")
+            || name.ends_with(".pending_restore")
             || name == ".npmrc"
             || name == ".pypirc"
             || name == "id_rsa"
@@ -305,11 +307,14 @@ mod tests {
             ".env.local",
             "production.env",
             "vault.key",
+            "vault.key.next",
+            "vault.key.fixture.tmp",
             "ipc_auth.token",
             "kin_storage.sqlite",
             "kin_storage.sqlite-wal",
             "kin_storage.sqlite-shm",
             "app.sqlite",
+            "custom.db.pending_restore",
             ".npmrc",
             "id_rsa",
             "id_ed25519",

@@ -311,6 +311,7 @@ export interface Schedule {
   nextRunAt: number;
   lastRunAt?: number;
   lastError?: string;
+  dispatchInProgress?: boolean;
   createdAt: number;
   updatedAt: number;
 }

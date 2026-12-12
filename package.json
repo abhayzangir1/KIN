@@ -2,19 +2,19 @@
   "name": "kin-workforce",
   "version": "0.1.4",
   "private": true,
-  "description": "KIN — Beyond AI orchestration: AI coworkers collaborating alongside humans as genuine teammates in a local-first workspace",
+  "description": "KIN is a local-first workspace for AI chats, projects, and agent workflows.",
   "workspaces": [
     "core",
     "ui"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=24.12.0"
   },
   "scripts": {
     "build": "npm run build --workspaces",
     "build:binary": "node core/scripts/package_binary.js",
     "build:prod": "npm run build --workspaces && npm run build:binary",
-    "start:prod": "node core/dist/start_daemon.js",
+    "start:prod": "node scripts/check-node.cjs && node core/dist/start_daemon.js",
     "typecheck": "tsc --noEmit -p core/tsconfig.json && tsc --noEmit -p ui/tsconfig.json",
     "test": "npm run test --workspace=core && npm run test --workspace=ui",
     "test:foundation": "npm run test:foundation --workspace=core",
@@ -28,7 +28,9 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.1",
-    "puppeteer-core": "^25.12.0",
-    "typescript": "^5.8.2"
+    "puppeteer-core": "~25.13.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.4.4",
+    "vitest": "4.1.12"
   }
 }

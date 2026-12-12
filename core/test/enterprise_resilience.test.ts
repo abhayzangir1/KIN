@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { TaskRepository } from '../src/domain/task_repository.js';
@@ -6,10 +6,16 @@ import { AgentKernel } from '../src/kernel/agent_kernel.js';
 import { ContextCompiler } from '../src/context/context_compiler.js';
 import { WakeupQueue } from '../src/kernel/wakeup_queue.js';
 import { CoreServer } from '../src/server/core_server.js';
-import { ModelGateway } from '../src/execution/model_gateway.js';
+import { ModelGateway, QuotaGuard } from '../src/execution/model_gateway.js';
+import { DEFAULT_EGRESS_CONSENT } from '../src/security/egress_policy.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+
+vi.mock('node:os', async importOriginal => {
+  const real = await importOriginal<typeof os>();
+  return { ...real, freemem: vi.fn(real.freemem) };
+});
 
 describe('KIN Enterprise Resilience & Crash Recovery Suite', () => {
   let db: KinDatabase;
@@ -334,62 +340,43 @@ describe('KIN Enterprise Resilience & Crash Recovery Suite', () => {
   });
 
   it('coalesces rapid wakeup events with 100ms debounce in WakeupQueue', async () => {
-    let dispatchCount = 0;
-    let lastCoalescedCount = 0;
-
-    const queue = new WakeupQueue(100, async (event, coalesced) => {
-      dispatchCount++;
-      lastCoalescedCount = coalesced;
+    vi.useFakeTimers();
+    vi.mocked(os.freemem).mockReturnValue(1024 ** 3);
+    const dispatch = vi.fn();
+    const queue = new WakeupQueue(100, dispatch);
+    const enqueue = (id: string, source: 'message' | 'schedule' | 'manual') => queue.enqueue({
+      id, agentId: 'agent-worker', channelId: 'chan-general', timestamp: Date.now(), source,
     });
 
-    // Enqueue rapid events for the same agent, channel & source
-    queue.enqueue({
-      id: 'evt-1',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-2',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-3',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'file_change',
-      timestamp: Date.now(),
-    });
+    try {
+      expect(enqueue('evt-1', 'message').action).toBe('scheduled');
+      expect(enqueue('evt-2', 'message').action).toBe('coalesced');
+      expect(enqueue('evt-3', 'message').coalescedCount).toBe(3);
+      expect(queue.getQueueSize()).toBe(1);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(dispatch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'evt-3' }), 3);
+      expect(queue.getQueueSize()).toBe(0);
 
-    expect(queue.getQueueSize()).toBe(1);
+      enqueue('evt-4', 'schedule');
+      enqueue('evt-5', 'manual');
+      expect(queue.getQueueSize()).toBe(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(dispatch).toHaveBeenCalledTimes(3);
 
-    // Wait 250ms for debounce timer to fire
-    await new Promise((resolve) => setTimeout(resolve, 250));
-
-    expect(dispatchCount).toBe(1);
-    expect(lastCoalescedCount).toBe(3);
-    expect(queue.getQueueSize()).toBe(0);
-
-    // Verify distinct event sources do NOT overwrite each other
-    queue.enqueue({
-      id: 'evt-4',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'schedule',
-      timestamp: Date.now(),
-    });
-    queue.enqueue({
-      id: 'evt-5',
-      agentId: 'agent-worker',
-      channelId: 'chan-general',
-      source: 'manual',
-      timestamp: Date.now(),
-    });
-    expect(queue.getQueueSize()).toBe(2);
+      vi.mocked(os.freemem).mockReturnValue(0);
+      expect(enqueue('evt-6', 'schedule').action).toBe('deferred_memory');
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(dispatch).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dispatch).toHaveBeenCalledTimes(4);
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'evt-6' }), 1);
+    } finally {
+      queue.clear();
+      vi.mocked(os.freemem).mockReset();
+      vi.useRealTimers();
+    }
   });
 
   it('persists and retrieves formal agent evaluations and managed credentials', () => {
@@ -441,22 +428,29 @@ describe('KIN Enterprise Resilience & Crash Recovery Suite', () => {
 });
 
 describe('KIN Enterprise Resilience: CoreServer API & Slash Commands', () => {
-  const testDbPath = path.resolve(os.tmpdir(), 'kin_test_resilience_server.sqlite');
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  let tempDir: string | undefined;
   let server: CoreServer;
   let port: number;
 
   beforeAll(async () => {
-    if (fs.existsSync(testDbPath)) {
-      try { fs.unlinkSync(testDbPath); } catch {}
-    }
-    server = new CoreServer({ port: 0, dbPath: testDbPath });
+    tempDir = fs.mkdtempSync(path.join(tempRoot, 'kin-resilience-server-'));
+    vi.stubEnv('KIN_DATA_DIR', path.join(tempDir, 'profile'));
+    server = new CoreServer({ port: 0, dbPath: path.join(tempDir, 'state.sqlite'), defaultRepoPath: tempDir });
     port = await server.start();
   });
 
   afterAll(async () => {
-    await server.stop();
-    if (fs.existsSync(testDbPath)) {
-      try { fs.unlinkSync(testDbPath); } catch {}
+    try {
+      await server?.stop();
+    } finally {
+      vi.unstubAllEnvs();
+      if (tempDir) {
+        const cleanup = fs.realpathSync(tempDir);
+        expect(path.dirname(cleanup)).toBe(tempRoot);
+        expect(path.basename(cleanup)).toMatch(/^kin-resilience-server-/);
+        await fs.promises.rm(cleanup, { recursive: true, force: true, maxRetries: 8 });
+      }
     }
   });
 
@@ -607,10 +601,14 @@ describe('KIN Enterprise Resilience: CoreServer API & Slash Commands', () => {
     });
     expect(res.status).toBe(201);
 
-    const msgsRes = await fetch(`http://127.0.0.1:${port}/api/state`);
-    const msgsState: any = await msgsRes.json();
-    const grillReplies = msgsState.messages.filter((m: any) => m.content.includes('Architecture Grilling') || m.content.includes('Grill-Me') || m.content.includes('GRILL'));
-    expect(grillReplies.length).toBeGreaterThan(0);
+    await vi.waitFor(async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/channels/${channelId}/messages`);
+      expect(response.status).toBe(200);
+      const { messages } = await response.json() as { messages: { senderType: string; content: string }[] };
+      const questionnaire = messages.find(message => message.senderType === 'agent' && message.content.includes('Grill-Me Assessment Card'));
+      expect(questionnaire?.content).toContain('database redundancy and failover strategy');
+      expect(questionnaire?.content.match(/\*\*Q[123]: /g)).toHaveLength(3);
+    }, { timeout: 8000, interval: 100 });
   });
 
   it('POST /api/system/recovery/resume-all and /discard handle recovery lifecycle', async () => {
@@ -629,30 +627,50 @@ describe('KIN Enterprise Resilience: CoreServer API & Slash Commands', () => {
     expect(discardData.success).toBe(true);
   });
 
-  it('ModelGateway integrates OpenRouter BYOK with live invocation, 429 backoff retry, and token spend tracking', async () => {
-    let spendTokensRecorded = 0;
+  it('blocks OpenRouter by default and accounts for usage after a fixture 429 retry', async () => {
+    const key = 'synthetic-openrouter-test-key';
+    const consent = { ...DEFAULT_EGRESS_CONSENT };
+    const usage = vi.fn();
+    const transport = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected transport request in OpenRouter fixture'))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '2' } }))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+      }));
+    const backoff = vi.spyOn(QuotaGuard, 'computeExponentialJitterBackoff').mockReturnValue(5);
     const gateway = new ModelGateway({
-      apiKeyResolver: (provider) => {
-        if (provider === 'openrouter') return process.env.OPENROUTER_API_KEY || 'sk-or-placeholder';
-        return undefined;
-      },
-      onUsage: (provider, tokens) => {
-        spendTokensRecorded += tokens.totalTokens;
-      },
+      openrouterApiKey: key,
+      egressConsentResolver: () => consent,
+      onUsage: usage,
     });
+    const model = 'fixture/synthetic-model';
+    const prompts = [{ role: 'user' as const, content: 'Say OK' }];
+    const request = { modelId: `openrouter/${model}`, messages: prompts, maxTokens: 50 };
 
-    const res = await gateway.invoke({
-      modelId: 'openrouter/qwen/qwen3.8-27b:free',
-      messages: [{ role: 'user', content: 'Say OK' }],
-      maxTokens: 50,
-    });
+    try {
+      expect(await gateway.invoke(request)).toMatchObject({ isError: true, content: expect.stringContaining('EGRESS_BLOCKED') });
+      expect(transport).not.toHaveBeenCalled();
+      expect(usage).not.toHaveBeenCalled();
 
-    expect(res.provider).toBe('openrouter');
-    if (!res.isError) {
-      expect(res.content.length).toBeGreaterThan(0);
-      expect(spendTokensRecorded).toBeGreaterThan(0);
+      consent.masterEgressEnabled = true;
+      consent.allowPrompts = true;
+      const tokens = { promptTokens: 10, completionTokens: 3, totalTokens: 13 };
+      expect(await gateway.invoke(request)).toMatchObject({ provider: 'openrouter', content: 'OK', tokensUsed: tokens });
+      expect(transport).toHaveBeenCalledTimes(2);
+      for (const [url, options] of transport.mock.calls) {
+        expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+        expect(options?.method).toBe('POST');
+        expect(new Headers(options?.headers).get('authorization')).toBe(`Bearer ${key}`);
+        expect(JSON.parse(String(options?.body))).toMatchObject({ model, messages: prompts, max_tokens: 50 });
+      }
+      expect(backoff).toHaveBeenCalledExactlyOnceWith(0, 2, 1500, 60000);
+      expect(usage).toHaveBeenCalledExactlyOnceWith('openrouter', tokens, expect.stringMatching(/^[a-f0-9]{64}$/));
+    } finally {
+      transport.mockRestore();
+      backoff.mockRestore();
     }
-  }, 25000);
+  });
 
   it('/btw concurrency fast-path answers non-blocking side-query with HTTP 201 without queuing behind agent loops', async () => {
     const stateRes = await fetch(`http://127.0.0.1:${port}/api/state`);

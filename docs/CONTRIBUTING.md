@@ -13,7 +13,9 @@ KIN is an open-source, local-first workspace for AI chats and agent workflows. I
 
 ### Requirements
 
-- Node.js >=22.5.0 (required for built-in `node:sqlite`)
+- Node.js 24.12 or later.
+- Git 2.38 or newer for worktree integration and its tests.
+- Chromium or Chrome for the browser suite. Set `KIN_BROWSER_PATH` if it is installed outside the default locations. Build the UI before running browser tests.
 - npm
 - Rust and Cargo only when building the Tauri shell
 - Ollama only when testing local inference
@@ -68,10 +70,17 @@ Before filing, search existing issues. Include:
 ## Useful commands
 
 ~~~sh
+npm audit
 npm run typecheck
 npm run build
+npm run build:binary
 npm test
+npm run test:e2e
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 cargo test --manifest-path src-tauri/Cargo.toml
+node scripts/verify-sidecar.mjs
 ~~~
 
-`npm test` executes both `@kin/core` (94 files, 1,355 tests) and `@kin/ui` (5 files, 32 tests), and `cargo test` executes the 60 Rust tests in `src-tauri/`. Report test results from the exact checkout and environment used. A successful type check or unit test suite does not by itself establish a provider call, desktop interaction, recovery flow, or packaged installation.
+Build the UI and sidecar before running the suites that consume those artifacts. `npm test` runs the core and UI suites. The explicit end-to-end suite requires Chromium. Report results from the checkout and environment used, together with the runtime evidence for provider calls, desktop interactions, recovery flows, and packaged installation.
+
+Use `npm run package:desktop` to build installers or `npm run tauri -- build --no-bundle` to build an executable with the embedded workbench. The Tauri CLI enables its production protocol during these builds. For desktop acceptance, stop the Vite development server and check that the packaged window renders and hydrates data from the selected loopback port.

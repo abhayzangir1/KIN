@@ -25,6 +25,9 @@ export function sanitizeMarkdownUrl(
   const trimmed = url.trim();
   if (!trimmed) return null;
 
+  // Rendering a Markdown image must not initiate a network request.
+  if (options?.allowDataImage) return SAFE_DATA_IMAGE_RE.test(trimmed) ? trimmed : null;
+
   // Strip ASCII control characters / whitespace when checking protocol
   const normalized = trimmed.replace(/[\u0000-\u001F\u007F\s]+/g, '');
   if (!normalized) return null;
@@ -38,13 +41,7 @@ export function sanitizeMarkdownUrl(
     return null;
   }
 
-  // Safe data:image/*;base64,... for <img> tags only (blocks data:text/html, data:image/svg+xml)
-  if (/^data:/i.test(normalized)) {
-    if (options?.allowDataImage && SAFE_DATA_IMAGE_RE.test(trimmed)) {
-      return trimmed;
-    }
-    return null;
-  }
+  if (/^data:/i.test(normalized)) return null;
 
   // Allow safe relative paths and fragments
   if (
@@ -68,7 +65,7 @@ export function sanitizeMarkdownUrl(
   if (scheme === 'http' || scheme === 'https') {
     return trimmed;
   }
-  if (!options?.allowDataImage && scheme === 'mailto') {
+  if (scheme === 'mailto') {
     return trimmed;
   }
 
@@ -143,7 +140,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content }) => 
               key={idx}
               className="inline-block px-1.5 py-0.5 rounded bg-kin-card border border-kin-border text-[11px] text-kin-muted font-mono"
             >
-              [blocked unsafe image: {imgMatch[1] || 'image'}]
+              [image requires embedded raster data: {imgMatch[1] || 'image'}]
             </span>
           );
         }

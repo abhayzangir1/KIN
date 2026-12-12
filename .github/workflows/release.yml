@@ -12,32 +12,110 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  validate-release:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.validate.outputs.commit }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check release signing prerequisites
+        shell: bash
+        env:
+          WINDOWS_CERTIFICATE_PRESENT: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+          WINDOWS_CERTIFICATE_PASSWORD_PRESENT: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          APPLE_CERTIFICATE_PRESENT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          APPLE_CERTIFICATE_PASSWORD_PRESENT: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          APPLE_SIGNING_IDENTITY_PRESENT: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          APPLE_ID_PRESENT: ${{ secrets.APPLE_ID != '' }}
+          APPLE_PASSWORD_PRESENT: ${{ secrets.APPLE_PASSWORD != '' }}
+          APPLE_TEAM_ID_PRESENT: ${{ secrets.APPLE_TEAM_ID != '' }}
+          KIN_RELEASE_SIGNING_KEY_PRESENT: ${{ secrets.KIN_RELEASE_SIGNING_KEY != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for secret in WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID KIN_RELEASE_SIGNING_KEY; do
+            present="${secret}_PRESENT"
+            if [[ "${!present}" != true ]]; then
+              printf 'Missing required GitHub Actions secret: %s\n' "$secret" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.12.0'
+      - name: Audit npm lockfile
+        run: npm audit --registry https://registry.npmjs.org
+      - name: Check the pinned release public key
+        run: node scripts/release-signing.mjs --check-key
+      - name: Check the pinned platform publishers
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/release-assets.sh
+          read_macos_release_team_id scripts/release-macos-team-id >/dev/null
+          pin="$(cat scripts/release-windows-publisher.sha256)"
+          [[ "$pin" =~ ^[0-9A-F]{64}$ ]]
+      - name: Validate tag and draft ownership
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | wc -l)" -eq 1
+          node -e 'const tag = process.env.RELEASE_TAG.slice(1); for (const p of ["./package.json","./core/package.json","./ui/package.json","./src-tauri/tauri.conf.json"]) if (require(p).version !== tag) throw Error(`Release version mismatch in ${p}`);'
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -e --arg version "${RELEASE_TAG#v}" 'any(.packages[]; .name == "kin-desktop" and .version == $version)' >/dev/null
+          commit="$(git rev-parse HEAD)"
+          RELEASE_COMMIT="$commit" node scripts/assemble-release-draft.mjs --check
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build-release:
+    needs: validate-release
     name: Build & Verify Native App (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
+    env:
+      KIN_HEADLESS: 'true'
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest, ubuntu-latest]
         include:
+          - platform: windows-latest
+            artifact: windows-x64
+            bundles: nsis,msi
+          - platform: macos-15
+            artifact: macos-arm64
+            bundles: dmg
+          - platform: ubuntu-latest
+            artifact: linux-x64
+            bundles: appimage,deb
           - platform: ubuntu-24.04-arm
-            tauri_args: ''
+            artifact: linux-arm64
+            bundles: appimage,deb
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-release.outputs.commit }}
+          persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "24.12.0"
           cache: 'npm'
 
       - name: Setup Rust toolchain
@@ -52,13 +130,41 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev patchelf xdg-utils libfuse2t64 || sudo apt-get install -y libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev patchelf xdg-utils
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+          sudo apt-get install -y dbus-x11 xauth xdotool xvfb
 
       - name: Clean Install npm dependencies
         run: npm ci
 
+      - name: Test Linux release installer
+        if: runner.os == 'Linux'
+        run: bash scripts/test-linux-installer.sh
+
+      - name: Test macOS release installer
+        if: runner.os == 'macOS'
+        run: bash scripts/test-mac-installer.sh
+
+      - name: Test Windows release installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/test-windows-installer.ps1
+
+      - name: Install Chromium for ARM64 browser tests
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          sudo snap install chromium
+          echo 'KIN_BROWSER_PATH=/snap/bin/chromium' >> "$GITHUB_ENV"
+          echo "KIN_BROWSER_FIXTURE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Gate 1 — TypeScript Typecheck
         run: npm run typecheck
+
+      - name: Gate 1 — Core Unused Locals
+        run: npx --no-install tsc --noEmit --noUnusedLocals -p core/tsconfig.json
+
+      - name: Gate 1 — UI Unused Locals
+        run: npx --no-install tsc --noEmit --noUnusedLocals -p ui/tsconfig.json
 
       - name: Gate 2 — Build Core and UI Workspaces
         run: npm run build
@@ -69,137 +175,221 @@ jobs:
       - name: Gate 4 — Core & UI Vitest Test Suites
         run: npm test
 
+      - name: Run explicit end-to-end gate
+        run: npm run test:e2e
+
+      - name: Gate 5 — Tauri Cargo Check
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
       - name: Gate 5 — Tauri Cargo Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Gate 6 — Standalone Binary Boot & API Health Check
+      - name: Gate 5 — Optimized GLib String Iterator
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test glib_string_iterator
+
+      - name: Gate 6 — Isolated Standalone Sidecar Smoke
+        run: node scripts/verify-sidecar.mjs
+
+      - name: Configure Windows code signing
+        if: runner.os == 'Windows'
+        id: windows-signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./scripts/lib/windows-release-publisher.ps1
+          if (-not $env:WINDOWS_CERTIFICATE -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) { throw 'Windows release signing credentials are required.' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signTool = Get-ChildItem -LiteralPath $sdk -Directory | Where-Object { $_.Name -match '^10\.\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $signTool) { throw 'Windows SDK SignTool is required.' }
+          $pfx = Join-Path $env:RUNNER_TEMP ('kin-' + [guid]::NewGuid() + '.pfx')
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password | Where-Object { $_.HasPrivateKey })
+            if ($certificates.Count -ne 1) { throw 'Expected exactly one signing certificate with a private key.' }
+            $pin = Read-KinWindowsPublisherPin './scripts/release-windows-publisher.sha256'
+            if ((Get-KinReleaseCertificateSha256 $certificates[0]) -cne $pin) { throw 'Windows signing certificate does not match the pinned KIN publisher.' }
+            $thumbprint = $certificates[0].Thumbprint
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+          $config = 'src-tauri/tauri.release.generated.json'
+          @{ bundle = @{ windows = @{
+            certificateThumbprint = $thumbprint; digestAlgorithm = 'sha256'
+            timestampUrl = 'http://timestamp.digicert.com'; tsp = $true
+          } } } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $config
+          "WIN_SIGN_THUMBPRINT=$thumbprint", "TAURI_WINDOWS_SIGNTOOL_PATH=$signTool" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "config_arg=--config $config" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+      - name: Require macOS signing and notarization credentials
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            test -n "${!key}" || { echo "Missing required macOS release secret: $key" >&2; exit 1; }
+          done
+          [[ "$APPLE_SIGNING_IDENTITY" == 'Developer ID Application:'* ]]
+          source scripts/lib/release-assets.sh
+          [[ "$APPLE_TEAM_ID" == "$(read_macos_release_team_id scripts/release-macos-team-id)" ]]
+
+      - name: Build Tauri Desktop Packages
+        id: bundle
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        with:
+          includeUpdaterJson: false
+          args: --bundles ${{ matrix.bundles }} ${{ steps.windows-signing.outputs.config_arg }}
+
+      - name: Stage the requested platform bundles
+        env:
+          KIN_BUNDLE_PATHS: ${{ steps.bundle.outputs.artifactPaths }}
+          KIN_RELEASE_PLATFORM: ${{ matrix.artifact }}
+        shell: bash
+        run: node scripts/verify-release-assets.mjs --stage "$RELEASE_TAG" release-stage "$KIN_RELEASE_PLATFORM"
+
+      - name: Verify Windows signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($asset in Get-ChildItem -LiteralPath release-stage -File) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $asset.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:WIN_SIGN_THUMBPRINT -or -not $signature.TimeStamperCertificate) {
+              throw "Installer failed signature, signer, or timestamp verification: $($asset.Name)"
+            }
+            & $env:TAURI_WINDOWS_SIGNTOOL_PATH verify /pa $asset.FullName
+            if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed: $($asset.Name)" }
+          }
+
+      - name: Verify macOS notarization and app signature
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(release-stage/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          hdiutil verify "${dmgs[0]}"
+          mount_dir="$(mktemp -d)"
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rmdir "$mount_dir"' EXIT
+          hdiutil attach "${dmgs[0]}" -mountpoint "$mount_dir" -readonly -nobrowse
+          apps=("$mount_dir"/*.app)
+          test "${#apps[@]}" -eq 1
+          source scripts/lib/release-assets.sh
+          team="$(read_macos_release_team_id scripts/release-macos-team-id)"
+          [[ "$team" == "$APPLE_TEAM_ID" ]]
+          requirement="$(macos_release_requirement "$team")"
+          codesign --verify --deep --strict --verbose=2 -R "$requirement" "${apps[0]}"
+          xcrun stapler validate "${apps[0]}"
+          spctl --assess --type execute --verbose=2 "${apps[0]}"
+
+      - name: Verify Linux package architecture
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          echo "Resolving packaged binary path..."
-          if [ -f "./src-tauri/binaries/kin-core.exe" ]; then
-            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core.exe"
-          elif [ -f "./src-tauri/binaries/kin-core" ]; then
-            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core"
-          elif [ -f "./core/binaries/kin-core.exe" ]; then
-            BINARY_PATH="$(pwd)/core/binaries/kin-core.exe"
-          elif [ -f "./core/binaries/kin-core" ]; then
-            BINARY_PATH="$(pwd)/core/binaries/kin-core"
-          else
-            echo "ERROR: Standalone sidecar binary not found!"
-            exit 1
+          deb_arch=amd64
+          elf_arch='Advanced Micro Devices X86-64'
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            deb_arch=arm64
+            elf_arch=AArch64
           fi
-          chmod +x "$BINARY_PATH" || true
+          test "$(dpkg-deb --field release-stage/*.deb Architecture)" = "$deb_arch"
+          LC_ALL=C readelf -h release-stage/*.AppImage | grep -E "Machine:[[:space:]]+$elf_arch$"
 
-          TEST_DATA_DIR="$(mktemp -d)"
-          NATIVE_DATA_DIR="$TEST_DATA_DIR"
-          case "$(uname -s)" in
-            MINGW*|MSYS*|CYGWIN*)
-              NATIVE_DATA_DIR="$(cygpath -m "$TEST_DATA_DIR")"
-              ;;
-          esac
+      - name: Verify GUI startup from the packaged Linux desktop
+        if: runner.os == 'Linux'
+        run: xvfb-run -a dbus-run-session -- node scripts/verify-linux-packages.mjs release-stage
 
-          DAEMON_PID=""
-          cleanup() {
-            if [ -n "$DAEMON_PID" ]; then
-              kill -9 "$DAEMON_PID" 2>/dev/null || true
-            fi
-            pkill -9 -f kin-core 2>/dev/null || true
-            taskkill //F //IM kin-core.exe 2>/dev/null || true
-            rm -rf "$TEST_DATA_DIR" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-
-          echo "Launching packaged daemon in isolated temp dir ($NATIVE_DATA_DIR): $BINARY_PATH"
-          (
-            cd "$TEST_DATA_DIR"
-            KIN_DB_PATH=":memory:" KIN_DATA_DIR="$NATIVE_DATA_DIR" KIN_PORT=54399 "$BINARY_PATH"
-          ) &
-          DAEMON_PID=$!
-
-          echo "Querying daemon health endpoint..."
-          curl -sS --fail --retry 30 --retry-delay 1 --retry-connrefused --retry-max-time 60 http://127.0.0.1:54399/api/health
-
-          echo "Verifying embedded SEA UI root endpoint and security headers..."
-          ROOT_HEADERS="$TEST_DATA_DIR/root_headers.txt"
-          ROOT_BODY="$TEST_DATA_DIR/root_body.html"
-          ROOT_STATUS="$(curl -sS -o "$ROOT_BODY" -D "$ROOT_HEADERS" -w "%{http_code}" http://127.0.0.1:54399/)"
-          if [ "$ROOT_STATUS" != "200" ]; then
-            echo "ERROR: Expected HTTP 200 from /, got $ROOT_STATUS"
-            exit 1
-          fi
-          if ! grep -qi "^X-Content-Type-Options:[[:space:]]*nosniff" "$ROOT_HEADERS"; then
-            echo "ERROR: Missing X-Content-Type-Options: nosniff header on /"
-            cat "$ROOT_HEADERS"
-            exit 1
-          fi
-          echo "Daemon verified operational (HEALTH=200, ROOT=200, nosniff present)."
-
-      - name: Build Tauri Desktop Package & Publish Release Assets
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Save verified platform bundles
+        uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ github.event.inputs.tag || github.ref_name }}
-          releaseName: 'KIN ${{ github.event.inputs.tag || github.ref_name }}'
-          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          args: ${{ matrix.tauri_args }}
-          releaseBody: |
-            ## KIN — Local-First Autonomous AI Workforce Platform (${{ github.event.inputs.tag || github.ref_name }})
-            
-            ### Verified Quality Gates:
-            - **TypeScript Typecheck**: 0 diagnostic errors across `@kin/core` and `@kin/ui`.
-            - **Test Suites**: All Vitest core/UI tests and native Cargo supervisor tests passed.
-            - **Single Executable Application (SEA)**: Node 22 native SQLite + QuickJS-WASM daemon embedded with zero external runtime dependencies.
-            - **Process Supervision**: Native process lifecycle management with automatic cleanup guarantees.
-            
-            ### Downloads & Installers:
-            - **Windows**: `KIN_<version>_x64-setup.exe` (NSIS) or `KIN_<version>_x64.msi` (WiX)
-            - **macOS**: `KIN_<version>_aarch64.dmg` (Apple Silicon)
-            - **Linux**: `KIN_<version>_amd64.AppImage` or `kin_<version>_amd64.deb`
-            
-            *Cryptographic SHA-256 checksums are attached below in `SHA256SUMS.txt`.*
-          releaseDraft: false
-          prerelease: false
+          name: kin-release-${{ matrix.artifact }}
+          path: release-stage/
+          if-no-files-found: error
+          overwrite: true
 
-  generate-checksums:
-    name: Generate & Attach SHA-256 Checksums
+  create-draft:
+    name: Assemble and verify release draft
     runs-on: ubuntu-latest
-    needs: [build-release]
+    needs: [validate-release, build-release]
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_COMMIT: ${{ needs.validate-release.outputs.commit }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-release.outputs.commit }}
 
-      - name: Download all release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.12.0"
+
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kin-release-*
+          path: platform-assets
+
+      - name: Assemble expected assets and generate checksums
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir release-assets
-          gh release download ${{ github.event.inputs.tag || github.ref_name }} --dir release-assets
+          for platform in windows-x64 macos-arm64 linux-x64 linux-arm64; do
+            for asset in "platform-assets/kin-release-$platform/"*; do
+              test -f "$asset"
+              filename="${asset##*/}"
+              test ! -e "release-assets/$filename"
+              cp -- "$asset" "release-assets/$filename"
+            done
+          done
+          node scripts/verify-release-assets.mjs release-assets "$RELEASE_TAG" SHA256SUMS.txt
+          (cd release-assets && sha256sum --check --strict ../SHA256SUMS.txt)
+          {
+            echo "### Release Asset SHA-256 Checksums"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compute SHA-256 checksums
-        run: |
-          cd release-assets
-          rm -f SHA256SUMS.txt
-          sha256sum * > ../SHA256SUMS.txt
-          cat ../SHA256SUMS.txt
-          echo "### Release Asset SHA-256 Checksums" >> $GITHUB_STEP_SUMMARY
-          echo '```text' >> $GITHUB_STEP_SUMMARY
-          cat ../SHA256SUMS.txt >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload SHA256SUMS.txt to Release
-        if: github.event_name != 'workflow_dispatch'
+      - name: Sign the verified checksum manifest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload ${{ github.ref_name }} SHA256SUMS.txt --clobber
+          KIN_RELEASE_SIGNING_KEY: ${{ secrets.KIN_RELEASE_SIGNING_KEY }}
+          GH_TOKEN: ''
+        run: node scripts/release-signing.mjs SHA256SUMS.txt
 
-      - name: Upload SHA256SUMS.txt to Manual Release
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create draft and verify the uploaded bytes
+        shell: bash
         run: |
-          gh release upload ${{ github.event.inputs.tag || github.ref_name }} SHA256SUMS.txt --clobber
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"
+          node scripts/assemble-release-draft.mjs release-assets SHA256SUMS.txt
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"

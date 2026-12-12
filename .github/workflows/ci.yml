@@ -2,15 +2,34 @@ name: KIN CI / CD Quality Gates
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'codex/release-candidate/**']
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      package_candidate:
+        description: Build unsigned native packages for acceptance testing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/codex/release-candidate/') }}
 
 jobs:
+  npm-advisories:
+    name: Audit npm lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.12.0'
+      - run: npm audit --registry https://registry.npmjs.org
+
   quality-gate:
     name: Build & Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -19,16 +38,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-15]
+        include: ${{ (inputs.package_candidate || startsWith(github.ref, 'refs/heads/codex/release-candidate/')) && fromJSON('[{"os":"ubuntu-24.04-arm"}]') || fromJSON('[]') }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "24.12.0"
           cache: 'npm'
 
       - name: Setup Rust toolchain
@@ -43,13 +63,44 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev patchelf xdg-utils libfuse2t64 || sudo apt-get install -y libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev patchelf xdg-utils
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+
+      - name: Install Linux package verification tools
+        if: runner.os == 'Linux' && (inputs.package_candidate || startsWith(github.ref, 'refs/heads/codex/release-candidate/'))
+        run: sudo apt-get install -y dbus-x11 xauth xdotool xvfb
 
       - name: Clean Install npm dependencies
         run: npm ci
 
+      - name: Install Chromium for ARM64 browser tests
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          sudo snap install chromium
+          echo 'KIN_BROWSER_PATH=/snap/bin/chromium' >> "$GITHUB_ENV"
+          echo "KIN_BROWSER_FIXTURE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Test Linux release installer
+        if: runner.os == 'Linux'
+        run: bash scripts/test-linux-installer.sh
+
+      - name: Test macOS release installer with mocked platform tools
+        if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'X64')
+        run: bash scripts/test-mac-installer.sh
+
+      - name: Test Windows release installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/test-windows-installer.ps1
+
       - name: Gate 1 — TypeScript Typecheck
         run: npm run typecheck
+
+      - name: Gate 1 — Core Unused Locals
+        run: npx --no-install tsc --noEmit --noUnusedLocals -p core/tsconfig.json
+
+      - name: Gate 1 — UI Unused Locals
+        run: npx --no-install tsc --noEmit --noUnusedLocals -p ui/tsconfig.json
 
       - name: Gate 2 — Build Core and UI Workspaces
         run: npm run build
@@ -60,70 +111,74 @@ jobs:
       - name: Gate 4 — Run Core & UI Vitest Test Suites
         run: npm test
 
-      - name: Gate 5 — Tauri Cargo Check & Test
-        run: |
-          cargo check --manifest-path src-tauri/Cargo.toml
-          cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run explicit end-to-end gate
+        run: npm run test:e2e
 
-      - name: Gate 6 — Verify Standalone Binary Boot & API Health Check
+      - name: Gate 5 — Tauri Cargo Check
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: Gate 5 — Tauri Cargo Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Gate 5 — Optimized GLib String Iterator
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test glib_string_iterator
+
+      - name: Gate 6 — Isolated Standalone Sidecar Smoke
+        run: node scripts/verify-sidecar.mjs
+
+      - name: Select native candidate package formats
+        if: inputs.package_candidate || startsWith(github.ref, 'refs/heads/codex/release-candidate/')
+        id: candidate
         shell: bash
         run: |
-          set -euo pipefail
-          echo "Determining packaged binary path..."
-          if [ -f "./src-tauri/binaries/kin-core.exe" ]; then
-            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core.exe"
-          elif [ -f "./src-tauri/binaries/kin-core" ]; then
-            BINARY_PATH="$(pwd)/src-tauri/binaries/kin-core"
-          elif [ -f "./core/binaries/kin-core.exe" ]; then
-            BINARY_PATH="$(pwd)/core/binaries/kin-core.exe"
-          elif [ -f "./core/binaries/kin-core" ]; then
-            BINARY_PATH="$(pwd)/core/binaries/kin-core"
-          else
-            echo "ERROR: Standalone sidecar binary not found!"
-            exit 1
-          fi
-          chmod +x "$BINARY_PATH" || true
-
-          TEST_DATA_DIR="$(mktemp -d)"
-          NATIVE_DATA_DIR="$TEST_DATA_DIR"
-          case "$(uname -s)" in
-            MINGW*|MSYS*|CYGWIN*)
-              NATIVE_DATA_DIR="$(cygpath -m "$TEST_DATA_DIR")"
-              ;;
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Windows/X64) platform=windows-x64; bundles=nsis,msi ;;
+            macOS/ARM64) platform=macos-arm64; bundles=dmg ;;
+            Linux/X64) platform=linux-x64; bundles=appimage,deb ;;
+            Linux/ARM64) platform=linux-arm64; bundles=appimage,deb ;;
+            *) echo "Unexpected candidate platform: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
           esac
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
+          echo "bundles=$bundles" >> "$GITHUB_OUTPUT"
 
-          DAEMON_PID=""
-          cleanup() {
-            if [ -n "$DAEMON_PID" ]; then
-              kill -9 "$DAEMON_PID" 2>/dev/null || true
-            fi
-            pkill -9 -f kin-core 2>/dev/null || true
-            taskkill //F //IM kin-core.exe 2>/dev/null || true
-            rm -rf "$TEST_DATA_DIR" 2>/dev/null || true
-          }
-          trap cleanup EXIT
+      - name: Build unsigned native candidate packages
+        if: steps.candidate.outputs.platform != ''
+        id: bundle
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        with:
+          includeUpdaterJson: false
+          args: --no-sign --bundles ${{ steps.candidate.outputs.bundles }}
 
-          echo "Launching packaged daemon in isolated temp dir ($NATIVE_DATA_DIR): $BINARY_PATH"
+      - name: Stage and hash the candidate packages
+        if: steps.candidate.outputs.platform != ''
+        shell: bash
+        env:
+          KIN_BUNDLE_PATHS: ${{ steps.bundle.outputs.artifactPaths }}
+          KIN_RELEASE_PLATFORM: ${{ steps.candidate.outputs.platform }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p 'require("./package.json").version')"
+          node scripts/verify-release-assets.mjs --stage "$tag" candidate-packages "$KIN_RELEASE_PLATFORM"
           (
-            cd "$TEST_DATA_DIR"
-            KIN_DB_PATH=":memory:" KIN_DATA_DIR="$NATIVE_DATA_DIR" KIN_PORT=54399 "$BINARY_PATH"
-          ) &
-          DAEMON_PID=$!
+            cd candidate-packages
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              shasum -a 256 -- *
+            else
+              sha256sum -- *
+            fi
+          ) > candidate-checksums.txt
+          mv candidate-checksums.txt candidate-packages/SHA256SUMS.txt
+          printf '%s\n' "$GITHUB_SHA" > candidate-packages/COMMIT.txt
 
-          echo "Querying daemon health endpoint..."
-          curl -sS --fail --retry 30 --retry-delay 1 --retry-connrefused --retry-max-time 60 http://127.0.0.1:54399/api/health
+      - name: Verify GUI startup from the packaged Linux desktop
+        if: runner.os == 'Linux' && steps.candidate.outputs.platform != ''
+        run: xvfb-run -a dbus-run-session -- node scripts/verify-linux-packages.mjs candidate-packages
 
-          echo "Verifying embedded SEA UI root endpoint and security headers..."
-          ROOT_HEADERS="$TEST_DATA_DIR/root_headers.txt"
-          ROOT_BODY="$TEST_DATA_DIR/root_body.html"
-          ROOT_STATUS="$(curl -sS -o "$ROOT_BODY" -D "$ROOT_HEADERS" -w "%{http_code}" http://127.0.0.1:54399/)"
-          if [ "$ROOT_STATUS" != "200" ]; then
-            echo "ERROR: Expected HTTP 200 from /, got $ROOT_STATUS"
-            exit 1
-          fi
-          if ! grep -qi "^X-Content-Type-Options:[[:space:]]*nosniff" "$ROOT_HEADERS"; then
-            echo "ERROR: Missing X-Content-Type-Options: nosniff header on /"
-            cat "$ROOT_HEADERS"
-            exit 1
-          fi
-          echo "Daemon verified operational (HEALTH=200, ROOT=200, nosniff present)."
+      - name: Save unsigned native candidate packages
+        if: steps.candidate.outputs.platform != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: kin-unsigned-candidate-${{ steps.candidate.outputs.platform }}
+          path: candidate-packages/
+          if-no-files-found: error

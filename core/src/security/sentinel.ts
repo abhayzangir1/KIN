@@ -7,6 +7,7 @@
 import { AutonomyMode, RiskLevel } from '../domain/types.js';
 import { PolicyEngine, ActionEvaluationRequest, PolicyEvaluationResult } from '../policy/policy_engine.js';
 import { SecretBroker } from './secret_broker.js';
+import type { KinDatabase } from '../storage/db.js';
 import * as crypto from 'node:crypto';
 
 function canonicalJson(obj: any): string {
@@ -57,8 +58,9 @@ export class Sentinel {
     this.secretBroker = SecretBroker.getInstance();
   }
 
-  public markRunTainted(runId: string, source: string): void {
+  public markRunTainted(runId: string, source: string, db?: KinDatabase): void {
     if (!runId) return;
+    db?.execute('UPDATE agent_runs SET external_content_requires_approval = 1 WHERE id = ? AND external_content_requires_approval = 0', runId);
     let sources = this.taintedRuns.get(runId);
     if (!sources) {
       sources = new Set<string>();
@@ -767,7 +769,7 @@ export class Sentinel {
   /**
    * Authoritative gateway evaluation before tool execution.
    */
-  public evaluate(request: SentinelCheckRequest): SentinelDecision {
+  public evaluate(request: SentinelCheckRequest, db?: KinDatabase): SentinelDecision {
     // 1. Fail-closed capability verification
     if (!request.agentCapabilities || request.agentCapabilities.length === 0) {
       return {
@@ -828,18 +830,29 @@ export class Sentinel {
 
     // 3b. Taint-tracking escalation: external web/MCP reads taint the run (and child subagent runs);
     // subsequent shell, external message, or config writes require explicit approval.
-    const effectiveTaintedRunId = this.isRunTainted(request.runId)
-      ? request.runId
-      : (this.isRunTainted(request.parentRunId) ? request.parentRunId : undefined);
-    if (effectiveTaintedRunId && this.isTaintEscalationSink(request.toolName, request.params)) {
-      const sources = this.getTaintSources(effectiveTaintedRunId);
-      return {
-        allowed: true,
-        requiresApproval: true,
-        reason: `TAINT ESCALATION: Run '${effectiveTaintedRunId}' ingested untrusted external content (${sources.join(', ')}); '${request.toolName}' requires explicit operator approval.`,
-        isDestructive: false,
-        sanitizedParams: request.params,
-      };
+    if (this.isTaintEscalationSink(request.toolName, request.params)) {
+      const memoryRunId = [request.runId, request.parentRunId].find(id => this.isRunTainted(id));
+      // Walk the stored lineage so a resumed run cannot lose its parent's security context.
+      const storedRun = !memoryRunId && (request.runId || request.parentRunId) && db?.queryOne<{ id: string }>(`
+        WITH RECURSIVE lineage(id, parent_run_id, external_content_requires_approval) AS (
+          SELECT id, parent_run_id, external_content_requires_approval FROM agent_runs WHERE id IN (?, ?)
+          UNION
+          SELECT r.id, r.parent_run_id, r.external_content_requires_approval
+          FROM agent_runs r JOIN lineage l ON r.id = l.parent_run_id
+        )
+        SELECT id FROM lineage WHERE external_content_requires_approval = 1 LIMIT 1
+      `, request.runId ?? null, request.parentRunId ?? null);
+      const taintedRunId = memoryRunId || (storedRun ? storedRun.id : undefined);
+      if (taintedRunId) {
+        const sources = this.getTaintSources(taintedRunId);
+        return {
+          allowed: true,
+          requiresApproval: true,
+          reason: `TAINT ESCALATION: External content associated with run '${taintedRunId}'${sources.length ? ` (${sources.join(', ')})` : ''} requires explicit operator approval for '${request.toolName}'.`,
+          isDestructive: false,
+          sanitizedParams: request.params,
+        };
+      }
     }
 
     // Authoritative Risk Assessment: Upgrade effective risk level if dangerous action detected

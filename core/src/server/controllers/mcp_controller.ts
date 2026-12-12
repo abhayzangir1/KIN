@@ -1,8 +1,10 @@
 import * as http from 'node:http';
 import * as fs from 'node:fs';
-import { McpClientManager } from '../../execution/mcp_client.js';
+import { McpClientManager, type McpServerConfig } from '../../execution/mcp_client.js';
 import { assertEgressAllowed, EgressBlockedError } from '../../security/egress_policy.js';
 import { BaseController } from './base_controller.js';
+import { OAuthHandler } from '../../api/oauth_handler.js';
+import type { McpOAuthBinding } from '../../security/mcp_oauth_credential.js';
 
 export class McpController extends BaseController {
   public async handle(
@@ -218,17 +220,19 @@ export class McpController extends BaseController {
       // 35h. POST /api/mcp/connectors/test — Tests connection and tools discovery for a connector
       if (req.method === 'POST' && (pathname === '/api/mcp/connectors/test' || pathname === '/api/mcp/test')) {
         const body = await this.parseJsonBody<{
-          config: any;
+          config?: McpServerConfig;
+          connector?: { scope: 'global' | 'project'; name: string };
           timeoutMs?: number;
           projectRoot?: string;
           projectId?: string;
-        }>(req).catch(() => ({} as any));
-        if (!body.config || (!body.config.command && !body.config.url)) {
-          return this.sendJson(res, 400, { error: 'config with valid command or url is required' });
+        }>(req).catch(() => undefined);
+        if (!body || Boolean(body.config) === Boolean(body.connector)) {
+          return this.sendJson(res, 400, { error: 'Send either a draft config or a saved connector reference.' });
         }
         let customRoot = body.projectRoot;
         if (!customRoot && body.projectId) {
           customRoot = this.workspaceRepo.getProject(body.projectId)?.repoPath;
+          if (!customRoot) return this.sendJson(res, 404, { error: 'Project not found.' });
         }
         const boundaryCheck = this.validateProjectBoundary(customRoot);
         if (!boundaryCheck.valid) {
@@ -236,9 +240,68 @@ export class McpController extends BaseController {
         }
         customRoot = boundaryCheck.root;
 
+        let config = body.config;
+        let oauthBinding: McpOAuthBinding | undefined;
+        if (body.connector) {
+          const { scope, name } = body.connector;
+          if ((scope !== 'global' && scope !== 'project') || typeof name !== 'string' || !name) {
+            return this.sendJson(res, 400, { error: 'Saved connector scope and name are required.' });
+          }
+          config = this.mcpClient.getConfiguredConnector(scope, name, customRoot);
+          if (!config) return this.sendJson(res, 404, { error: 'Saved connector not found.' });
+          oauthBinding = this.mcpClient.getConnectorOAuthBinding(scope, name, customRoot);
+        }
+        if (!config || (!config.command && !config.url)) {
+          return this.sendJson(res, 400, { error: 'config with valid command or url is required' });
+        }
         const timeoutMs = typeof body.timeoutMs === 'number' && body.timeoutMs > 0 ? body.timeoutMs : 10000;
-        const result = await this.mcpClient.testConnector(body.config, timeoutMs, customRoot);
+        const result = await this.mcpClient.testConnector(config, timeoutMs, customRoot, oauthBinding);
         return this.sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mcp/connectors/oauth/authorize') {
+        const body = await this.parseJsonBody<{
+          scope?: unknown; name?: unknown; clientId?: unknown; requestedScope?: unknown; projectId?: unknown;
+          openInSystemBrowser?: unknown;
+        }>(req).catch(() => undefined);
+        if (!body || (body.scope !== 'project' && body.scope !== 'global') ||
+            typeof body.name !== 'string' || typeof body.clientId !== 'string' ||
+            (body.requestedScope !== undefined && typeof body.requestedScope !== 'string') ||
+            (body.projectId !== undefined && typeof body.projectId !== 'string')) {
+          return this.sendJson(res, 400, { error: 'Connector scope, name, and OAuth client ID are required.' });
+        }
+        const { scope, name, clientId, requestedScope, projectId } = body;
+        const root = projectId ? this.workspaceRepo.getProject(projectId)?.repoPath : undefined;
+        if (projectId && !root) return this.sendJson(res, 404, { error: 'Project not found.' });
+        const boundary = this.validateProjectBoundary(root);
+        if (!boundary.valid) return this.sendJson(res, 403, { error: boundary.error });
+        const binding = this.mcpClient.getConnectorOAuthBinding(scope, name, boundary.root);
+        if (!binding) return this.sendJson(res, 400, { error: 'Select a saved, enabled HTTP connector without its own Authorization header.' });
+        try {
+          const auth = await OAuthHandler.startMcpAuthFlow(
+            this.db, this.port, binding, clientId, requestedScope ?? '',
+            () => this.isStopping ? undefined : this.server.egressConsent,
+            () => {
+              const current = this.mcpClient.getConnectorOAuthBinding(scope, name, boundary.root);
+              return current?.configPath === binding.configPath && current.resource === binding.resource;
+            },
+            () => {
+              this.broadcastEvent('credentials:updated', { provider: 'mcp-oauth' });
+              void this.mcpClient.activateAuthorizedConnector(scope, name, boundary.root).then(() => {
+                this.broadcastEvent('mcp:connectors_updated', { scope, name });
+              }).catch(() => {});
+            },
+            body.openInSystemBrowser === true,
+          );
+          res.setHeader('Cache-Control', 'no-store');
+          return this.sendJson(res, 200, { success: true, ...auth });
+        } catch (error) {
+          const blocked = error instanceof EgressBlockedError;
+          return this.sendJson(res, blocked ? 403 : 400, {
+            error: error instanceof Error ? error.message : 'Could not start MCP sign-in.',
+            ...(blocked && { code: error.code }),
+          });
+        }
       }
 
       // 35i. GET /api/mcp/registry — Search Official MCP Registry (with resilient offline fallback)
@@ -259,7 +322,7 @@ export class McpController extends BaseController {
           throw err;
         }
         try {
-          const regRes = await fetch(url, { signal: AbortSignal.timeout(4000) });
+          const regRes = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(4000) });
           if (regRes.ok) {
             const data = (await regRes.json()) as any;
             const servers = Array.isArray(data?.servers) ? data.servers : [];
@@ -271,18 +334,36 @@ export class McpController extends BaseController {
         return this.sendJson(res, 200, { source: 'offline_fallback', servers: [] });
       }
 
-      // 35j. GET /api/mcp/apps/read — Fetch ui:// HTML resource for sandboxed MCP App rendering
-      if (req.method === 'GET' && pathname === '/api/mcp/apps/read') {
+      if (req.method === 'GET' && (pathname === '/api/mcp/apps' || pathname === '/api/mcp/apps/read')) {
         const serverName = parsedUrl.searchParams.get('server') || '';
+        if (!serverName) return this.sendJson(res, 400, { error: 'A connector name is required.' });
+        const read = pathname.endsWith('/read');
         const uri = parsedUrl.searchParams.get('uri') || '';
-        if (!serverName || !uri.startsWith('ui://')) {
-          return this.sendJson(res, 400, { error: 'Valid server and ui:// uri are required' });
-        }
+        if (read && !uri.startsWith('ui://')) return this.sendJson(res, 400, { error: 'A valid ui:// resource is required.' });
+        const cancellation = new AbortController();
+        const cancel = () => cancellation.abort();
+        res.once('close', cancel);
+        res.setHeader('Cache-Control', 'no-store');
         try {
-          const content = await this.mcpClient.readResource(serverName, uri);
-          return this.sendJson(res, 200, { server: serverName, uri, ...content });
-        } catch (err: any) {
-          return this.sendJson(res, 502, { error: err?.message || 'Failed to read MCP App resource' });
+          if (read) {
+            const content = await this.mcpClient.readResource(serverName, uri, cancellation.signal);
+            return cancellation.signal.aborted || this.sendJson(res, 200, { server: serverName, uri, ...content });
+          }
+          const resources = await this.mcpClient.listResources(serverName, cancellation.signal);
+          if (cancellation.signal.aborted) return true;
+          const apps = new Map<string, string>();
+          for (const item of resources) {
+            if (typeof item?.uri !== 'string' || !item.uri.startsWith('ui://')) continue;
+            if (item.mimeType && (typeof item.mimeType !== 'string' || item.mimeType.split(';', 1)[0].trim().toLowerCase() !== 'text/html')) continue;
+            apps.set(item.uri, typeof item.name === 'string' && item.name ? item.name : item.uri);
+          }
+          return this.sendJson(res, 200, { resources: Array.from(apps, ([uri, name]) => ({ uri, name })) });
+        } catch (error) {
+          if (cancellation.signal.aborted) return true;
+          if (error instanceof EgressBlockedError) return this.sendJson(res, 403, { error: 'Allow cloud egress before reading this connector.' });
+          return this.sendJson(res, 502, { error: read ? 'Could not read this MCP App resource.' : 'Could not list app resources from this connector.' });
+        } finally {
+          res.off('close', cancel);
         }
       }
 

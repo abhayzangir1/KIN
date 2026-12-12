@@ -1,5 +1,7 @@
 # KIN UI/UX Architectural Audit & Remediation Report
 
+This archived report records historical observations and proposed changes. See [Project status](../PROJECT_STATUS.md) for the current release acceptance criteria.
+
 **Date**: November 11, 2026  
 **Auditor**: Multi-Agent Architectural & UX Engineering Swarm  
 **Scope**: User Experience (UX), Notification & Alert Clutter, Visual Hierarchy, Design Rules, Model Assignment Architecture, and Concurrency Cleanup  
@@ -108,7 +110,7 @@ flowchart TD
         D1["Typecheck Verification (core & ui)"]
         D2["Vite Production Compilation"]
         D3["Milestone 1-4 Test Suite Regression Run"]
-        D4["Desktop Binaries Packaging & Sync (D:\\KIN-App)"]
+        D4["Desktop Binary Packaging & Deployment"]
     end
 
     Core_Backend --> UI_State
@@ -143,4 +145,4 @@ flowchart TD
    - Run `npm run typecheck` across the monorepo.
    - Run `npm run build` for UI assets.
    - Execute vitest test suites to ensure zero regression across 863+ unit and opaque-box tests.
-   - Build desktop binaries and synchronize to `D:\KIN-App`.
+   - Build desktop binaries and synchronize to `<test-install-dir>`.

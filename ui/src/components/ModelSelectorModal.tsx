@@ -60,10 +60,9 @@ export const ModelSelectorModal: React.FC = () => {
 
   const activeModelId = targetAgent?.activeModelId || '';
 
-  // Filter availableModels to strictly verified/configured models with no mock data
-  const verifiedModels = useMemo(() => {
+  const selectableModels = useMemo(() => {
     return availableModels.filter((m) => {
-      if (m.configured === false || m.validated === false) return false;
+      if (m.configured === false || (!m.isCustom && m.validated === false)) return false;
       if (m.provider === 'ollama' && !ollamaStatus.online && (!ollamaStatus.models || ollamaStatus.models.length === 0)) {
         return false;
       }
@@ -75,7 +74,7 @@ export const ModelSelectorModal: React.FC = () => {
     const provSet = new Set<string>();
 
     // 1. Ollama
-    const ollamaModels = verifiedModels.filter((m) => m.provider === 'ollama');
+    const ollamaModels = selectableModels.filter((m) => m.provider === 'ollama');
     if (ollamaStatus.online || ollamaModels.length > 0) {
       list.push({
         id: 'ollama',
@@ -92,7 +91,7 @@ export const ModelSelectorModal: React.FC = () => {
         const pNorm = cred.provider.toLowerCase();
         if (!provSet.has(pNorm)) {
           provSet.add(pNorm);
-          const count = verifiedModels.filter((m) => m.provider.toLowerCase() === pNorm).length;
+          const count = selectableModels.filter((m) => m.provider.toLowerCase() === pNorm).length;
           const displayNames: Record<string, string> = {
             openrouter: 'OpenRouter',
             anthropic: 'Anthropic',
@@ -118,12 +117,12 @@ export const ModelSelectorModal: React.FC = () => {
       }
     }
 
-    // 3. Any provider present in verifiedModels
-    for (const m of verifiedModels) {
+    // 3. Other providers represented in the model catalog
+    for (const m of selectableModels) {
       const pNorm = (m.provider || 'custom').toLowerCase();
       if (!provSet.has(pNorm)) {
         provSet.add(pNorm);
-        const count = verifiedModels.filter((item) => (item.provider || 'custom').toLowerCase() === pNorm).length;
+        const count = selectableModels.filter((item) => (item.provider || 'custom').toLowerCase() === pNorm).length;
         const displayNames: Record<string, string> = {
           openrouter: 'OpenRouter',
           anthropic: 'Anthropic',
@@ -149,18 +148,18 @@ export const ModelSelectorModal: React.FC = () => {
     }
 
     return list;
-  }, [verifiedModels, credentials, ollamaStatus]);
+  }, [selectableModels, credentials, ollamaStatus]);
 
   // Filter models based on search, provider pill, and capability toggles
   const filteredModels = useMemo(() => {
-    return verifiedModels.filter((m) => {
+    return selectableModels.filter((m) => {
       // Provider filter
       if (selectedProvider !== 'all') {
         if (m.provider.toLowerCase() !== selectedProvider.toLowerCase()) return false;
       }
 
       // Capability toggles
-      if (filterToolsOnly && m.supportsTools === false) return false;
+      if (filterToolsOnly && m.supportsTools !== true) return false;
       if (filterVisionOnly && !m.supportsVision) return false;
       if (filterReasoningOnly && !m.supportsReasoning) return false;
       if (filterFreeOnly && !m.isFree) return false;
@@ -177,7 +176,7 @@ export const ModelSelectorModal: React.FC = () => {
 
       return true;
     });
-  }, [verifiedModels, selectedProvider, filterToolsOnly, filterVisionOnly, filterReasoningOnly, filterFreeOnly, searchQuery]);
+  }, [selectableModels, selectedProvider, filterToolsOnly, filterVisionOnly, filterReasoningOnly, filterFreeOnly, searchQuery]);
 
   const handleSelectModel = async (model: AvailableModelItem) => {
     if (isAgentBusy) return;
@@ -238,7 +237,7 @@ export const ModelSelectorModal: React.FC = () => {
   if (!isModelSelectorOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
+    <div role="dialog" aria-modal="true" aria-labelledby="kin-model-selector-title" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
       <div className="relative w-full max-w-4xl max-h-[88vh] bg-kin-surface border border-kin-border rounded-xl shadow-2xl flex flex-col overflow-hidden text-kin-text animate-scaleUp">
         
         {/* Top Header */}
@@ -249,7 +248,7 @@ export const ModelSelectorModal: React.FC = () => {
             </div>
             <div>
               <div className="flex items-center space-x-2">
-                <h2 className="text-sm font-semibold text-kin-text tracking-wide">
+                <h2 id="kin-model-selector-title" className="text-sm font-semibold text-kin-text tracking-wide">
                   Assign Language Model
                 </h2>
                 {targetAgent && (
@@ -374,6 +373,8 @@ export const ModelSelectorModal: React.FC = () => {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-kin-muted" />
             <input
               type="text"
+              autoFocus
+              aria-label="Search models"
               placeholder="Type to search models by name, ID, or description..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -394,6 +395,7 @@ export const ModelSelectorModal: React.FC = () => {
           <div className="flex items-center space-x-1.5 text-xs">
             <button
               type="button"
+              aria-pressed={filterToolsOnly}
               onClick={() => setFilterToolsOnly(!filterToolsOnly)}
               className={`flex items-center space-x-1 px-2.5 py-1 rounded-md border text-[11px] font-mono transition cursor-pointer ${
                 filterToolsOnly
@@ -458,7 +460,7 @@ export const ModelSelectorModal: React.FC = () => {
           >
             <span>All Models</span>
             <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${selectedProvider === 'all' ? 'bg-kin-bg/20 text-kin-bg' : 'bg-black/20 text-kin-muted'}`}>
-              {verifiedModels.length}
+              {selectableModels.length}
             </span>
           </button>
 
@@ -582,7 +584,7 @@ export const ModelSelectorModal: React.FC = () => {
 
                         {model.isCustom && (
                           <span className="px-1.5 py-0.2 rounded bg-purple-500/15 text-purple-300 text-[10px] font-mono shrink-0">
-                            Custom
+                            {model.validated === false ? 'Custom, unverified' : 'Custom'}
                           </span>
                         )}
                       </div>
@@ -602,7 +604,7 @@ export const ModelSelectorModal: React.FC = () => {
 
                   {/* Capabilities Column */}
                   <div className="col-span-3 flex justify-center items-center space-x-1.5">
-                    {model.supportsTools !== false && (
+                    {model.supportsTools === true && (
                       <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/20 text-[10px] font-mono flex items-center space-x-1" title="Supports Function / Tool Calling">
                         <Wrench className="w-2.5 h-2.5" />
                         <span>Tools</span>

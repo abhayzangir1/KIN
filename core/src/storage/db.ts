@@ -2,6 +2,7 @@ import { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { applyPendingRestore } from './database_backup.js';
 
 export interface DatabaseConfig {
   dbPath?: string; // If undefined or ':memory:', runs in memory
@@ -55,34 +56,7 @@ export class KinDatabase {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      const pendingRestore = `${rawPath}.pending_restore`;
-      if (fs.existsSync(pendingRestore)) {
-        const movedBackups: string[] = [];
-        try {
-          for (const suffix of ['', '-wal', '-shm']) {
-            const src = `${rawPath}${suffix}`;
-            const bak = `${src}.bak`;
-            if (fs.existsSync(src)) {
-              fs.renameSync(src, bak);
-              movedBackups.push(suffix);
-            }
-          }
-          fs.renameSync(pendingRestore, rawPath);
-          for (const suffix of movedBackups) {
-            try { fs.unlinkSync(`${rawPath}${suffix}.bak`); } catch {}
-          }
-        } catch (restoreErr) {
-          // Rollback any moved .bak files so user data is never lost
-          for (const suffix of movedBackups) {
-            const src = `${rawPath}${suffix}`;
-            const bak = `${src}.bak`;
-            if (fs.existsSync(bak) && !fs.existsSync(src)) {
-              try { fs.renameSync(bak, src); } catch {}
-            }
-          }
-          console.error('[KIN DB] Failed to apply staged pending_restore (rolled back safely):', restoreErr);
-        }
-      }
+      applyPendingRestore(rawPath);
     }
 
     this.db = new DatabaseSync(rawPath, {
@@ -464,6 +438,10 @@ export class KinDatabase {
 
   public get closed(): boolean {
     return this.isClosed;
+  }
+
+  public get databasePath(): string {
+    return this.dbPath;
   }
 }
 

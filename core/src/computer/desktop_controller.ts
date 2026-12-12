@@ -40,10 +40,15 @@ export interface CaptureResult {
   width: number;
   height: number;
   timestamp: number;
-  isHeadless?: boolean;
   sessionId?: number;
-  interactive?: boolean;
-  notice?: string;
+  interactive: true;
+}
+
+export class DesktopCaptureError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DesktopCaptureError';
+  }
 }
 
 export interface InteractionResult {
@@ -488,9 +493,7 @@ public static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
    * Retrieves display geometry & resolution.
    */
   public async getDisplays(): Promise<DisplayInfo[]> {
-    if (!this.isWindows) {
-      return [{ id: 'disp-0', width: 1920, height: 1080, isPrimary: true, scaleFactor: 1.0 }];
-    }
+    if (!this.isWindows) return [];
 
     try {
       const psScript = `
@@ -532,159 +535,104 @@ public static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
               ScaleFactor = $scale
             }
           } | ConvertTo-Json
-        } else {
-          Write-Output '[{"DeviceName":"\\\\\\\\.\\\\HEADLESS_DISPLAY0","Width":1920,"Height":1080,"Primary":true,"ScaleFactor":1.0}]'
         }
       `;
       const res = await this.runPowerShell(psScript);
-      if (!res.stdout || !res.stdout.trim()) {
-        return [{ id: 'disp-0', width: 1920, height: 1080, isPrimary: true, scaleFactor: 1.0 }];
-      }
+      if (res.exitCode !== 0 || !res.stdout.trim()) return [];
 
       const parsed = JSON.parse(res.stdout);
       const items = Array.isArray(parsed) ? parsed : [parsed];
 
-      return items.map((screen: any, idx: number) => ({
-        id: `disp-${idx}`,
-        width: Number(screen.Width || 1920),
-        height: Number(screen.Height || 1080),
+      return items.filter((screen) =>
+        typeof screen?.DeviceName === 'string' && screen.DeviceName &&
+        Number.isSafeInteger(screen.Width) && screen.Width > 0 &&
+        Number.isSafeInteger(screen.Height) && screen.Height > 0
+      ).map((screen) => ({
+        id: screen.DeviceName,
+        width: screen.Width,
+        height: screen.Height,
         isPrimary: Boolean(screen.Primary),
         scaleFactor: Number.isFinite(Number(screen.ScaleFactor)) && Number(screen.ScaleFactor) > 0 ? Number(screen.ScaleFactor) : 1.0,
       }));
     } catch (err) {
       console.debug('[DesktopController] getDisplays resolution notice:', err);
-      return [{ id: 'disp-0', width: 1920, height: 1080, isPrimary: true, scaleFactor: 1.0 }];
+      return [];
     }
   }
 
-  /**
-   * Captures screen contents using Windows Forms / GDI+ Graphics.
-   * Gracefully detects headless vs interactive desktop sessions.
-   */
-  public async captureScreen(options: { fullScreen?: boolean; format?: 'png' | 'jpeg' } = {}): Promise<CaptureResult> {
-    const format = options.format || 'png';
-    const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const now = Date.now();
-
+  /** Captures an interactive Windows desktop. */
+  public async captureScreen(
+    options: { fullScreen?: boolean; format?: 'png' | 'jpeg' } = {},
+    signal?: AbortSignal
+  ): Promise<CaptureResult> {
+    if (signal?.aborted) throw new DesktopCaptureError('Desktop capture was cancelled.');
     if (!this.isWindows) {
-      // Return 1x1 transparent placeholder when in non-Windows test environment
-      return {
-        base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAA=',
-        mimeType: 'image/png',
-        width: 1920,
-        height: 1080,
-        timestamp: now,
-        isHeadless: true,
-        interactive: false,
-        notice: 'Non-Windows test environment placeholder.',
-      };
+      throw new DesktopCaptureError('Desktop capture is unavailable on this platform.');
     }
 
-    try {
-      const psScript = `
-        Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-        $sessionId = (Get-Process -Id $PID).SessionId
-        $isInteractive = [System.Environment]::UserInteractive
-        $primaryScreen = [System.Windows.Forms.Screen]::PrimaryScreen
-
-        $canGdiCapture = $isInteractive -and ($primaryScreen -ne $null) -and ($primaryScreen.Bounds.Width -gt 0)
-
-        if ($canGdiCapture) {
-          try {
-            $bounds = ${options.fullScreen ? '[System.Windows.Forms.SystemInformation]::VirtualScreen' : '$primaryScreen.Bounds'}
-            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-            $ms = New-Object System.IO.MemoryStream
-            $fmt = [System.Drawing.Imaging.ImageFormat]::${format === 'jpeg' ? 'Jpeg' : 'Png'}
-            $bmp.Save($ms, $fmt)
-            $b64 = [Convert]::ToBase64String($ms.ToArray())
-            $bmp.Dispose()
-            $g.Dispose()
-            $ms.Dispose()
-            Write-Output ("META_INTERACTIVE:" + $bounds.Width + "x" + $bounds.Height + "|" + $sessionId + "|")
-            Write-Output $b64
-            exit 0
-          } catch {
-            # GDI CopyFromScreen failed in non-desktop context; fall through to headless virtual canvas
-          }
-        }
-
-        # Headless / Virtual Display Fallback Canvas
-        $w = 1920
-        $h = 1080
-        $bmp = New-Object System.Drawing.Bitmap $w, $h
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $brushBg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(11, 16, 30))
-        $g.FillRectangle($brushBg, 0, 0, $w, $h)
-
-        $penGrid = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(25, 35, 60)), 1
-        for ($x = 0; $x -lt $w; $x += 80) { $g.DrawLine($penGrid, $x, 0, $x, $h) }
-        for ($y = 0; $y -lt $h; $y += 80) { $g.DrawLine($penGrid, 0, $y, $w, $y) }
-
-        $fontTitle = New-Object System.Drawing.Font ("Consolas", 22, [System.Drawing.FontStyle]::Bold)
-        $fontSub = New-Object System.Drawing.Font ("Consolas", 13, [System.Drawing.FontStyle]::Regular)
-        $brushText = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(147, 197, 253))
-        $brushSub = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(148, 163, 184))
-
-        $timeStr = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss UTC")
-        $g.DrawString("KIN - HEADLESS VIRTUAL DISPLAY SESSION", $fontTitle, $brushText, 80, 80)
-        $g.DrawString("Session ID: $sessionId | Interactive: $isInteractive | Virtual Resolution: 1920x1080", $fontSub, $brushSub, 80, 130)
-        $g.DrawString("Timestamp: $timeStr", $fontSub, $brushSub, 80, 160)
-        $g.DrawString("Physical Display: Unattached / Background Session (GDI+ Direct Surface Unavailable)", $fontSub, $brushSub, 80, 190)
-
-        $ms = New-Object System.IO.MemoryStream
-        $fmt = [System.Drawing.Imaging.ImageFormat]::${format === 'jpeg' ? 'Jpeg' : 'Png'}
-        $bmp.Save($ms, $fmt)
-        $b64 = [Convert]::ToBase64String($ms.ToArray())
-        $bmp.Dispose()
-        $g.Dispose()
-        $ms.Dispose()
-        Write-Output ("META_HEADLESS:" + $w + "x" + $h + "|" + $sessionId + "|")
-        Write-Output $b64
-      `;
-
-      // Use 32MB buffer capacity so 4K and multi-monitor PNG captures are never truncated
-      const res = await this.runPowerShell(psScript, undefined, { maxBufferBytes: 32 * 1024 * 1024, timeoutMs: 30000 });
-      const out = res.stdout;
-      const metaMatch = out.match(/META_(INTERACTIVE|HEADLESS):(\d+)x(\d+)\|(\d*)\|([\s\S]*)/) || out.match(/META:(\d+)x(\d+)\|([\s\S]*)/);
-
-      if (metaMatch) {
-        const isHeadless = metaMatch[1] === 'HEADLESS';
-        const width = parseInt(metaMatch[2] || metaMatch[1], 10);
-        const height = parseInt(metaMatch[3] || metaMatch[2], 10);
-        const sessionId = metaMatch[4] ? parseInt(metaMatch[4], 10) : undefined;
-        const b64 = (metaMatch[5] || metaMatch[3] || '').trim().replace(/\r?\n/g, '');
-
-        return {
-          base64: b64,
-          mimeType,
-          width,
-          height,
-          timestamp: now,
-          isHeadless,
-          sessionId,
-          interactive: !isHeadless,
-          notice: isHeadless
-            ? `Headless or non-interactive session detected (Session ID: ${sessionId ?? 'N/A'}). Virtual display frame generated.`
-            : 'Interactive desktop surface captured via GDI+ Graphics.',
-        };
+    const jpeg = options.format === 'jpeg';
+    const format = jpeg ? 'Jpeg' : 'Png';
+    const bounds = options.fullScreen
+      ? '[System.Windows.Forms.SystemInformation]::VirtualScreen'
+      : '[System.Windows.Forms.Screen]::PrimaryScreen.Bounds';
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+      if (-not [System.Environment]::UserInteractive -or $null -eq [System.Windows.Forms.Screen]::PrimaryScreen) {
+        throw 'No interactive display is available.'
       }
+      $bounds = ${bounds}
+      $bitmap = $null
+      $graphics = $null
+      $stream = $null
+      try {
+        $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+        $stream = New-Object System.IO.MemoryStream
+        $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::${format})
+        $session = (Get-Process -Id $PID).SessionId
+        Write-Output ("META_INTERACTIVE:" + $bounds.Width + "x" + $bounds.Height + "|" + $session + "|")
+        Write-Output ([Convert]::ToBase64String($stream.ToArray()))
+      } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $graphics) { $graphics.Dispose() }
+        if ($null -ne $bitmap) { $bitmap.Dispose() }
+      }
+    `;
 
-      throw new Error('Screen capture output parsing failed: ' + out.slice(0, 100));
-    } catch (err: any) {
-      console.warn('[DesktopController] captureScreen failed, returning fallback:', err.message);
-      return {
-        base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAA=',
-        mimeType: 'image/png',
-        width: 1920,
-        height: 1080,
-        timestamp: now,
-        isHeadless: true,
-        interactive: false,
-        notice: `Screen capture fallback: ${err.message}`,
-      };
+    const result = await this.runPowerShell(script, signal, { maxBufferBytes: 32 * 1024 * 1024, timeoutMs: 30_000 });
+    if (signal?.aborted) throw new DesktopCaptureError('Desktop capture was cancelled.');
+    if (result.exitCode !== 0) {
+      throw new DesktopCaptureError('Desktop capture failed. Check that an interactive Windows session is active and screen capture is permitted.');
     }
+
+    const frame = /^META_INTERACTIVE:(\d+)x(\d+)\|(\d+)\|\s*([A-Za-z0-9+/]+=*)$/.exec(result.stdout.trim());
+    if (!frame) throw new DesktopCaptureError('Desktop capture did not return an interactive frame.');
+    const [, widthText, heightText, sessionText, base64] = frame;
+    const width = Number(widthText);
+    const height = Number(heightText);
+    const bytes = Buffer.from(base64, 'base64');
+    const signature = Buffer.from(jpeg ? 'ffd8ff' : '89504e470d0a1a0a', 'hex');
+    const hasExpectedGeometry = jpeg
+      ? bytes.length > 5 && bytes.readUInt16BE(bytes.length - 2) === 0xffd9
+      : bytes.length > 33 && bytes.toString('ascii', 12, 16) === 'IHDR' &&
+        bytes.readUInt32BE(16) === width && bytes.readUInt32BE(20) === height;
+    if (
+      !Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0 ||
+      !hasExpectedGeometry || !bytes.subarray(0, signature.length).equals(signature)
+    ) {
+      throw new DesktopCaptureError('Desktop capture returned an invalid image.');
+    }
+    return {
+      base64,
+      mimeType: jpeg ? 'image/jpeg' : 'image/png',
+      width,
+      height,
+      timestamp: Date.now(),
+      sessionId: Number(sessionText),
+      interactive: true,
+    };
   }
 
   /**

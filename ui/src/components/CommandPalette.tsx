@@ -18,7 +18,6 @@ import { useShallow } from 'zustand/react/shallow';
 import { useKinStore } from '../store/kinStore.js';
 
 export interface CommandPaletteProps {
-  isOpen: boolean;
   onClose: () => void;
 }
 
@@ -32,7 +31,7 @@ interface CommandItem {
   run: () => void;
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose }) => {
+export const CommandPalette: React.FC<CommandPaletteProps> = ({ onClose }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -212,26 +211,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
   }, [items, query]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setQuery('');
-    setActiveIndex(0);
-    const id = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(id);
-  }, [isOpen]);
+    inputRef.current?.focus();
+  }, []);
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
-
-  useEffect(() => {
-    if (!isOpen || !listRef.current) return;
+    if (!listRef.current) return;
     const activeEl = listRef.current.querySelector<HTMLElement>(`[data-cmd-index="${activeIndex}"]`);
     activeEl?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex, isOpen]);
-
-  if (!isOpen) return null;
+  }, [activeIndex]);
 
   const executeItem = (item: CommandItem | undefined) => {
     if (!item) return;
@@ -262,7 +249,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      executeItem(filtered[activeIndex]);
+      executeItem(filtered[activeIndex] ?? filtered[0]);
     }
   };
 
@@ -286,7 +273,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIndex(0);
+            }}
             placeholder="Type a command, project, or channel..."
             aria-label="Search commands"
             className="flex-1 bg-transparent text-sm text-kin-text placeholder:text-kin-muted focus:outline-none"
@@ -315,7 +305,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
                   key={item.id}
                   type="button"
                   data-cmd-index={idx}
-                  onMouseEnter={() => setActiveIndex(idx)}
+                  onMouseMove={() => setActiveIndex(idx)}
                   onClick={() => executeItem(item)}
                   className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left text-xs transition cursor-pointer ${
                     isActive

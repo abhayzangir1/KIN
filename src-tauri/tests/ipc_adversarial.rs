@@ -1,10 +1,14 @@
 use kin_lib::ipc::{
-    parse_linux_picker_output, parse_macos_pick_folder_output, parse_windows_pick_folder_output,
-    resolve_ipc_token_from_candidates, windows_pick_folder_script,
+    get_ipc_token, parse_linux_picker_output, parse_macos_pick_folder_output,
+    parse_windows_pick_folder_output, start_core_daemon, windows_pick_folder_script,
 };
+use kin_lib::supervisor::ProcessSupervisor;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static IPC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -193,27 +197,55 @@ fn test_parse_linux_picker_output_selected_cancel_1_and_errors() {
 }
 
 #[test]
-fn test_resolve_ipc_token_precedence_trimming_and_missing_error() {
+fn desktop_credentials_require_the_supervised_daemon_and_expire_on_restart() {
     let temp = TempDirGuard::new("token");
-    let p_missing = temp.path.join("missing.token");
-    let p_empty = temp.path.join("empty.token");
-    let p_first = temp.path.join("first.token");
-    let p_second = temp.path.join("second.token");
+    struct ShutdownOnDrop;
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) { ProcessSupervisor::shutdown(); }
+    }
 
-    fs::write(&p_empty, "   \r\n\t  ").unwrap();
-    fs::write(&p_first, "  kin_tok_primary_123 \n").unwrap();
-    fs::write(&p_second, "kin_tok_secondary_456").unwrap();
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    std::env::set_var("KIN_PORT", port.to_string());
+    std::env::set_var("KIN_DATA_DIR", &temp.path);
+    std::env::set_var("KIN_DB_PATH", temp.path.join("kin_storage.sqlite"));
+    std::env::set_var("KIN_DEFAULT_REPO_PATH", &temp.path);
+    std::env::set_var("KIN_HEADLESS", "true");
+    std::env::set_var("KIN_ISOLATE_OLLAMA", "true");
+    std::env::set_var("KIN_ISOLATE_GLOBAL_MCP", "true");
+    let browser_token_path = temp.path.join("ipc_auth.token");
+    let browser_token = "a".repeat(64);
+    fs::write(&browser_token_path, &browser_token).unwrap();
+    assert!(get_ipc_token().is_err());
+    ProcessSupervisor::init().unwrap();
+    let _shutdown = ShutdownOnDrop;
+    let start = || tauri::async_runtime::block_on(start_core_daemon());
+    let error = start().unwrap_err();
+    assert!(error.contains("already in use"));
+    assert!(get_ipc_token().is_err());
+    assert!(!ProcessSupervisor::has_tracked_child());
+    drop(occupied);
 
-    // Skips missing and whitespace-only files, trims winning candidate, respects order
-    let resolved = resolve_ipc_token_from_candidates(&[
-        p_missing.clone(),
-        p_empty.clone(),
-        p_first.clone(),
-        p_second.clone(),
-    ]);
-    assert_eq!(resolved, Ok("kin_tok_primary_123".to_string()));
+    let response_status = |token: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n").unwrap();
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status).unwrap();
+        status.split_ascii_whitespace().nth(1).unwrap().to_string()
+    };
 
-    // Returns error when no non-empty token exists
-    let err = resolve_ipc_token_from_candidates(&[p_missing, p_empty]);
-    assert!(err.is_err());
+    start().unwrap();
+    let first = get_ipc_token().unwrap();
+    assert_ne!(first, browser_token);
+    assert_eq!(response_status(&first), "200");
+    assert_eq!(response_status(&browser_token), "200");
+    ProcessSupervisor::shutdown();
+    assert!(get_ipc_token().is_err());
+    start().unwrap();
+    let second = get_ipc_token().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(response_status(&first), "401");
+    assert_eq!(response_status(&second), "200");
+    assert_eq!(fs::read_to_string(browser_token_path).unwrap().trim(), browser_token);
 }

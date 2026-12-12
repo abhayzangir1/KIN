@@ -36,11 +36,13 @@ export type EgressCategory =
   | 'externalMessage'
   | 'webhook'
   | 'browser'
+  | 'release_update'
   | 'mcp'
   | 'mcpRemote'
   | 'oauth'
   | 'modelDiscovery'
   | 'model_discovery'
+  | 'model_pull'
   | 'model_verification';
 
 export const DEFAULT_EGRESS_CONSENT: EgressConsentSettings = {
@@ -139,7 +141,8 @@ export function assertEgressAllowed(
     return;
   }
 
-  if (isLoopbackOrLocalOllamaUrl(parsed.toString(), options?.localOllamaHost)) {
+  // A pull can initiate registry traffic even when KIN reaches Ollama over loopback.
+  if (category !== 'model_pull' && isLoopbackOrLocalOllamaUrl(parsed.toString(), options?.localOllamaHost)) {
     return;
   }
 

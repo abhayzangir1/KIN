@@ -18,14 +18,14 @@ function httpRequest(
   urlPath: string,
   body?: Buffer,
   headers: Record<string, string> = {}
-): Promise<{ status: number; body: Buffer }> {
+): Promise<{ status: number; body: Buffer; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       { hostname: '127.0.0.1', port, path: urlPath, method, headers },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) }));
+        res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks), headers: res.headers }));
       }
     );
     req.on('error', reject);
@@ -133,8 +133,32 @@ describe('Wave 1 Hardening & Audit Remediation Verification', () => {
 
     // Stale fence token must fail task completion; current fence token succeeds and increments fence_token
     expect(() => taskRepo.completeTask('task-1', 'ev-1', 'run-1', token1 - 1)).toThrow(/Fence check failed/i);
-    taskRepo.completeTask('task-1', 'ev-1', 'run-1', token1);
-    expect(taskRepo.getFenceToken('task-1')).toBe(token1 + 1);
+    expect(() => taskRepo.completeTask('task-1', 'missing', 'run-1', token1 - 1)).toThrow(/Fence check failed/i);
+    expect(taskRepo.finishOwnedTaskLease('task-1', 'run-1', token1 - 1, 'review', true)).toBe(false);
+    expect(taskRepo.getTask('task-1')).toMatchObject({ status: 'running', retryCount: 0, claimedByRunId: 'run-1' });
+
+    db.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = 'task-1'", now - 1);
+    expect(() => taskRepo.completeTask('task-1', 'ev-1', 'run-1', token1)).toThrow(/Fence check failed/i);
+    expect(taskRepo.finishOwnedTaskLease('task-1', 'run-1', token1, 'blocked')).toBe(false);
+    expect(taskRepo.claimTaskWithLease('task-1', 'ag-1', 'run-1', 60000)).toBe(true);
+    const currentFence = taskRepo.getFenceToken('task-1');
+    expect(currentFence).toBe(token1 + 1);
+    expect(taskRepo.finishOwnedTaskLease('task-1', 'run-1', token1, 'review')).toBe(false);
+    taskRepo.releaseTaskLease('task-1', 'run-1', true, token1);
+    expect(taskRepo.getTask('task-1')).toMatchObject({ status: 'running', retryCount: 0, claimedByRunId: 'run-1' });
+    expect(() => taskRepo.completeTask('task-1', 'missing', 'run-1', currentFence)).toThrow(/not found in database/);
+    expect(taskRepo.getTask('task-1')?.status).toBe('review');
+    taskRepo.completeTask('task-1', 'ev-1', 'run-1', currentFence);
+    expect(taskRepo.getFenceToken('task-1')).toBe(currentFence + 1);
+    expect(() => taskRepo.completeTask('task-1', 'missing')).toThrow(/not found in database/);
+    expect(taskRepo.getTask('task-1')).toMatchObject({ status: 'completed', evidenceBundleId: 'ev-1' });
+
+    taskRepo.createTask({ id: 'task-review', goalId: 'goal-1', title: 'Review', description: 'D', status: 'ready', retryCount: 0, createdAt: now, updatedAt: now });
+    expect(taskRepo.claimTaskWithLease('task-review', 'ag-1', 'run-1', 60000)).toBe(true);
+    const reviewFence = taskRepo.getFenceToken('task-review');
+    expect(taskRepo.finishOwnedTaskLease('task-review', 'run-1', reviewFence, 'review', true)).toBe(true);
+    expect(taskRepo.getTask('task-review')).toMatchObject({ status: 'review', retryCount: 1, claimedByRunId: undefined, leaseExpiresAt: undefined });
+    expect(taskRepo.finishOwnedTaskLease('task-review', 'run-1', reviewFence, 'review', true)).toBe(false);
   });
 
   it('ToolGateway & Sentinel: maps Wave 1 capabilities, enforces path jail on editFile/grep/glob, rejects ReDoS, & replays stepKey', async () => {
@@ -206,8 +230,9 @@ describe('Wave 1 Hardening & Audit Remediation Verification', () => {
 
   it('System Backup & Restore: streams VACUUM INTO backup, rejects invalid/foreign restore, & swaps .pending_restore on restart', async () => {
     const dbPath = path.join(tmpDir, 'live.sqlite');
-    const server = new CoreServer({ dbPath, port: 0, requireIpcAuth: false });
+    const server = new CoreServer({ dbPath, port: 0, requireIpcAuth: true });
     const port = await server.start();
+    const auth = { 'x-ipc-token': server.getIpcAuthToken() };
     try {
       // Seed marker row
       server.getDatabase().execute(
@@ -218,9 +243,19 @@ describe('Wave 1 Hardening & Audit Remediation Verification', () => {
       );
 
       // 1. Download consistent VACUUM INTO backup
-      const bkpRes = await httpRequest(port, 'GET', '/api/system/backup');
+      expect((await httpRequest(port, 'GET', '/api/system/backup')).status).toBe(401);
+      const bkpRes = await httpRequest(port, 'GET', '/api/system/backup', undefined, auth);
       expect(bkpRes.status).toBe(200);
       expect(bkpRes.body.subarray(0, 16).toString('utf8')).toBe('SQLite format 3\0');
+
+      const preflight = await httpRequest(port, 'OPTIONS', '/api/system/restore', undefined, {
+        Origin: 'http://tauri.localhost',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization, content-type, x-kin-restore',
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers['access-control-allow-origin']).toBe('http://tauri.localhost');
+      expect(preflight.headers['access-control-allow-headers']?.toString().toLowerCase().split(/,\s*/)).toContain('x-kin-restore');
 
       // Mutate database after backup
       server.getDatabase().execute(
@@ -228,16 +263,31 @@ describe('Wave 1 Hardening & Audit Remediation Verification', () => {
       );
 
       // 2. Reject missing CSRF intent header and invalid header
-      const noHdr = await httpRequest(port, 'POST', '/api/system/restore', bkpRes.body);
+      const noHdr = await httpRequest(port, 'POST', '/api/system/restore', bkpRes.body, auth);
       expect(noHdr.status).toBe(403);
 
       const badSqlite = await httpRequest(port, 'POST', '/api/system/restore', Buffer.from('NOT_SQLITE_BYTES'.repeat(10)), {
+        ...auth,
         'x-kin-restore': '1',
       });
       expect(badSqlite.status).toBe(400);
+      const foreignPath = path.join(tmpDir, 'foreign.sqlite');
+      const foreign = new KinDatabase(foreignPath);
+      try {
+        foreign.exec('CREATE TABLE unrelated (value TEXT)');
+      } finally {
+        foreign.close();
+      }
+      const foreignResponse = await httpRequest(port, 'POST', '/api/system/restore', fs.readFileSync(foreignPath), {
+        ...auth,
+        'x-kin-restore': '1',
+      });
+      expect(foreignResponse.status).toBe(400);
+      expect(JSON.parse(foreignResponse.body.toString()).error).toContain('missing required KIN table');
 
       // 3. Stage verified backup
       const restoreRes = await httpRequest(port, 'POST', '/api/system/restore', bkpRes.body, {
+        ...auth,
         'x-kin-restore': '1',
         'Content-Type': 'application/octet-stream',
       });
@@ -247,14 +297,16 @@ describe('Wave 1 Hardening & Audit Remediation Verification', () => {
       await server.stop();
     }
 
-    // 4. Simulate restart: opening KinDatabase swaps .pending_restore cleanly
-    const reopened = new KinDatabase({ dbPath });
+    // 4. Restart through the authenticated application entry point.
+    const reopened = new CoreServer({ dbPath, port: 0, requireIpcAuth: true });
     try {
-      const row = reopened.queryOne<{ value_json: string }>(`SELECT value_json FROM memories WHERE id = 'mem-bkp-1'`);
+      const restartedPort = await reopened.start();
+      expect((await httpRequest(restartedPort, 'GET', '/api/health')).status).toBe(200);
+      const row = reopened.getDatabase().queryOne<{ value_json: string }>(`SELECT value_json FROM memories WHERE id = 'mem-bkp-1'`);
       expect(row?.value_json).toBe('"before_restore"');
       expect(fs.existsSync(`${dbPath}.pending_restore`)).toBe(false);
     } finally {
-      reopened.close();
+      await reopened.stop();
     }
   });
 

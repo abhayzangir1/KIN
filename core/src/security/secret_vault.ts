@@ -1,35 +1,19 @@
 // ============================================================================
 // KIN SECRET VAULT
-// AES-256-GCM credential encryption and zero-knowledge key storage.
+// AES-256-GCM credential encryption with account-protected keys on Windows.
 // Encrypts managed credentials stored at rest in SQLite.
 // ============================================================================
 
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { getDataDirectory } from '../storage/data_directory.js';
-
-function restrictKeyFilePermissions(filePath: string): void {
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {}
-  if (process.platform === 'win32') {
-    try {
-      const user = process.env.USERNAME || process.env.USER;
-      if (user) {
-        execFileSync('icacls', [filePath, '/inheritance:r', '/grant:r', `${user}:F`], {
-          stdio: 'ignore',
-          timeout: 3000,
-        });
-      }
-    } catch {}
-  }
-}
+import { decodeVaultKey, encodeVaultKey, publishVaultKeyFile, readVaultKeyFile } from './vault_key_storage.js';
 
 export interface SecretVaultOptions {
   masterKey?: string | Buffer;
   keyFilePath?: string;
+  beforeKeyCreation?: () => void;
 }
 
 export class SecretVault {
@@ -37,11 +21,13 @@ export class SecretVault {
   private masterKey: Buffer;
   private legacyMasterKey?: Buffer;
   private keyFilePath: string;
+  private readonly usesKeyFile: boolean;
   private keyRing: Buffer[] = [];
   private passphraseRaw?: string;
   private rawBufferKey?: Buffer;
 
   constructor(options?: SecretVaultOptions) {
+    this.usesKeyFile = !options?.masterKey && !process.env.KIN_VAULT_KEY;
     const cwd = process.cwd();
     const dataDir = getDataDirectory();
     const dataKeyPath = path.resolve(dataDir, 'vault.key');
@@ -78,18 +64,14 @@ export class SecretVault {
     } else if (process.env.KIN_VAULT_KEY) {
       this.masterKey = this.deriveKeyFromString(process.env.KIN_VAULT_KEY);
     } else {
-      this.masterKey = this.loadOrGenerateKeyFile(this.keyFilePath);
+      this.masterKey = this.loadOrGenerateKeyFile(this.keyFilePath, options?.beforeKeyCreation);
     }
 
-    const nextKeyPath = this.keyFilePath + '.next';
-    if (fs.existsSync(nextKeyPath)) {
-      try {
-        const rawNext = fs.readFileSync(nextKeyPath, 'utf-8').trim();
-        if (rawNext.length === 64 && /^[0-9a-fA-F]+$/.test(rawNext)) {
-          this.keyRing.push(Buffer.from(rawNext, 'hex'));
-        }
-      } catch (err) {
-        console.debug("[secret_vault] Suppressed exception loading next key:", err);
+    if (this.usesKeyFile) {
+      const staged = this.loadKeyMaterial(this.keyFilePath + '.next', false);
+      if (staged !== undefined) {
+        if (!/^[0-9a-fA-F]{64}$/.test(staged)) throw new Error('Staged vault key is invalid.');
+        this.keyRing.push(Buffer.from(staged, 'hex'));
       }
     }
   }
@@ -115,6 +97,7 @@ export class SecretVault {
 
   private deriveKeyFromString(rawKey: string): Buffer {
     const trimmed = rawKey.trim();
+    if (!trimmed) throw new Error('Vault key material is empty.');
     if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
       return Buffer.from(trimmed, 'hex');
     }
@@ -123,32 +106,29 @@ export class SecretVault {
     return crypto.scryptSync(trimmed, 'kin-vault-salt-v1', 32, { N: 16384, r: 8, p: 1 });
   }
 
-  private loadOrGenerateKeyFile(filePath: string): Buffer {
-    try {
-      if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath, 'utf-8').trim();
-        if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
-          return Buffer.from(raw, 'hex');
+  private loadOrGenerateKeyFile(filePath: string, beforeKeyCreation?: () => void): Buffer {
+    const material = this.loadKeyMaterial(filePath, true, beforeKeyCreation);
+    if (material === undefined) throw new Error('Vault key is missing.');
+    return this.deriveKeyFromString(material);
+  }
+
+  private loadKeyMaterial(filePath: string, create: boolean, beforeKeyCreation?: () => void): string | undefined {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const previous = readVaultKeyFile(filePath);
+      if (!previous) {
+        if (!create) return undefined;
+        if (fs.lstatSync(filePath + '.next', { throwIfNoEntry: false })) {
+          throw new Error('Vault key is missing while a staged key exists. Recover the original vault key before restarting.');
         }
-        return this.deriveKeyFromString(raw);
+        beforeKeyCreation?.();
+        const generated = crypto.randomBytes(32).toString('hex');
+        if (publishVaultKeyFile(filePath, encodeVaultKey(generated))) return generated;
+        continue;
       }
-
-      const dir = path.dirname(filePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-
-      const generated = crypto.randomBytes(32);
-      try {
-        fs.writeFileSync(filePath, generated.toString('hex'), { mode: 0o600 });
-      } catch {
-        fs.writeFileSync(filePath, generated.toString('hex'));
-      }
-      restrictKeyFilePermissions(filePath);
-      return generated;
-    } catch (err: any) {
-      throw new Error(`Failed to persist or load vault key at '${filePath}': ${err?.message || String(err)}`);
+      const { material, needsProtection } = decodeVaultKey(previous);
+      if (!needsProtection || publishVaultKeyFile(filePath, encodeVaultKey(material), previous)) return material;
     }
+    throw new Error('Vault key changed during startup. Close other KIN instances and retry.');
   }
 
   /**
@@ -264,40 +244,30 @@ export class SecretVault {
   }
 
   public stageNextKey(newKey?: Buffer): string {
+    if (!this.usesKeyFile || this.passphraseRaw) throw new Error('Staging requires a file-backed random vault key.');
     const nextKeyPath = this.keyFilePath + '.next';
     const keyBuf = newKey || crypto.randomBytes(32);
+    if (keyBuf.length !== 32) throw new Error('Staged vault key must be 32 bytes.');
     const hex = keyBuf.toString('hex');
-    const dir = path.dirname(nextKeyPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    try {
-      fs.writeFileSync(nextKeyPath, hex, { mode: 0o600 });
-    } catch {
-      fs.writeFileSync(nextKeyPath, hex);
-    }
-    restrictKeyFilePermissions(nextKeyPath);
-    this.keyRing.unshift(keyBuf);
+    if (!publishVaultKeyFile(nextKeyPath, encodeVaultKey(hex))) throw new Error('A staged vault key already exists.');
+    this.keyRing.unshift(Buffer.from(keyBuf));
     return hex;
   }
 
   public promoteStagedKey(): boolean {
+    if (!this.usesKeyFile || this.passphraseRaw) throw new Error('Promotion requires a file-backed random vault key.');
     const nextKeyPath = this.keyFilePath + '.next';
-    if (!fs.existsSync(nextKeyPath)) return false;
-    const rawNext = fs.readFileSync(nextKeyPath, 'utf-8').trim();
-    if (rawNext.length === 64 && /^[0-9a-fA-F]+$/.test(rawNext)) {
-      const newKey = Buffer.from(rawNext, 'hex');
-      this.keyRing.unshift(this.masterKey);
-      this.masterKey = newKey;
-      this.passphraseRaw = undefined;
-      this.rawBufferKey = undefined;
-      try {
-        fs.renameSync(nextKeyPath, this.keyFilePath);
-      } catch {
-        fs.copyFileSync(nextKeyPath, this.keyFilePath);
-        fs.unlinkSync(nextKeyPath);
-      }
-      restrictKeyFilePermissions(this.keyFilePath);
-      return true;
+    const staged = this.loadKeyMaterial(nextKeyPath, false);
+    if (staged === undefined) return false;
+    if (!/^[0-9a-fA-F]{64}$/.test(staged)) throw new Error('Staged vault key is invalid.');
+    const current = readVaultKeyFile(this.keyFilePath);
+    if (!current || decodeVaultKey(current).material.toLowerCase() !== this.masterKey.toString('hex') ||
+      !publishVaultKeyFile(this.keyFilePath, encodeVaultKey(staged), current)) {
+      throw new Error('The active vault key changed before promotion.');
     }
-    return false;
+    this.keyRing.unshift(this.masterKey);
+    this.masterKey = Buffer.from(staged, 'hex');
+    fs.unlinkSync(nextKeyPath);
+    return true;
   }
 }

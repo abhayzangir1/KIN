@@ -461,6 +461,19 @@ describe('KIN E2E Workforce Grounding & Architectural Verification Suite', () =>
       expect(result.error).toContain('timed out');
     });
 
+    it('keeps the skill deadline when the system clock is stationary', async () => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+      try {
+        const result = await new SkillEngine(db).executeSkill({
+          name: 'monotonic-deadline',
+          handlerCode: 'module.exports = async () => { await new Promise(resolve => setTimeout(resolve, 300)); return 42; };',
+        }, { _timeoutMs: 100 });
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining('timed out after 100ms') });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     // 13. Fail-Closed Worktree Provisioning & ExecutionNode Isolation
     it('Item 13: SandboxWorktreeNode enforces worktree jail boundaries and sanitizes environment', async () => {
       const sandboxNode = new SandboxWorktreeNode();

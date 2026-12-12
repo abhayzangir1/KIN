@@ -7,6 +7,7 @@
 import { SecretVault } from './secret_vault.js';
 import { KinDatabase } from '../storage/db.js';
 import { EventLedger } from './event_ledger.js';
+import { getCredentialQuota } from '../domain/credential_quota.js';
 
 export class SecretBroker {
   private static instance: SecretBroker;
@@ -51,19 +52,19 @@ export class SecretBroker {
   /**
    * Recursively scans an object or string and substitutes {{vault:KEY}} placeholders with decrypted values.
    */
-  public resolvePlaceholders<T = any>(input: T, callerAgentId?: string): T {
+  public resolvePlaceholders<T = any>(input: T, callerAgentId?: string, db = this.db): T {
     if (typeof input === 'string') {
-      return this.resolveString(input, callerAgentId) as unknown as T;
+      return this.resolveString(input, callerAgentId, db) as unknown as T;
     }
 
     if (Array.isArray(input)) {
-      return input.map((item) => this.resolvePlaceholders(item, callerAgentId)) as unknown as T;
+      return input.map((item) => this.resolvePlaceholders(item, callerAgentId, db)) as unknown as T;
     }
 
     if (input !== null && typeof input === 'object') {
       const result: Record<string, any> = {};
       for (const [key, value] of Object.entries(input)) {
-        result[key] = this.resolvePlaceholders(value, callerAgentId);
+        result[key] = this.resolvePlaceholders(value, callerAgentId, db);
       }
       return result as T;
     }
@@ -71,7 +72,7 @@ export class SecretBroker {
     return input;
   }
 
-  private resolveString(str: string, callerAgentId?: string): string {
+  private resolveString(str: string, callerAgentId?: string, db?: KinDatabase): string {
     const hasCaller = typeof callerAgentId === 'string' && callerAgentId.trim().length > 0;
     const isTrustedSystem = callerAgentId === 'system' || callerAgentId === 'operator';
     const vaultPattern = /\{\{vault:([a-zA-Z0-9_\-.:]+)\}\}/g;
@@ -90,16 +91,17 @@ export class SecretBroker {
 
       // 2. Otherwise query managed_credentials where key_alias = keyName, id = keyName, or provider = keyName
       let ciphertextToDecrypt = keyName;
-      if (this.db) {
+      if (db) {
         try {
-          const row = this.db.queryOne<{
+          const row = db.queryOne<{
             secret_hash: string;
             scoped_grants_json?: string;
             max_spend_tokens?: number;
             current_spend_tokens?: number;
+            usage_month_start?: number | null;
           }>(
-            `SELECT secret_hash, scoped_grants_json, max_spend_tokens, current_spend_tokens FROM managed_credentials 
-             WHERE (key_alias = ? OR id = ? OR provider = ?) AND is_active = 1 
+            `SELECT secret_hash, scoped_grants_json, max_spend_tokens, current_spend_tokens, usage_month_start FROM managed_credentials
+             WHERE (key_alias = ? OR id = ? OR provider = ?) AND is_active = 1 AND provider <> 'mcp-oauth'
              ORDER BY CASE WHEN key_alias = ? THEN 1 WHEN id = ? THEN 2 ELSE 3 END, updated_at DESC LIMIT 1`,
             keyName,
             keyName,
@@ -109,21 +111,17 @@ export class SecretBroker {
           );
           if (row?.secret_hash) {
             // Check spend cap
-            if (
-              typeof row.max_spend_tokens === 'number' &&
-              row.max_spend_tokens > 0 &&
-              typeof row.current_spend_tokens === 'number' &&
-              row.current_spend_tokens >= row.max_spend_tokens
-            ) {
+            const { usedTokens, exhausted } = getCredentialQuota(row);
+            if (exhausted) {
               try {
                 EventLedger.getInstance().record({
                   eventType: 'SECURITY_ALERT',
                   entityType: 'credential',
                   entityId: keyName,
                   payload: {
-                    reason: `Spend cap exceeded for key '${keyName}' (${row.current_spend_tokens}/${row.max_spend_tokens})`,
+                    reason: `Spend cap exceeded for key '${keyName}' (${usedTokens}/${row.max_spend_tokens})`,
                     keyName,
-                    currentSpend: row.current_spend_tokens,
+                    currentSpend: usedTokens,
                     maxSpend: row.max_spend_tokens,
                   },
                 });

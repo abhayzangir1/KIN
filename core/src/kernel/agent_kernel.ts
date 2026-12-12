@@ -22,6 +22,7 @@ export interface SpawnRunParams {
   channelId?: string;
   triggerMessageId?: string;
   queueIfExceeded?: boolean;
+  deferAdmission?: boolean;
   modelId?: string;
 }
 
@@ -39,7 +40,7 @@ export class AgentKernel {
   private readonly maxActiveConcurrentRuns: number = 8;
   private readonly maxTotalDescendants: number = 15;
 
-  constructor(db: KinDatabase) {
+  constructor(db: KinDatabase, private readonly onRunTerminated?: (runId: string) => void) {
     this.db = db;
   }
 
@@ -50,8 +51,9 @@ export class AgentKernel {
     return this.db.transactionSync(() => {
       // 1. Concurrency quota check
       const activeCount = this.getActiveRunCount();
-      const shouldQueue = activeCount >= this.maxActiveConcurrentRuns;
-      if (shouldQueue && !params.queueIfExceeded) {
+      const atCapacity = activeCount >= this.maxActiveConcurrentRuns;
+      const shouldQueue = params.deferAdmission || atCapacity;
+      if (atCapacity && !params.queueIfExceeded && !params.deferAdmission) {
         throw new Error(
           `QUOTA EXCEEDED: Maximum active concurrent runs (${this.maxActiveConcurrentRuns}) reached. Run queued.`
         );
@@ -310,6 +312,7 @@ export class AgentKernel {
    * State transitions with terminal state validation and CAS guard.
    */
   public transitionState(runId: string, newState: RunState, reason?: string): void {
+    const isTerminal = RunStateMachine.isTerminal(newState);
     this.db.transactionSync(() => {
       const run = this.getRun(runId);
       if (!run) throw new Error(`Run '${runId}' not found.`);
@@ -321,7 +324,7 @@ export class AgentKernel {
       RunStateMachine.validateTransition(run.state, newState);
 
       const now = Date.now();
-      const completedAt = (newState === 'completed' || newState === 'failed' || newState === 'cancelled') ? now : null;
+      const completedAt = isTerminal ? now : null;
 
       const res = this.db.execute(
         `UPDATE agent_runs SET state = ?, completed_at = ?, heartbeat_at = ? WHERE id = ? AND state = ?`,
@@ -337,6 +340,7 @@ export class AgentKernel {
 
       this.recordEvent(`agent.run.${newState}`, 'agent_run', runId, { previousState: run.state, reason });
     });
+    if (isTerminal) this.onRunTerminated?.(runId);
   }
 
   /**

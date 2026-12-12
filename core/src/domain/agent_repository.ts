@@ -1,4 +1,5 @@
 import { KinDatabase, safeJsonParseArray } from '../storage/db.js';
+import { resolveConfiguredModelId } from './model_id.js';
 import { AgentDefinition, AgentIdentity } from './types.js';
 
 export const DEFAULT_FALLBACK_MODEL_ID = 'ollama/qwen2.5-coder:3b';
@@ -8,6 +9,11 @@ export class AgentRepository {
 
   constructor(db: KinDatabase) {
     this.db = db;
+  }
+
+  public getConfiguredModelId(agent: Pick<AgentIdentity, 'activeModelId' | 'definitionId'>): string | undefined {
+    return resolveConfiguredModelId(agent.activeModelId)
+      ?? resolveConfiguredModelId(this.getDefinition(agent.definitionId)?.defaultModelId);
   }
 
   public createDefinition(def: AgentDefinition): void {

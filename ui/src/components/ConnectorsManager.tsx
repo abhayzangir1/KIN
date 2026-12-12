@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
+import { McpAppPreviewDialog } from './McpAppPreviewDialog.js';
 import {
   useKinStore,
+  isDesktopApp,
   McpConnectorItem,
   McpTestResult,
 } from '../store/kinStore.js';
@@ -57,7 +59,7 @@ const CONNECTOR_PRESETS: PresetItem[] = [
     desc: 'Zero-dependency native MCP server with system diagnostics, safe math evaluator, timezone clocks, and SQLite querying',
     category: 'system',
     command: 'node',
-    args: ['~/.kin/servers/kin_standard_connectors.js'],
+    args: ['${mcpConfigDir}/servers/kin_standard_connectors.js'],
     env: {},
     icon: <Sparkles className="w-4 h-4 text-emerald-400" />,
   },
@@ -78,7 +80,7 @@ const CONNECTOR_PRESETS: PresetItem[] = [
     name: 'slack',
     scope: 'global',
     title: 'Slack',
-    desc: 'Workspace channels, messaging, user mentions, and thread replies',
+    desc: 'Configure the connector with a Slack bot token and team ID. OAuth sign-in saves a user credential.',
     category: 'api',
     command: 'npx',
     args: ['-y', '@modelcontextprotocol/server-slack'],
@@ -196,6 +198,7 @@ const CONNECTOR_PRESETS: PresetItem[] = [
 interface ConnectorsManagerProps {
   initialScopeFilter?: 'all' | 'global' | 'project';
   embeddedInModal?: boolean;
+  showMcpAppsAction?: boolean;
 }
 
 export function formatArgsForInput(args: string[]): string {
@@ -278,6 +281,7 @@ export function parseArgsFromInput(input: string): string[] {
 export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   initialScopeFilter = 'all',
   embeddedInModal = false,
+  showMcpAppsAction = true,
 }) => {
   const {
     mcpConnectors,
@@ -305,7 +309,8 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   const [generalFeedback, setGeneralFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Discovered Host Credentials State
-  const [discoveredCreds, setDiscoveredCreds] = useState<any[]>([]);
+  const [discoveredCreds, setDiscoveredCreds] = useState<{ id: string; identifier: string; alreadyImported?: boolean }[]>([]);
+  const [isScanningCreds, setIsScanningCreds] = useState(false);
   const [isImportingCred, setIsImportingCred] = useState(false);
 
   // Claude Desktop / Claude Code JSON Import/Export State
@@ -322,9 +327,14 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   const [registryQuery, setRegistryQuery] = useState('');
   const [registryResults, setRegistryResults] = useState<any[]>([]);
   const [isSearchingRegistry, setIsSearchingRegistry] = useState(false);
-  const [mcpAppPreview, setMcpAppPreview] = useState<{ server: string; uri: string; html: string } | null>(null);
+  const [isMcpAppOpen, setIsMcpAppOpen] = useState(false);
   const [pendingElicitations, setPendingElicitations] = useState<any[]>([]);
-  const [deviceFlowPrompt, setDeviceFlowPrompt] = useState<{ user_code: string; verification_uri: string; device_code: string } | null>(null);
+  const [deviceFlowPrompt, setDeviceFlowPrompt] = useState<{ user_code: string; verification_uri: string; sessionId: string } | null>(null);
+  const [deviceFlowBusy, setDeviceFlowBusy] = useState(false);
+  const [browserAuthorization, setBrowserAuthorization] = useState<{ provider: 'github' | 'google' | 'slack'; url: string } | null>(null);
+  const [mcpAuthorization, setMcpAuthorization] = useState<{
+    cardId: string; clientId: string; requestedScope: string; busy?: boolean; url?: string; error?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isConnected) return;
@@ -367,6 +377,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   };
 
   const handleStartGitHubDeviceFlow = async () => {
+    setDeviceFlowBusy(true);
     try {
       const res = await fetch('/api/oauth/github/device', {
         method: 'POST',
@@ -374,17 +385,47 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
         body: JSON.stringify({}),
       });
       const data = await res.json();
-      if (data?.user_code && data?.verification_uri) {
+      if (res.ok && data?.user_code && data?.verification_uri && data?.sessionId) {
         setDeviceFlowPrompt({
           user_code: data.user_code,
           verification_uri: data.verification_uri,
-          device_code: data.device_code,
+          sessionId: data.sessionId,
         });
       } else {
         addToast(data?.error || 'GitHub Device Flow unavailable (missing KIN_GITHUB_CLIENT_ID)', 'error');
       }
     } catch {
       addToast('Failed to start GitHub Device Flow', 'error');
+    } finally {
+      setDeviceFlowBusy(false);
+    }
+  };
+
+  const checkGitHubDeviceFlow = async (action: 'poll' | 'cancel') => {
+    if (!deviceFlowPrompt) return;
+    setDeviceFlowBusy(true);
+    try {
+      const res = await fetch(`/api/oauth/github/device/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: deviceFlowPrompt.sessionId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.status === 'authorized') {
+        addToast('GitHub sign-in complete.', 'success');
+        setDeviceFlowPrompt(null);
+      } else if (res.ok && action === 'cancel') {
+        setDeviceFlowPrompt(null);
+      } else if (res.status === 429 || (res.ok && data?.status === 'pending')) {
+        addToast(`GitHub authorization is pending. Check again in ${data.retryAfter} seconds.`, 'info');
+      } else {
+        if ([400, 404, 410, 500].includes(res.status)) setDeviceFlowPrompt(null);
+        addToast(data?.error || 'Could not check GitHub sign-in.', 'error');
+      }
+    } catch {
+      addToast('Could not contact KIN to check GitHub sign-in.', 'error');
+    } finally {
+      setDeviceFlowBusy(false);
     }
   };
 
@@ -415,27 +456,13 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     }
   };
 
-  const handlePreviewMcpApp = async (server: string, uri: string) => {
-    try {
-      const res = await fetch(`/api/mcp/apps/read?server=${encodeURIComponent(server)}&uri=${encodeURIComponent(uri)}`);
-      if (res.ok) {
-        const data = await res.json();
-        const html = data?.contents?.[0]?.text || '<p>No HTML content returned</p>';
-        setMcpAppPreview({ server, uri, html });
-      } else {
-        const err = await res.json().catch(() => ({}));
-        addToast(err?.error || `MCP App '${uri}' unavailable on '${server}'`, 'error');
-      }
-    } catch {
-      addToast('Failed to load ui:// MCP App resource', 'error');
-    }
-  };
   const [formScope, setFormScope] = useState<'global' | 'project'>('project');
   const [formType, setFormType] = useState<'stdio' | 'http'>('stdio');
   const [formName, setFormName] = useState('');
   const [formCommand, setFormCommand] = useState('');
   const [formArgs, setFormArgs] = useState('');
   const [formUrl, setFormUrl] = useState('');
+  const [formHttpHeaders, setFormHttpHeaders] = useState('');
   const [formEnvPairs, setFormEnvPairs] = useState<Array<{ key: string; value: string; masked: boolean }>>([]);
   const [formTesting, setFormTesting] = useState(false);
   const [formTestResult, setFormTestResult] = useState<McpTestResult | null>(null);
@@ -444,17 +471,24 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
 
   useEffect(() => {
     fetchMcpConnectors();
-    fetch('/api/settings/credentials/scan-host')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && data.discovered) {
-          setDiscoveredCreds(data.discovered.filter((c: any) => !c.alreadyImported));
-        }
-      })
-      .catch((err) => {
-        console.warn('[ConnectorsManager] Host credential scan notice:', err);
-      });
   }, [fetchMcpConnectors]);
+
+  const scanLocalLogins = async () => {
+    setIsScanningCreds(true);
+    try {
+      const response = await fetch('/api/settings/credentials/scan-host');
+      if (!response.ok) throw new Error('Local credential scan failed');
+      const data = await response.json();
+      const discovered = (data.discovered as typeof discoveredCreds).filter(credential => !credential.alreadyImported);
+      setDiscoveredCreds(discovered);
+      if (discovered.length === 0) addToast('No new local logins found.', 'info');
+    } catch {
+      setDiscoveredCreds([]);
+      addToast('Could not scan for local logins.', 'error');
+    } finally {
+      setIsScanningCreds(false);
+    }
+  };
 
   const copyToClipboard = (text: string, label: string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
@@ -500,44 +534,78 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
 
   const handleOAuthSignIn = async (provider: 'github' | 'google' | 'slack') => {
     try {
-      const res = await fetch(`/api/oauth/authorize/${provider}`, { method: 'POST' });
-      if (!res.ok) {
-        throw new Error(`Failed to initiate ${provider} authentication`);
-      }
+      const desktop = isDesktopApp();
+      const res = await fetch(`/api/oauth/authorize/${provider}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openInSystemBrowser: desktop }),
+      });
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to initiate ${provider} authentication`);
+      }
       if (data.authUrl) {
-        if (!/^https?:\/\//i.test(String(data.authUrl))) {
+        if (typeof data.authUrl !== 'string' || !/^https:\/\//i.test(data.authUrl)) {
           addToast('Blocked unsafe OAuth authorization URL', 'error');
           return;
         }
-        addToast(`Opening browser to authenticate with ${provider.toUpperCase()}... Return to KIN once completed.`, 'info');
-        window.open(data.authUrl, '_blank', 'noopener,noreferrer');
+        if (desktop) {
+          addToast(`Opening your system browser for ${provider.toUpperCase()} sign-in.`, 'info');
+        } else {
+          setBrowserAuthorization({ provider, url: data.authUrl });
+        }
       }
     } catch (err: any) {
       addToast(err?.message || `Failed to sign in with ${provider}`, 'error');
     }
   };
 
-  const handleImportDiscoveredCred = async (cred: any) => {
+  const authorizeMcpConnector = async (event: React.FormEvent, connector: McpConnectorItem) => {
+    event.preventDefault();
+    const draft = mcpAuthorization;
+    if (!draft || draft.busy) return;
+    const desktop = isDesktopApp();
+    const started = { ...draft, busy: true, error: undefined, url: undefined };
+    setMcpAuthorization(started);
     try {
-      setIsImportingCred(true);
-      const res = await fetch('/api/settings/credentials/import-discovered', {
+      const response = await fetch('/api/mcp/connectors/oauth/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          provider: cred.provider,
-          keyAlias: cred.identifier,
-          token: cred.token,
+          scope: connector.scope, name: connector.name, projectId: useKinStore.getState().activeProjectId || undefined,
+          clientId: draft.clientId.trim(), requestedScope: draft.requestedScope.trim(), openInSystemBrowser: desktop,
         }),
       });
-      if (res.ok) {
-        addToast(`✓ Connected ${cred.identifier} in 1 click!`, 'success');
-        setDiscoveredCreds((prev) => prev.filter((c) => c.id !== cred.id));
-        fetchMcpConnectors();
-      } else {
-        const data = await res.json();
-        addToast(data.error || 'Failed to import credential', 'error');
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not start connector sign-in.');
+      const target = new URL(result.authUrl);
+      if (target.protocol !== 'https:' || target.username || target.password) throw new Error('Invalid authorization URL.');
+      setMcpAuthorization(current => current === started ? { ...started, busy: false, url: target.href } : current);
+    } catch (error) {
+      setMcpAuthorization(current => current === started
+        ? { ...started, busy: false, error: error instanceof Error ? error.message : 'Could not start connector sign-in.' }
+        : current);
+    }
+  };
+
+  const handleImportDiscoveredCred = async () => {
+    try {
+      setIsImportingCred(true);
+      for (const credential of discoveredCreds) {
+        const res = await fetch('/api/settings/credentials/import-discovered', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: credential.id }),
+        });
+        if (res.ok) {
+          addToast(`Saved ${credential.identifier} to the vault.`, 'success');
+          setDiscoveredCreds((prev) => prev.filter((candidate) => candidate.id !== credential.id));
+        } else {
+          const data = await res.json().catch(() => ({}));
+          addToast(data.error || `Failed to import ${credential.identifier}.`, 'error');
+        }
       }
+      await fetchMcpConnectors();
     } catch (err: any) {
       addToast(err?.message || 'Failed to import credential', 'error');
     } finally {
@@ -594,6 +662,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   };
 
   const handleOpenAdd = (preset?: PresetItem) => {
+    setFormHttpHeaders('');
     setEditingConnector(null);
     setFormError(null);
     setFormTestResult(null);
@@ -610,15 +679,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
       } else {
         setFormType('stdio');
         setFormCommand(preset.command || 'npx');
-        let initialArgs = preset.args || [];
-        if (preset.id === 'kin-standard' && globalMcpConfigPath) {
-          const isWin = globalMcpConfigPath.includes('\\');
-          const sep = isWin ? '\\' : '/';
-          const kinDir = globalMcpConfigPath.replace(/[/\\]mcp\.json$/i, '');
-          const realScript = `${kinDir}${sep}servers${sep}kin_standard_connectors.js`;
-          initialArgs = [realScript];
-        }
-        setFormArgs(formatArgsForInput(initialArgs));
+        setFormArgs(formatArgsForInput(preset.args || []));
         setFormUrl('');
         const envs = Object.entries(preset.env || {}).map(([key, val]) => ({
           key,
@@ -640,6 +701,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
   };
 
   const handleOpenEdit = (conn: McpConnectorItem) => {
+    setFormHttpHeaders('');
     setEditingConnector(conn);
     setFormError(null);
     setFormTestResult(null);
@@ -709,10 +771,25 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     });
 
     if (formType === 'http') {
+      const rawHeaders = formHttpHeaders.trim();
+      let headers: Record<string, string> | undefined;
+      if (rawHeaders) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawHeaders);
+        } catch {
+          throw new Error('Enter HTTP headers as a JSON object.');
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+            Object.values(parsed).some(value => typeof value !== 'string')) {
+          throw new Error('HTTP headers must be a JSON object with string values.');
+        }
+        headers = parsed as Record<string, string>;
+      }
       return {
         url: formUrl.trim(),
         transport: 'http' as const,
-        env: Object.keys(env).length > 0 ? env : undefined,
+        headers,
         disabled: editingConnector ? editingConnector.disabled : false,
       };
     } else {
@@ -733,7 +810,11 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     setFormError(null);
     try {
       const config = buildConfigFromForm();
-      const res = await testMcpConnector({ config, timeoutMs: 15000 });
+      const useSavedHeaders = editingConnector?.hasHttpHeaders &&
+        config.transport === 'http' && config.url === editingConnector.url && config.headers === undefined;
+      const res = await testMcpConnector(useSavedHeaders && editingConnector
+        ? { connector: { scope: editingConnector.scope, name: editingConnector.name }, timeoutMs: 15000 }
+        : { config: { ...config, name: formName.trim() }, timeoutMs: 15000 });
       setFormTestResult(res);
       if (!res.success) {
         setFormError(res.error || 'Connection failed');
@@ -793,12 +874,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     setTestingConnectorId(cardId);
     try {
       const res = await testMcpConnector({
-        config: {
-          command: conn.command,
-          args: conn.args,
-          url: conn.url,
-          env: conn.env,
-        },
+        connector: { scope: conn.scope, name: conn.name },
         timeoutMs: 12000,
       });
       setTestResults((prev) => ({ ...prev, [cardId]: res }));
@@ -866,7 +942,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
     <div className={`flex flex-col space-y-6 ${embeddedInModal ? '' : 'h-full overflow-y-auto p-6'}`}>
       {/* Top Banner & Quick Actions */}
       <div className="p-4 rounded-xl bg-kin-card border border-kin-border space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h3 className="text-sm font-bold text-kin-text flex items-center space-x-2">
               <Server className="w-4 h-4 text-emerald-400" />
@@ -877,11 +953,11 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
             </h3>
             <p className="text-xs text-kin-muted mt-1 max-w-2xl leading-relaxed">
               Connect external databases, cloud services, and developer tools to your autonomous workforce.
-              Connectors are persisted cleanly in both <strong className="text-purple-400">Project</strong> (<code className="font-mono text-purple-400">.kin/mcp.json</code>) and <strong className="text-cyan-400">Global</strong> (<code className="font-mono text-cyan-400">~/.kin/mcp.json</code>) scopes.
+              Project connectors use <code className="font-mono text-purple-400">.kin/mcp.json</code>. Global connectors belong to the current KIN profile.
             </p>
           </div>
 
-          <div className="flex items-center space-x-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={async () => {
@@ -906,25 +982,22 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
               <Globe className="w-3.5 h-3.5" />
               <span>{isSearchingRegistry ? 'Searching...' : 'Registry'}</span>
             </button>
-            {mcpConnectors.some((c) => c.status === 'active') && (
-              <button
-                type="button"
-                onClick={() => {
-                  const active = mcpConnectors.find((c) => c.status === 'active');
-                  if (active) handlePreviewMcpApp(active.name, 'ui://app/index.html');
-                }}
-                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-purple-400 text-xs font-semibold border border-purple-500/30 transition cursor-pointer"
-                title="Preview ui:// MCP App in sandboxed iframe"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>MCP App</span>
-              </button>
-            )}
+            {showMcpAppsAction && <button type="button" aria-label="Open MCP Apps" onClick={() => setIsMcpAppOpen(true)}
+              disabled={!mcpConnectors.some(connector => !connector.disabled && !connector.overridden)}
+              className="px-3 py-1.5 rounded-lg border border-kin-border text-xs font-semibold text-kin-text hover:bg-kin-cardHover disabled:opacity-50">
+              MCP Apps
+            </button>}
+            <button type="button" onClick={() => void scanLocalLogins()} disabled={isScanningCreds || isImportingCred}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-kin-text text-xs font-semibold border border-kin-border transition cursor-pointer disabled:opacity-50">
+              <Zap className="w-3.5 h-3.5" />
+              {isScanningCreds ? 'Scanning…' : 'Scan Local Logins'}
+            </button>
             <button
               type="button"
               onClick={handleStartGitHubDeviceFlow}
               className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-kin-text text-xs font-semibold border border-kin-border transition cursor-pointer"
               title="Sign in with GitHub Device Flow"
+              disabled={deviceFlowBusy || deviceFlowPrompt !== null}
             >
               <Shield className="w-3.5 h-3.5 text-emerald-400" />
               <span>GitHub SSO</span>
@@ -956,6 +1029,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
             <button
               type="button"
               onClick={() => handleOpenAdd()}
+              aria-label="Add connector"
               className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -992,8 +1066,8 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
               <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-500/15 text-cyan-400 border border-cyan-500/30">
                 GLOBAL
               </span>
-              <span className="truncate text-kin-text" title={globalMcpConfigPath || '~/.kin/mcp.json'}>
-                {globalMcpConfigPath || '~/.kin/mcp.json'}
+              <span className="truncate text-kin-text" title={globalMcpConfigPath || 'Profile mcp.json'}>
+                {globalMcpConfigPath || 'Profile mcp.json'}
               </span>
             </div>
             {globalMcpConfigPath && (
@@ -1009,6 +1083,40 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
           </div>
         </div>
       </div>
+
+      {/* GitHub Device Flow Prompt */}
+      {deviceFlowPrompt && (
+        <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-4">
+          <div className="text-xs text-kin-text">
+            Enter code <code className="px-2 py-0.5 rounded bg-kin-card border border-kin-border font-mono text-emerald-400 font-bold">{deviceFlowPrompt.user_code}</code> at{' '}
+            {/^https?:\/\//i.test(deviceFlowPrompt.verification_uri) ? (
+              <a
+                href={deviceFlowPrompt.verification_uri}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-cyan-400 underline hover:text-cyan-300"
+              >
+                {deviceFlowPrompt.verification_uri}
+              </a>
+            ) : (
+              <span className="text-cyan-400">{deviceFlowPrompt.verification_uri}</span>
+            )}
+          </div>
+          <div className="flex items-center space-x-2">
+            <button
+              type="button"
+              onClick={() => void checkGitHubDeviceFlow('poll')}
+              disabled={deviceFlowBusy}
+              className="px-3 py-1 rounded bg-emerald-600 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Verify Login
+            </button>
+            <button type="button" aria-label="Cancel GitHub sign-in" onClick={() => void checkGitHubDeviceFlow('cancel')} disabled={deviceFlowBusy} className="text-kin-muted hover:text-kin-text cursor-pointer disabled:opacity-50">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {generalFeedback && (
         <div
@@ -1051,7 +1159,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-kin-muted mt-0.5">
-                KIN found active host credentials on your machine. Connect them with 1-click without copy-pasting API keys.
+                Import these local logins into the encrypted vault.
               </p>
               <div className="flex flex-wrap gap-1.5 mt-2">
                 {discoveredCreds.map((c) => (
@@ -1066,16 +1174,12 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
           <div className="flex items-center space-x-2 shrink-0 self-end sm:self-center">
             <button
               type="button"
-              disabled={isImportingCred}
-              onClick={async () => {
-                for (const cred of discoveredCreds) {
-                  await handleImportDiscoveredCred(cred);
-                }
-              }}
+              disabled={isImportingCred || isScanningCreds}
+              onClick={() => void handleImportDiscoveredCred()}
               className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shadow-lg cursor-pointer flex items-center space-x-1.5 disabled:opacity-50"
             >
               <Zap className="w-3.5 h-3.5 fill-current" />
-              <span>Connect All in 1-Click</span>
+              <span>{isImportingCred ? 'Importing…' : 'Import All into Vault'}</span>
             </button>
           </div>
         </div>
@@ -1158,16 +1262,22 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                     <Zap className="w-3 h-3 text-emerald-400" />
                     <span>1-Click Enable</span>
                   </button>
+                ) : browserAuthorization && (preset.id === browserAuthorization.provider ||
+                    (preset.id === 'google-workspace' && browserAuthorization.provider === 'google')) ? (
+                  <a href={browserAuthorization.url} target="_blank" rel="noopener noreferrer"
+                    className="flex-1 py-1 px-2 rounded-md bg-blue-600/25 hover:bg-blue-600 text-blue-400 hover:text-white border border-blue-500/40 text-[11px] font-semibold transition text-center">
+                    Continue in Browser
+                  </a>
                 ) : (preset.id === 'github' || preset.id === 'google-workspace' || preset.id === 'slack') ? (
-                  /* 1-Click OAuth Sign-In for Cloud SaaS */
                   <button
                     type="button"
-                    onClick={() => handleOAuthSignIn(preset.id === 'google-workspace' ? 'google' : (preset.id as any))}
+                    onClick={() => void handleOAuthSignIn(preset.id === 'google-workspace' ? 'google' : preset.id as 'github' | 'slack')}
+                    aria-label={`Sign in with ${preset.title}`}
                     className="flex-1 py-1 px-2 rounded-md bg-blue-600/25 hover:bg-blue-600 text-blue-400 hover:text-white border border-blue-500/40 text-[11px] font-semibold transition cursor-pointer flex items-center justify-center space-x-1"
                     title="Sign in with OAuth via browser without typing API keys"
                   >
                     <Zap className="w-3 h-3 text-blue-400" />
-                    <span>1-Click Sign In</span>
+                    <span>Sign In</span>
                   </button>
                 ) : null}
 
@@ -1378,9 +1488,20 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                   {/* Actions & Toggles */}
                   <div className="flex items-center space-x-2 shrink-0 self-end md:self-center">
                     {/* Test Connection Button */}
+                    {!conn.disabled && !conn.overridden && conn.url?.startsWith('https://') && (
+                      <button
+                        type="button"
+                        onClick={() => setMcpAuthorization({ cardId, clientId: '', requestedScope: '' })}
+                        className="px-2 py-1 rounded-lg border border-kin-border text-xs text-kin-text hover:bg-kin-cardHover"
+                        aria-label={`Authorize ${conn.name} (${conn.scope})`}
+                      >
+                        Sign in
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCardTest(conn)}
+                      aria-label={`Test ${conn.name} (${conn.scope})`}
                       disabled={isTesting}
                       className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-kin-surface hover:bg-kin-cardHover text-kin-muted hover:text-kin-text text-xs font-semibold border border-kin-border transition cursor-pointer disabled:opacity-50"
                       title="Probe server connectivity and test tool discovery"
@@ -1470,6 +1591,36 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                 )}
 
                 {/* Expandable Tools Drawer */}
+                {mcpAuthorization?.cardId === cardId && (
+                  <form onSubmit={event => void authorizeMcpConnector(event, conn)} className="mt-3 space-y-2 border-t border-kin-border pt-3">
+                    <label className="block text-xs text-kin-text">
+                      OAuth client ID
+                      <input
+                        required maxLength={2048} value={mcpAuthorization.clientId} disabled={mcpAuthorization.busy}
+                        onChange={event => setMcpAuthorization({ ...mcpAuthorization, clientId: event.target.value })}
+                        className="mt-1 block w-full rounded border border-kin-border bg-kin-surface p-2"
+                      />
+                    </label>
+                    <label className="block text-xs text-kin-text">
+                      Requested scopes (optional)
+                      <input
+                        maxLength={2048} value={mcpAuthorization.requestedScope} disabled={mcpAuthorization.busy}
+                        onChange={event => setMcpAuthorization({ ...mcpAuthorization, requestedScope: event.target.value })}
+                        className="mt-1 block w-full rounded border border-kin-border bg-kin-surface p-2"
+                      />
+                    </label>
+                    {mcpAuthorization.error && <p role="alert" className="text-xs text-red-400">{mcpAuthorization.error}</p>}
+                    <div className="flex items-center gap-3 text-xs">
+                      <button type="submit" disabled={mcpAuthorization.busy} className="rounded bg-kin-accent px-3 py-1.5 text-kin-bg">
+                        {mcpAuthorization.busy ? 'Preparing…' : 'Prepare sign-in'}
+                      </button>
+                      {mcpAuthorization.url && (
+                        <a href={mcpAuthorization.url} target="_blank" rel="noopener noreferrer" className="text-kin-accent underline">Open authorization page</a>
+                      )}
+                      <button type="button" onClick={() => setMcpAuthorization(null)} className="text-kin-muted">Close</button>
+                    </div>
+                  </form>
+                )}
                 {conn.tools && conn.tools.length > 0 && (
                   <div className="mt-3 pt-2.5 border-t border-kin-border">
                     <button
@@ -1571,7 +1722,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
       {/* Add / Edit Drawer Modal */}
       {isEditorOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in duration-150">
-          <div className="bg-kin-surface border border-kin-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-kin-text font-sans">
+          <div role="dialog" aria-modal="true" aria-labelledby="connector-editor-title" className="bg-kin-surface border border-kin-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-kin-text font-sans">
             {/* Modal Header */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-kin-border bg-kin-card">
               <div className="flex items-center space-x-2.5">
@@ -1579,7 +1730,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                   <Server className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-kin-text">
+                  <h3 id="connector-editor-title" className="text-sm font-bold text-kin-text">
                     {editingConnector ? `Edit Connector: ${editingConnector.name}` : 'Add New MCP Connector'}
                   </h3>
                   <p className="text-xs text-kin-muted">
@@ -1661,7 +1812,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                       }`}
                     >
                       <div className="font-bold text-xs">Global Scope</div>
-                      <div className="text-[10px] font-mono text-kin-muted mt-0.5">~/.kin/mcp.json</div>
+                      <div className="text-[10px] font-mono text-kin-muted mt-0.5">Profile mcp.json</div>
                     </button>
                   </div>
                 </div>
@@ -1674,6 +1825,8 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                     <button
                       type="button"
                       onClick={() => setFormType('stdio')}
+                      aria-label="Local stdio transport"
+                      aria-pressed={formType === 'stdio'}
                       className={`p-2.5 rounded-lg text-left border transition cursor-pointer ${
                         formType === 'stdio'
                           ? 'bg-emerald-600/20 border-emerald-500 text-emerald-400'
@@ -1687,6 +1840,8 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                     <button
                       type="button"
                       onClick={() => setFormType('http')}
+                      aria-label="HTTP-SSE transport"
+                      aria-pressed={formType === 'http'}
                       className={`p-2.5 rounded-lg text-left border transition cursor-pointer ${
                         formType === 'http'
                           ? 'bg-blue-600/20 border-blue-500 text-blue-400'
@@ -1764,8 +1919,29 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                 </div>
               )}
 
-              {/* Environment Variables Key-Value Editor */}
-              <div className="space-y-2 pt-2 border-t border-kin-border">
+              {formType === 'http' && (
+                <div className="space-y-1.5">
+                  <label htmlFor="connector-http-headers" className="block text-[11px] font-bold text-kin-muted uppercase tracking-wider">
+                    HTTP headers (JSON)
+                  </label>
+                  <textarea
+                    id="connector-http-headers"
+                    value={formHttpHeaders}
+                    onChange={(e) => setFormHttpHeaders(e.target.value)}
+                    placeholder={'{"Authorization":"Bearer {{vault:credential-id}}"}'}
+                    aria-describedby="connector-http-headers-help"
+                    spellCheck={false}
+                    className="w-full min-h-16 bg-kin-card border border-kin-border rounded-lg px-3 py-2 text-xs font-mono text-kin-text"
+                  />
+                  <p id="connector-http-headers-help" className="text-[11px] text-kin-muted">
+                    {editingConnector?.hasHttpHeaders && formUrl.trim() === editingConnector.url
+                      ? 'Leave blank to keep saved headers. Enter {} to clear them.'
+                      : 'Use vault references for secret values.'}
+                  </p>
+                </div>
+              )}
+
+              {formType === 'stdio' && <div className="space-y-2 pt-2 border-t border-kin-border">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-bold text-kin-muted uppercase tracking-wider flex items-center space-x-1.5">
                     <Shield className="w-3.5 h-3.5 text-amber-400" />
@@ -1825,7 +2001,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                     ))}
                   </div>
                 )}
-              </div>
+              </div>}
 
               {/* Drawer Modal Action Footer */}
               <div className="flex items-center justify-between pt-4 border-t border-kin-border">
@@ -1879,56 +2055,6 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
       )}
 
       {/* Claude Desktop / Claude Code JSON Import/Export Modal */}
-      {/* Pending MCP Elicitations & GitHub Device Flow Prompt */}
-      {deviceFlowPrompt && (
-        <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-500/40 flex items-center justify-between gap-4">
-          <div className="text-xs text-kin-text">
-            Enter code <code className="px-2 py-0.5 rounded bg-kin-card border border-kin-border font-mono text-emerald-400 font-bold">{deviceFlowPrompt.user_code}</code> at{' '}
-            {/^https?:\/\//i.test(deviceFlowPrompt.verification_uri) ? (
-              <a
-                href={deviceFlowPrompt.verification_uri}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-cyan-400 underline hover:text-cyan-300"
-              >
-                {deviceFlowPrompt.verification_uri}
-              </a>
-            ) : (
-              <span className="text-cyan-400">{deviceFlowPrompt.verification_uri}</span>
-            )}
-          </div>
-          <div className="flex items-center space-x-2">
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const res = await fetch('/api/oauth/github/device/poll', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ deviceCode: deviceFlowPrompt.device_code }),
-                  });
-                  const d = await res.json().catch(() => ({}));
-                  if (res.ok && d?.access_token) {
-                    addToast('GitHub Device Flow authorized!', 'success');
-                    setDeviceFlowPrompt(null);
-                  } else {
-                    addToast(d?.error_description || d?.error || `Waiting for authorization (HTTP ${res.status})...`, 'info');
-                  }
-                } catch {
-                  addToast('Failed to poll GitHub Device Flow status', 'error');
-                }
-              }}
-              className="px-3 py-1 rounded bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
-            >
-              Verify Login
-            </button>
-            <button type="button" onClick={() => setDeviceFlowPrompt(null)} className="text-kin-muted hover:text-kin-text cursor-pointer">
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
       {pendingElicitations.length > 0 && (
         <div className="p-4 rounded-xl bg-amber-950/20 border border-amber-500/40 space-y-2">
           <div className="text-xs font-bold text-amber-300">Pending MCP Elicitations</div>
@@ -2012,32 +2138,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
         </div>
       )}
 
-      {/* Sandboxed ui:// MCP App Preview Modal */}
-      {mcpAppPreview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-3xl rounded-2xl bg-kin-surface border border-kin-border overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-kin-border">
-              <div className="text-xs font-bold text-kin-text">
-                MCP App: <span className="text-cyan-400 font-mono">{mcpAppPreview.server}</span> ({mcpAppPreview.uri})
-              </div>
-              <button
-                type="button"
-                onClick={() => setMcpAppPreview(null)}
-                className="text-kin-muted hover:text-kin-text cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <iframe
-              title={`MCP App ${mcpAppPreview.uri}`}
-              sandbox="allow-scripts"
-              srcDoc={mcpAppPreview.html}
-              style={{ backgroundColor: '#ffffff' }}
-              className="w-full h-[460px] bg-kin-surface border-0"
-            />
-          </div>
-        </div>
-      )}
+      {isMcpAppOpen && <McpAppPreviewDialog connectors={mcpConnectors.filter(connector => !connector.disabled && !connector.overridden)} onClose={() => setIsMcpAppOpen(false)} />}
 
       {isJsonModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
@@ -2069,7 +2170,7 @@ export const ConnectorsManager: React.FC<ConnectorsManagerProps> = ({
                     className="bg-kin-card border border-kin-border text-xs text-kin-text rounded px-2 py-1 font-mono"
                   >
                     <option value="project">Project Scope (.kin/mcp.json)</option>
-                    <option value="global">Global Scope (~/.kin/mcp.json)</option>
+                    <option value="global">Global Scope (current profile)</option>
                   </select>
                 </div>
               </div>

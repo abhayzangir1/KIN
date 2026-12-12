@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -8,6 +9,7 @@ import { ModelGateway } from '../src/execution/model_gateway.js';
 import { AgentLoopRunner } from '../src/kernel/agent_loop.js';
 import { AgentKernel } from '../src/kernel/agent_kernel.js';
 import { AgentRepository } from '../src/domain/agent_repository.js';
+import { TaskRepository } from '../src/domain/task_repository.js';
 import { MemoryRepository } from '../src/storage/memory_repository.js';
 
 describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, States & Concurrency', () => {
@@ -175,6 +177,57 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
         runId
       );
       expect(runRow!.state).toBe('cancelled');
+    });
+
+    it('counts one retry for a reclaimed lease and preserves a newer run for the same agent', async () => {
+      await server.start();
+      const db = server.getDatabase();
+      const tasks = new TaskRepository(db);
+      const now = Date.now();
+      const agentId = 'agent-boss';
+      tasks.createGoal({
+        id: 'watchdog-goal', projectId: 'proj-kin', title: 'Watchdog recovery', description: '',
+        acceptanceCriteria: [], status: 'active', createdAt: now, updatedAt: now,
+      });
+      const createTask = (taskId: string) => tasks.createTask({
+        id: taskId, goalId: 'watchdog-goal', title: taskId, status: 'ready', createdAt: now, updatedAt: now,
+      });
+      const createRun = (runId: string, taskId: string, heartbeat: number) => db.execute(
+        `INSERT INTO agent_runs (id, agent_id, project_id, task_id, state, heartbeat_at, created_at)
+         VALUES (?, ?, 'proj-kin', ?, 'running', ?, ?)`, runId, agentId, taskId, heartbeat, heartbeat
+      );
+
+      createTask('expired-task');
+      createRun('expired-run', 'expired-task', now - 400_000);
+      expect(tasks.claimTaskWithLease('expired-task', agentId, 'expired-run')).toBe(true);
+      db.execute('UPDATE tasks SET lease_expires_at = ? WHERE id = ?', now - 1000, 'expired-task');
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'expired-run' })]);
+      expect(tasks.getTask('expired-task')).toMatchObject({ status: 'ready', retryCount: 1 });
+      expect(tasks.getTask('expired-task')?.claimedByRunId).toBeUndefined();
+      expect(server.runSupervisorSelfHealing()).toEqual([]);
+      expect(tasks.getTask('expired-task')?.retryCount).toBe(1);
+
+      createTask('review-task');
+      createRun('crashed-owner', 'review-task', now - 400_000);
+      expect(tasks.claimTaskWithLease('review-task', agentId, 'crashed-owner')).toBe(true);
+      db.execute('UPDATE tasks SET retry_count = 4 WHERE id = ?', 'review-task');
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'crashed-owner' })]);
+      expect(tasks.getTask('review-task')).toMatchObject({ status: 'review', assignedAgentId: agentId, retryCount: 5 });
+      expect(tasks.getTask('review-task')?.claimedByRunId).toBeUndefined();
+
+      createTask('reassigned-task');
+      createRun('older-run', 'reassigned-task', now - 400_000);
+      createRun('new-owner', 'reassigned-task', now);
+      expect(tasks.claimTaskWithLease('reassigned-task', agentId, 'new-owner')).toBe(true);
+      server.activeAgentExecutions.set(agentId, {
+        agentId, channelId: 'chan-main', startedAt: now, runId: 'new-owner',
+      });
+      expect(server.runSupervisorSelfHealing()).toEqual([expect.objectContaining({ id: 'older-run' })]);
+      expect(db.queryOne("SELECT state FROM agent_runs WHERE id = 'older-run'")).toEqual({ state: 'cancelled' });
+      expect(server.activeAgentExecutions.get(agentId)?.runId).toBe('new-owner');
+      expect(tasks.getTask('reassigned-task')).toMatchObject({
+        status: 'running', claimedByRunId: 'new-owner', retryCount: 0,
+      });
     });
   });
 
@@ -525,16 +578,14 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
     const rootDir = path.resolve(__dirname, '..', '..');
     const binaryExt = process.platform === 'win32' ? '.exe' : '';
 
-    // Check custom env var or default deployment path if it exists on host
-    const configuredDeployedDir = process.env.KIN_DEPLOYED_DIR || (process.platform === 'win32' && fs.existsSync('D:\\KIN-App') ? 'D:\\KIN-App' : undefined);
-    const hasDeployedDir = !!(configuredDeployedDir && fs.existsSync(configuredDeployedDir));
+    const configuredDeployedDir = process.env.KIN_DEPLOYED_DIR?.trim();
 
     // Resolve artifacts from deployedDir if present, or fall back to repository distribution paths
-    const coreExeCandidates = hasDeployedDir
+    const coreExeCandidates = configuredDeployedDir
       ? [
-          path.join(configuredDeployedDir!, `kin-core${binaryExt}`),
-          path.join(configuredDeployedDir!, 'kin-core.exe'),
-          path.join(configuredDeployedDir!, 'kin-core'),
+          path.join(configuredDeployedDir, `kin-core${binaryExt}`),
+          path.join(configuredDeployedDir, 'kin-core.exe'),
+          path.join(configuredDeployedDir, 'kin-core'),
         ]
       : [
           path.resolve(rootDir, 'src-tauri', 'binaries', `kin-core${binaryExt}`),
@@ -546,11 +597,11 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
         ];
     const resolvedCoreExe = coreExeCandidates.find((p) => fs.existsSync(p));
 
-    const desktopExeCandidates = hasDeployedDir
+    const desktopExeCandidates = configuredDeployedDir
       ? [
-          path.join(configuredDeployedDir!, `kin-desktop${binaryExt}`),
-          path.join(configuredDeployedDir!, 'kin-desktop.exe'),
-          path.join(configuredDeployedDir!, 'kin-desktop'),
+          path.join(configuredDeployedDir, `kin-desktop${binaryExt}`),
+          path.join(configuredDeployedDir, 'kin-desktop.exe'),
+          path.join(configuredDeployedDir, 'kin-desktop'),
         ]
       : [
           path.resolve(rootDir, 'src-tauri', 'target', 'release', `kin-desktop${binaryExt}`),
@@ -560,17 +611,17 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
         ];
     const resolvedDesktopExe = desktopExeCandidates.find((p) => fs.existsSync(p));
 
-    const schemaSqlCandidates = hasDeployedDir
-      ? [path.join(configuredDeployedDir!, 'schema.sql')]
+    const schemaSqlCandidates = configuredDeployedDir
+      ? [path.join(configuredDeployedDir, 'schema.sql')]
       : [
           path.resolve(rootDir, 'src-tauri', 'binaries', 'schema.sql'),
           path.resolve(rootDir, 'core', 'binaries', 'schema.sql'),
           path.resolve(rootDir, 'core', 'src', 'storage', 'schema.sql'),
         ];
-    const resolvedSchemaSql = schemaSqlCandidates.find((p) => fs.existsSync(p)) || path.resolve(rootDir, 'core', 'src', 'storage', 'schema.sql');
+    const resolvedSchemaSql = schemaSqlCandidates.find((p) => fs.existsSync(p));
 
     it('verifies all 3 target production deployment artifacts exist (or repository fallbacks when deployedDir is absent)', () => {
-      if (hasDeployedDir) {
+      if (configuredDeployedDir) {
         expect(resolvedDesktopExe && fs.existsSync(resolvedDesktopExe)).toBe(true);
         expect(resolvedCoreExe && fs.existsSync(resolvedCoreExe)).toBe(true);
         expect(resolvedSchemaSql && fs.existsSync(resolvedSchemaSql)).toBe(true);
@@ -592,17 +643,15 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
       }
     });
 
-    it('verifies deployed artifact sizes meet minimum specifications (>90MB core, >9MB desktop) or fallback targets', () => {
-      if (hasDeployedDir && resolvedDesktopExe && resolvedCoreExe && resolvedSchemaSql) {
+    it('checks artifact sizes in the configured deployment or for available repository artifacts', () => {
+      if (configuredDeployedDir) {
+        assert.ok(resolvedDesktopExe && resolvedCoreExe && resolvedSchemaSql, 'Configured deployment must contain both executables and schema.sql.');
         const desktopStats = fs.statSync(resolvedDesktopExe);
         const coreStats = fs.statSync(resolvedCoreExe);
         const schemaStats = fs.statSync(resolvedSchemaSql);
 
-        // core > 90MB (90,000,000 bytes) or SEA packaged > 50MB
         expect(coreStats.size).toBeGreaterThan(50_000_000);
-        // desktop > 9MB (9,000,000 bytes)
         expect(desktopStats.size).toBeGreaterThan(9_000_000);
-        // schema.sql non-empty
         expect(schemaStats.size).toBeGreaterThan(10_000);
       } else {
         // CI runner / fallback checks
@@ -622,10 +671,8 @@ describe('Adversarial Verification Suite (Challenger 2): Runtime Execution, Stat
     });
 
     it('verifies schema.sql contains the authoritative table schemas', () => {
-      const activeSchemaPath = (resolvedSchemaSql && fs.existsSync(resolvedSchemaSql))
-        ? resolvedSchemaSql
-        : path.resolve(rootDir, 'core', 'src', 'storage', 'schema.sql');
-      const schemaContent = fs.readFileSync(activeSchemaPath, 'utf8').replace(/\r\n/g, '\n');
+      assert.ok(resolvedSchemaSql, 'The deployment or source checkout must contain schema.sql.');
+      const schemaContent = fs.readFileSync(resolvedSchemaSql, 'utf8').replace(/\r\n/g, '\n');
       expect(schemaContent).toContain('CREATE TABLE IF NOT EXISTS agent_runs');
       expect(schemaContent).toContain('CREATE TABLE IF NOT EXISTS agent_identities');
       expect(schemaContent).toContain('CREATE TABLE IF NOT EXISTS workspaces');

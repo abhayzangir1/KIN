@@ -63,8 +63,9 @@ export class MigrationRunner {
     // Determine path to schema.sql safely across ESM, CJS, and bundled environments
     let currentDir = process.cwd();
     try {
-      if (typeof import.meta !== 'undefined' && (import.meta as any)?.url) {
-        currentDir = path.dirname(fileURLToPath((import.meta as any).url));
+      const moduleUrl = import.meta.url;
+      if (moduleUrl) {
+        currentDir = path.dirname(fileURLToPath(moduleUrl));
       } else if (typeof __dirname !== 'undefined') {
         currentDir = __dirname;
       }
@@ -103,10 +104,11 @@ export class MigrationRunner {
     }
 
     // Defensive guard against stale disk schema copies:
-    // If EMBEDDED_SCHEMA_SQL has newer features (e.g. xai/azure provider types or key_fingerprint)
+    // If EMBEDDED_SCHEMA_SQL has newer features (e.g. provider types or credential accounting)
     // that are missing from schemaSql on disk, always prefer authoritative EMBEDDED_SCHEMA_SQL.
     if (EMBEDDED_SCHEMA_SQL && EMBEDDED_SCHEMA_SQL.trim().length > 0) {
-      if (!schemaSql || (!schemaSql.includes('xai') && EMBEDDED_SCHEMA_SQL.includes('xai'))) {
+      if (!schemaSql || ['xai', 'usage_month_start', 'external_content_requires_approval'].some(feature =>
+        !schemaSql.includes(feature) && EMBEDDED_SCHEMA_SQL.includes(feature))) {
         schemaSql = EMBEDDED_SCHEMA_SQL;
       }
     }
@@ -293,12 +295,19 @@ export class MigrationRunner {
 
       // Pre-migration: agent_runs table channel_id, trigger_message_id, quota_paused state & columns
       if (existingTables.includes('agent_runs')) {
+        const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
+        if (!runCols.includes('external_content_requires_approval')) {
+          this.db.exec(`
+            ALTER TABLE agent_runs ADD COLUMN external_content_requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (external_content_requires_approval IN (0, 1));
+            UPDATE agent_runs SET external_content_requires_approval = 1
+            WHERE state NOT IN ('completed', 'failed', 'cancelled');
+          `);
+        }
         const agentRunsSql = this.db.queryOne<{ sql: string }>(
           "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_runs';"
         )?.sql || '';
 
         if (!agentRunsSql.includes('cancelling') || !agentRunsSql.includes('interrupted') || !agentRunsSql.includes('quota_paused')) {
-          const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
           const hasModelId = runCols.includes('model_id');
           const hasChannelId = runCols.includes('channel_id');
           const hasTriggerMsgId = runCols.includes('trigger_message_id');
@@ -323,17 +332,17 @@ export class MigrationRunner {
               interrupted_turn INTEGER DEFAULT 0,
               model_id TEXT,
               priority INTEGER DEFAULT 50,
+              external_content_requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (external_content_requires_approval IN (0, 1)),
               created_at INTEGER NOT NULL,
               completed_at INTEGER
             );
-            INSERT INTO agent_runs_dg_tmp (id, agent_id, project_id, parent_run_id, task_id, channel_id, trigger_message_id, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, quota_resets_at, interrupted_turn, model_id, priority, created_at, completed_at)
-            SELECT id, agent_id, project_id, parent_run_id, task_id, ${hasChannelId ? 'channel_id' : 'NULL'}, ${hasTriggerMsgId ? 'trigger_message_id' : 'NULL'}, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, ${hasQuotaResetsAt ? 'quota_resets_at' : 'NULL'}, ${hasInterruptedTurn ? 'interrupted_turn' : '0'}, ${hasModelId ? 'model_id' : 'NULL'}, ${hasPriority ? 'COALESCE(priority, 50)' : '50'}, created_at, completed_at
+            INSERT INTO agent_runs_dg_tmp (id, agent_id, project_id, parent_run_id, task_id, channel_id, trigger_message_id, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, quota_resets_at, interrupted_turn, model_id, priority, external_content_requires_approval, created_at, completed_at)
+            SELECT id, agent_id, project_id, parent_run_id, task_id, ${hasChannelId ? 'channel_id' : 'NULL'}, ${hasTriggerMsgId ? 'trigger_message_id' : 'NULL'}, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, ${hasQuotaResetsAt ? 'quota_resets_at' : 'NULL'}, ${hasInterruptedTurn ? 'interrupted_turn' : '0'}, ${hasModelId ? 'model_id' : 'NULL'}, ${hasPriority ? 'COALESCE(priority, 50)' : '50'}, external_content_requires_approval, created_at, completed_at
             FROM agent_runs;
             DROP TABLE agent_runs;
             ALTER TABLE agent_runs_dg_tmp RENAME TO agent_runs;
           `);
         } else {
-          const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
           if (!runCols.includes('channel_id')) {
             this.db.exec('ALTER TABLE agent_runs ADD COLUMN channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL;');
           }
@@ -525,7 +534,7 @@ export class MigrationRunner {
         }
       }
 
-      // Pre-migration: managed_credentials table masked_key, base_url, and key_fingerprint columns
+      // Pre-migration: managed_credentials metadata and accounting period
       if (existingTables.includes('managed_credentials')) {
         const credCols = this.db.query<{ name: string }>("PRAGMA table_info(managed_credentials);").map((c) => c.name);
         if (!credCols.includes('masked_key')) {
@@ -536,6 +545,11 @@ export class MigrationRunner {
         }
         if (!credCols.includes('key_fingerprint')) {
           this.db.exec('ALTER TABLE managed_credentials ADD COLUMN key_fingerprint TEXT;');
+        }
+        if (!credCols.includes('usage_month_start')) {
+          this.db.exec('ALTER TABLE managed_credentials ADD COLUMN usage_month_start INTEGER;');
+          // Existing usage has no reliable month. Retain it through the current UTC month.
+          this.db.exec("UPDATE managed_credentials SET usage_month_start = unixepoch('now', 'start of month') * 1000;");
         }
       }
 
@@ -614,7 +628,13 @@ export class MigrationRunner {
         ['name', 'TEXT'],
         ['exact_timing', 'BOOLEAN NOT NULL DEFAULT 0'],
         ['jitter_seconds', 'INTEGER DEFAULT 0'],
+        ['dispatch_claim_id', 'TEXT'],
+        ['dispatch_owner_pid', 'INTEGER'],
+        ['requested_target_agent_id', 'TEXT'],
       ]);
+      if (existingTables.includes('schedules')) {
+        this.db.exec('UPDATE schedules SET requested_target_agent_id = target_agent_id WHERE requested_target_agent_id IS NULL AND target_agent_id IS NOT NULL;');
+      }
 
       // Ensure updated FTS5 triggers on v1 -> v2 upgrades and idempotent missing-row backfill
       this.db.exec(`

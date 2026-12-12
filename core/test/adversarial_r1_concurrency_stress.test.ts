@@ -220,6 +220,12 @@ describe('R1: Adversarial Concurrency & Stress Testing Suite', () => {
       // Wait 60ms for lease to expire
       await new Promise((r) => setTimeout(r, 60));
 
+      // Expiration itself ends ownership, even before the next worker claims the task.
+      const expiredLease = taskRepo.getTask(taskId)?.leaseExpiresAt;
+      expect(taskRepo.renewTaskLease(taskId, 'run-worker-0', 300000)).toBe(false);
+      expect(taskRepo.renewTaskLease(taskId, 'run-worker-0', 300000, taskRepo.getFenceToken(taskId))).toBe(false);
+      expect(taskRepo.getTask(taskId)?.leaseExpiresAt).toBe(expiredLease);
+
       // Worker 2 (run-worker-1) claims after expiry -> must succeed because lease expired
       const claim2 = taskRepo.claimTaskWithLease(taskId, 'agent-worker-0', 'run-worker-1', 300000);
       expect(claim2).toBe(true);

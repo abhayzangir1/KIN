@@ -6,7 +6,7 @@
 **Status:** Technical Requirements & Architecture Specification (sections marked target/suggested describe design specifications; implemented behavior is tracked in `PROJECT_STATUS.md`)
 **Platform:** Tauri 2 desktop — Windows, macOS, Linux
 **Runtime model:** Tauri shell + Rust native boundary + local TypeScript/Node core (Modular Local Monolith)
-**Target Runtimes:** Node.js >=22.5.0, TypeScript 5.8+, SQLite 3 (WAL Mode via `node:sqlite`), React 18, Vite 6, Tauri 2, Ollama
+**Target Runtimes:** Node.js >=24.12.0, TypeScript 5.8+, SQLite 3 (WAL Mode via `node:sqlite`), React 18, Vite 6, Tauri 2, Ollama
 **Persistence:** SQLite 3 (WAL mode) + local filesystem
 **Source strategy:** Native KIN domain, selective reuse/adapters for external runtime patterns
 
@@ -165,7 +165,7 @@ No optional framework becomes the authority for these product concerns.
 ## Persistence
 
 - SQLite in WAL mode (`node:sqlite` `DatabaseSync`)
-- FTS5 (`memories_fts`, `messages_fts`) + Float32 BLOB cosine similarity fused via Reciprocal Rank Fusion (RRF)
+- Memory retrieval combines `memories_fts` BM25 ranks with cosine similarity over Float32 BLOB embeddings using Reciprocal Rank Fusion (RRF). The schema maintains `messages_fts` when messages change. Channel message search has no runtime caller.
 - local filesystem for artifacts, spill, project workspaces and caches
 
 ## Model layer
@@ -204,7 +204,7 @@ No optional framework becomes the authority for these product concerns.
 
 ```text
 core/src/
-├── api/            # OAuth 2.0/2.1 & Device Flow handlers
+├── api/            # Provider authorization, GitHub Device Flow, and MCP OAuth metadata discovery
 ├── automation/     # SchedulerService & DST-safe cron calendar
 ├── browser/        # Puppeteer + CDP AXTree/SoM browser controller
 ├── computer/       # Windows UIA/SendInput desktop controller & supervisor
@@ -338,8 +338,8 @@ Implemented schema (`core/src/storage/schema.sql`) comprises **36 tables** (**34
 - foreign keys (`PRAGMA foreign_keys = ON`);
 - transactional writes for related state changes;
 - indexes for task/agent/channel/event lookup;
-- FTS5 for lexical retrieval;
-- optional vector extension for semantic retrieval;
+- `memories_fts` for lexical memory retrieval;
+- TypeScript cosine scoring over stored Float32 embeddings when the caller supplies a query embedding;
 - schema migrations with versioning;
 - online backup (`VACUUM INTO`) and staged restore support.
 
@@ -1015,7 +1015,7 @@ Use scoped roots per project/agent/run where needed.
 
 ## Secrets
 
-Secrets are stored through the system credential manager/keychain where supported.
+Provider credentials are stored as AES-GCM ciphertext in SQLite. On Windows, file-backed vault keys use current-user DPAPI. Linux and macOS currently use an owner-only key file. This protects a copied Windows key file outside the account that encrypted it. Processes running as that account remain within the profile's trust boundary.
 
 Secrets must not be injected into general conversation context when a tool can access them directly.
 

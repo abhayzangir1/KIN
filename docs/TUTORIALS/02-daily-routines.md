@@ -9,7 +9,7 @@ KIN includes a native background automation scheduler that runs independently of
 Unlike cloud SaaS platforms that require webhooks or external cron daemons, KIN's scheduler runs as an internal service (`core/src/automation/scheduler.ts`) backed by SQLite:
 - **Durable Persistence**: All schedules are written to the `schedules` table (and attempt logs to `event_journal`) in WAL mode.
 - **Precision Calendar**: Uses a robust five-field cron parser (`core/src/automation/cron_calendar.ts`) to compute exact future timestamps.
-- **Daemon Resilience**: If the daemon or computer restarts, KIN recovers missed or pending schedules upon startup and executes overdue triggers according to configurable catch-up policies.
+- **Daemon Resilience**: The running daemon checks due schedules and calculates cron occurrences in its host time zone. Review the attempt history before retrying an interrupted run.
 
 ```
 [Cron Calendar / Interval Parser]

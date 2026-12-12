@@ -527,6 +527,27 @@ describe('Adversarial Security Invariants & Audit Regressions', () => {
     expect(check2.error).toContain('Tampered event record detected');
   });
 
+  it('EventLedger appends to the committed tail after the enclosing transaction rolls back', () => {
+    const db = new KinDatabase(':memory:');
+    try {
+      new MigrationRunner(db).runMigrations();
+      const ledger = EventLedger.initialize(db);
+      const append = (entityId: string) => ledger.record({ eventType: 'TASK_CREATED', entityType: 'task', entityId, payload: {} });
+      append('first');
+      expect(() => db.transactionSync(() => {
+        append('rolled-back');
+        throw new Error('fixture rollback');
+      })).toThrow('fixture rollback');
+      append('second');
+      expect(db.query('SELECT entity_id FROM event_journal ORDER BY id')).toEqual([
+        { entity_id: 'first' }, { entity_id: 'second' },
+      ]);
+      expect(ledger.verifyChainIntegrity()).toMatchObject({ valid: true, verifiedCount: 2 });
+    } finally {
+      db.close();
+    }
+  });
+
   it('TaskRepository detects and blocks dependency cycles in task DAGs', () => {
     const db = new KinDatabase(':memory:');
     new MigrationRunner(db).runMigrations();

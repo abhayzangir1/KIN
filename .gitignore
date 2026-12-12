@@ -44,7 +44,9 @@ KIN_COMPREHENSIVE_AUDIT_AND_FIX_PLAN.md
 *launch*
 *marketing*
 *draft*
+!/scripts/assemble-release-draft.mjs
 docs/PRODUCT_COPY_DRAFTS.md
+!/core/test/source_launcher.test.ts
 
 # Local-only audit, specifications, archives and runtime-inspection material
 /KIN_AUDIT*.md

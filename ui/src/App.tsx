@@ -6,7 +6,7 @@ import { AgentInspector } from './components/AgentInspector.js';
 import { ToastContainer } from './components/ToastContainer.js';
 import { ModelOnboardingBanner } from './components/ModelOnboardingBanner.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
-import { useKinStore } from './store/kinStore.js';
+import { invokeDesktop, isDesktopApp, useKinStore } from './store/kinStore.js';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts.js';
 import { applyThemeToDom } from './utils/themeEngine.js';
 
@@ -59,8 +59,10 @@ export const App: React.FC = () => {
   const isConnected = useKinStore((s) => s.isConnected);
   const isFetchingState = useKinStore((s) => s.isFetchingState);
   const isLoadingModels = useKinStore((s) => s.isLoadingModels);
-  const availableModels = useKinStore((s) => s.availableModels);
-  const ollamaStatus = useKinStore((s) => s.ollamaStatus);
+  const hasReadyModel = useKinStore((s) =>
+    s.availableModels.some((model) => model.configured === true && model.validated === true)
+    || (s.ollamaStatus.online && s.ollamaStatus.models.length > 0)
+  );
   const projectAnalytics = useKinStore((s) => s.projectAnalytics);
   const tasks = useKinStore((s) => s.tasks);
   const mcpConnectors = useKinStore((s) => s.mcpConnectors);
@@ -85,7 +87,6 @@ export const App: React.FC = () => {
   const previewFile = useKinStore((s) => s.previewFile);
   const projects = useKinStore((s) => s.projects);
   const activeProjectId = useKinStore((s) => s.activeProjectId);
-  const addToast = useKinStore((s) => s.addToast);
 
   const [windowWidth, setWindowWidth] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 1280
@@ -107,73 +108,51 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isConnected || isFetchingState || isLoadingModels) return;
     const state = useKinStore.getState();
-    const hasModels = (availableModels?.length ?? 0) > 0 || Boolean(ollamaStatus?.online);
     let dismissed = false;
     try { dismissed = window.localStorage.getItem('kin_onboarding_dismissed') === '1'; } catch {}
-    if (!hasModels && !dismissed && !state.isOnboardingWizardOpen) {
+    if (!hasReadyModel && !dismissed && !state.isOnboardingWizardOpen) {
       state.setOnboardingWizardOpen(true);
     }
-  }, [isConnected, isFetchingState, isLoadingModels, availableModels.length, ollamaStatus?.online]);
+  }, [isConnected, isFetchingState, isLoadingModels, hasReadyModel]);
 
-  // Synchronized startup execution: ensure fetchState and initSSE execute once when the daemon confirms readiness
-  const isStartedRef = useRef(false);
+  const [startupError, setStartupError] = useState<string | null>(null);
+  const [startingDaemon, setStartingDaemon] = useState(false);
+  const connectionAttempt = useRef(0);
+  const desktopStartup = useRef<Promise<void> | null>(null);
 
-  const startApp = useCallback(() => {
-    if (isStartedRef.current) return;
-    isStartedRef.current = true;
-    (window as any).kinStore = useKinStore;
-    fetchState();
-    initSSE();
+  const connect = useCallback(async () => {
+    const attempt = ++connectionAttempt.current;
+    if (isDesktopApp()) {
+      setStartingDaemon(true);
+      setStartupError(null);
+      desktopStartup.current ??= invokeDesktop<void>('start_core_daemon').finally(() => {
+        desktopStartup.current = null;
+      });
+      try {
+        await desktopStartup.current;
+      } catch (error) {
+        if (attempt === connectionAttempt.current) {
+          const detail = typeof error === 'string' ? error : error instanceof Error ? error.message : 'Failed to start KIN Core.';
+          setStartupError(detail);
+        }
+        return;
+      } finally {
+        if (attempt === connectionAttempt.current) setStartingDaemon(false);
+      }
+    }
+    if (attempt === connectionAttempt.current) {
+      void fetchState();
+      void initSSE();
+    }
   }, [fetchState, initSSE]);
 
-  // Listen to native Tauri supervisor daemon events (daemon-ready, daemon-error) or startup in browser
   useEffect(() => {
-    let unlistenReady: (() => void) | undefined;
-    let unlistenError: (() => void) | undefined;
-    let fallbackTimer: any = null;
-
-    const setupStartup = async () => {
-      try {
-        const tauriEvent =
-          (window as any).__TAURI__?.event ||
-          (window as any).__TAURI_INTERNALS__?.event;
-
-        if (tauriEvent?.listen) {
-          unlistenReady = await tauriEvent.listen('daemon-ready', () => {
-            console.log('[KIN APP] Received daemon-ready event from Tauri supervisor');
-            startApp();
-          });
-          unlistenError = await tauriEvent.listen('daemon-error', (event: any) => {
-            console.error('[KIN APP] Received daemon-error event from Tauri supervisor:', event?.payload);
-            addToast(`Daemon Startup Alert: ${event?.payload || 'Failed to initialize core daemon'}`, 'error');
-          });
-          // Fallback guard: in case daemon-ready already fired before listener registered
-          fallbackTimer = setTimeout(() => {
-            if (!isStartedRef.current) {
-              console.log('[KIN APP] Fallback startup timer triggered');
-              startApp();
-            }
-          }, 2500);
-        } else {
-          // Browser environment without Tauri
-          startApp();
-        }
-      } catch (err) {
-        console.debug('[KIN APP] Tauri event listener setup skipped, starting app:', err);
-        startApp();
-      }
-    };
-
-    setupStartup();
-
+    void connect();
     return () => {
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-      if (unlistenReady) unlistenReady();
-      if (unlistenError) unlistenError();
+      connectionAttempt.current++;
       closeSSE();
-      isStartedRef.current = false;
     };
-  }, [startApp, closeSSE, addToast]);
+  }, [connect, closeSSE]);
 
   return (
     <ErrorBoundary name="KIN Root Workspace">
@@ -190,13 +169,13 @@ export const App: React.FC = () => {
             <div className="flex items-center space-x-2">
               <span className="w-2 h-2 rounded-full bg-amber-500 dark:bg-amber-400 animate-ping" />
               <span className="font-semibold text-amber-800 dark:text-amber-300">KIN Core Daemon Disconnected</span>
-              <span className="text-amber-700/80 dark:text-amber-400/70 text-[11px] hidden sm:inline">— Attempting automatic reconnection...</span>
+              {startupError ? <span role="alert">{startupError}</span> : (
+                <span role="status">{startingDaemon ? 'Starting KIN Core…' : 'Connecting to KIN Core…'}</span>
+              )}
             </div>
             <button
-              onClick={() => {
-                fetchState();
-                initSSE();
-              }}
+              onClick={() => void connect()}
+              disabled={startingDaemon}
               className="px-2.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 border border-amber-500/40 text-[11px] font-medium transition cursor-pointer flex items-center space-x-1"
               title="Manually retry connection to KIN Core Daemon"
             >
@@ -213,7 +192,7 @@ export const App: React.FC = () => {
 
         {/* Compact Screen Slide-Over Inspector Drawer (< 1100px) */}
         {isInspectorOpen && isCompact && (
-          <div className="fixed inset-0 z-40 flex justify-end animate-fadeIn">
+          <div className="fixed inset-0 z-[55] flex justify-end animate-fadeIn">
             <div
               className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity"
               onClick={() => setInspectorOpen(false)}
@@ -321,7 +300,7 @@ export const App: React.FC = () => {
           <Suspense fallback={null}>
             <TokenPairingModal />
             <OnboardingWizardModal />
-            <CommandPalette isOpen={isCommandPaletteOpen} onClose={closeCommandPalette} />
+            {isCommandPaletteOpen && <CommandPalette onClose={closeCommandPalette} />}
           </Suspense>
           <ToastContainer />
         </ErrorBoundary>

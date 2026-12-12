@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { CoreServer } from '../src/server/core_server.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -657,14 +657,35 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
   });
 
   it('POST /api/projects/:id/git/review triggers AI code review of changed files', async () => {
-    const reviewRes = await fetch(`http://127.0.0.1:${port}/api/projects/proj-kin/git/review`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: 'package.json' }),
+    const tracked = path.join(testProjectDir, 'README.md');
+    const original = fs.readFileSync(tracked);
+    const originalInvoke = server.modelGateway.invoke.bind(server.modelGateway);
+    const isReview = (content?: string) => content?.includes('Review the following git diff for file `README.md`');
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async params => {
+      if (!isReview(params.messages[0]?.content)) return originalInvoke(params);
+      return {
+        provider: 'ollama', modelId: 'ollama/fixture', durationMs: 1,
+        content: 'NEEDS CHANGES', tokensUsed: { promptTokens: 10, completionTokens: 2, totalTokens: 12 },
+      };
     });
-    expect(reviewRes.status).toBe(200);
-    const reviewData: any = await reviewRes.json();
-    expect(reviewData.review).toBeDefined();
+    try {
+      fs.unlinkSync(tracked);
+      const reviewRes = await fetch(`http://127.0.0.1:${port}/api/projects/proj-kin/git/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'README.md' }),
+      });
+      expect(reviewRes.status).toBe(200);
+      expect(await reviewRes.json()).toMatchObject({ review: 'NEEDS CHANGES', verdict: 'CHANGES_REQUESTED' });
+      const reviewCalls = invoke.mock.calls.filter(([params]) => isReview(params.messages[0]?.content));
+      expect(reviewCalls).toEqual([[expect.objectContaining({
+        disableFallback: true,
+        messages: [expect.objectContaining({ content: expect.stringContaining('deleted file mode') })],
+      })]]);
+    } finally {
+      invoke.mockRestore();
+      fs.writeFileSync(tracked, original);
+    }
   }, 150000);
 
   it('Rejects prefix-collision directory traversal attempts outside project jail', async () => {
@@ -954,15 +975,13 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
     (server as any).workspaceRepo.addChannelMember(dmChannelId, agentAId);
     (server as any).workspaceRepo.addChannelMember(dmChannelId, agentBId);
 
-    // Mock modelGateway on server to return a message without completion token
-    const origModelGateway = (server as any).modelGateway;
-    (server as any).modelGateway = {
-      invoke: async () => ({
-        content: 'Responding to peer without completion token',
-        tokensUsed: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-        durationMs: 25,
-      }),
-    };
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async ({ modelId }) => ({
+      content: 'Responding to peer without completion token',
+      modelId,
+      provider: 'ollama',
+      tokensUsed: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+      durationMs: 25,
+    }));
 
     const notifications: any[] = [];
     const origBroadcast = (server as any).broadcastEvent.bind(server);
@@ -987,12 +1006,13 @@ describe('KIN Phase 1/2: Core IPC Server Integration & Authoritative State', () 
       // Execute response with recursionDepth = 5 to trigger ceiling
       await (server as any).executeAgentResponse(agentAIdentity, dmChannelId, triggerMsg, 5);
 
+      expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'ollama/llama3' }));
       const ceilingNotif = notifications.find((n) => n.type === 'peer_dm_turn_limit');
       expect(ceilingNotif).toBeDefined();
       expect(ceilingNotif.channelId).toBe(dmChannelId);
       expect(ceilingNotif.message).toContain('Turn depth ceiling reached');
     } finally {
-      (server as any).modelGateway = origModelGateway;
+      invoke.mockRestore();
       (server as any).broadcastEvent = origBroadcast;
     }
   });

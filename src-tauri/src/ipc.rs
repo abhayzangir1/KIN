@@ -4,54 +4,21 @@
 // ============================================================================
 
 use crate::supervisor::ProcessSupervisor;
-use std::env;
-use std::path::PathBuf;
 
-pub fn resolve_ipc_token_from_candidates(candidates: &[PathBuf]) -> Result<String, String> {
-    for path in candidates {
-        if path.is_file() {
-            if let Ok(token) = std::fs::read_to_string(path) {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    return Ok(trimmed.to_string());
-                }
-            }
-        }
+#[tauri::command]
+pub async fn start_core_daemon() -> Result<(), String> {
+    let result = tauri::async_runtime::spawn_blocking(ProcessSupervisor::spawn_core_daemon_if_needed)
+        .await
+        .map_err(|error| format!("Daemon startup failed: {error}"))?;
+    if let Err(error) = &result {
+        crate::log_diagnostic(&format!("[KIN WARNING] Daemon startup failed: {error}"));
     }
-
-    Err("IPC authentication token not found in .kin directory".to_string())
+    result
 }
 
 #[tauri::command]
 pub fn get_ipc_token() -> Result<String, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    };
-
-    if let Ok(env_dir) = env::var("KIN_DATA_DIR") {
-        if !env_dir.trim().is_empty() {
-            let p = PathBuf::from(env_dir.trim());
-            push_unique(p.join("ipc_auth.token"));
-            push_unique(p.join(".kin").join("ipc_auth.token"));
-        }
-    }
-
-    let supervisor_dir = ProcessSupervisor::resolve_data_dir();
-    push_unique(supervisor_dir.join("ipc_auth.token"));
-    push_unique(supervisor_dir.join(".kin").join("ipc_auth.token"));
-
-    #[cfg(debug_assertions)]
-    {
-        let current_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        push_unique(current_dir.join(".kin").join("ipc_auth.token"));
-        push_unique(current_dir.join("..").join(".kin").join("ipc_auth.token"));
-        push_unique(current_dir.join("ipc_auth.token"));
-    }
-
-    resolve_ipc_token_from_candidates(&candidates)
+    ProcessSupervisor::ready_ipc_token().ok_or_else(|| "The desktop daemon has not completed verification".to_string())
 }
 
 pub fn windows_pick_folder_script() -> &'static str {

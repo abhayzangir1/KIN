@@ -3,7 +3,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as vm from 'node:vm';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { CoreServer } from '../src/server/core_server.js';
 import { OAuthHandler } from '../src/api/oauth_handler.js';
 import { EgressBlockedError } from '../src/security/egress_policy.js';
@@ -17,6 +20,7 @@ import { ToolEngine } from '../src/execution/tool_engine.js';
 import { KinDatabase } from '../src/storage/db.js';
 import { MigrationRunner } from '../src/storage/migration_runner.js';
 import { CredentialScanner } from '../src/security/credential_scanner.js';
+import { Sentinel } from '../src/security/sentinel.js';
 
 describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regressions', () => {
   let tempDir: string;
@@ -57,6 +61,44 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       expect(registryCalls).toHaveLength(0);
     } finally {
       await server.stop();
+    }
+  });
+
+  it('keeps MCP registry requests on the vetted URL when a registry responds with a redirect', async () => {
+    const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
+    const port = await server.start();
+    let requests = 0;
+    let redirected = 0;
+    const peer = createServer((request, response) => {
+      if (request.url === '/redirected') {
+        redirected++;
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"servers":[]}');
+      } else {
+        requests++;
+        response.writeHead(302, { Location: '/redirected' }).end();
+      }
+    });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    const peerPort = (peer.address() as { port: number }).port;
+    const actualFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      return actualFetch(String(input).startsWith('https://registry.modelcontextprotocol.io/')
+        ? `http://127.0.0.1:${peerPort}/registry`
+        : input, init);
+    });
+    try {
+      server.egressConsent.masterEgressEnabled = true;
+      const response = await fetch(`http://127.0.0.1:${port}/api/mcp/registry?q=fixture`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ source: 'offline_fallback', servers: [] });
+      expect(requests).toBe(1);
+      expect(redirected).toBe(0);
+    } finally {
+      const closed = once(peer, 'close');
+      peer.close();
+      peer.closeAllConnections();
+      await Promise.all([closed, server.stop()]);
     }
   });
 
@@ -323,6 +365,25 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         createdAt: now + 2,
       });
       expect(events.some((e) => e.event === 'message:created' && String(e.payload?.content).includes('Turn limit of 12 reached'))).toBe(true);
+      expect(server.taskRepo.getTask(taskId)).toMatchObject({ status: 'ready', retryCount: 1, claimedByRunId: undefined });
+
+      events.length = 0;
+      let replacementFence: number | undefined;
+      vi.spyOn(server.agentLoopRunner, 'execute').mockImplementationOnce(async () => {
+        server.getDatabase().execute('UPDATE tasks SET lease_expires_at = ? WHERE id = ?', Date.now() - 1, taskId);
+        if (server.taskRepo.claimTaskWithLease(taskId, boss.id, 'run-replacement', 60_000)) {
+          replacementFence = server.taskRepo.getFenceToken(taskId);
+        }
+        return { finalContent: '', turnCount: 12, actions: [], maxTurnsReached: true, success: false };
+      });
+      await server.executeAgentResponse(boss, channel.id, {
+        id: 'msg-max-turns-after-handover', channelId: channel.id, senderId: 'user-operator', senderType: 'human',
+        content: 'Check the newly claimed task', taskId, createdAt: now + 3,
+      });
+      expect(replacementFence).toBeDefined();
+      expect(server.taskRepo.getFenceToken(taskId)).toBe(replacementFence);
+      expect(server.taskRepo.getTask(taskId)).toMatchObject({ status: 'running', retryCount: 1, claimedByRunId: 'run-replacement' });
+      expect(events.some(({ event, payload }) => event === 'task:updated' && payload.taskId === taskId && payload.status === 'ready')).toBe(false);
     } finally {
       await server.stop();
     }
@@ -390,9 +451,216 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     }
   });
 
+  it.each([
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: true },
+    { actual: 7, expected: 7, mode: 'FULL_ACCESS', taint: 'none', completes: true },
+    { actual: 0, expected: 7, mode: 'FULL_ACCESS', taint: 'none', completes: false },
+    { actual: 7, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: false },
+    { actual: 0, expected: 0, mode: 'AUTO', taint: 'none', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: false, tightenPolicy: true },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'run', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'stored', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'parent', completes: false },
+  ])('verifies exit $actual against $expected in $mode mode with taint=$taint', async ({ actual, expected, mode, taint, completes, tightenPolicy }) => {
+    const repoPath = path.join(tempDir, 'verification workspace');
+    fs.mkdirSync(repoPath);
+    const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: repoPath, requireIpcAuth: false });
+    await server.start();
+
+    try {
+      const boss = server.agentRepo.listIdentitiesByProject('proj-kin').find(agent => agent.isOrchestrator)!;
+      const channel = server.workspaceRepo.listChannels('proj-kin')[0];
+      const now = Date.now();
+      const goalId = 'goal-command-evidence';
+      const taskId = 'task-command-evidence';
+      const command = process.platform === 'win32' ? `exit /b ${actual}` : `exit ${actual}`;
+
+      server.goalRepo.createGoal({
+        id: goalId, projectId: 'proj-kin', title: 'Verify command evidence', description: '',
+        acceptanceCriteria: [], status: 'active', createdAt: now, updatedAt: now,
+      });
+      server.taskRepo.createTask({
+        id: taskId, goalId, title: 'Verify exit code', description: '', status: 'ready',
+        assignedAgentId: boss.id, retryCount: 0, createdAt: now, updatedAt: now,
+        verificationSpec: { command, expectedExitCode: expected, expectedArtifactType: 'test_output' },
+      });
+      const workspaceId = server.workspaceRepo.getProject('proj-kin')!.workspaceId;
+      server.db.execute('UPDATE workspaces SET default_autonomy_mode = ? WHERE id = ?', mode, workspaceId);
+      const model = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async () => {
+        if (tightenPolicy) {
+          server.db.execute("UPDATE workspaces SET default_autonomy_mode = 'AUTO' WHERE id = ?", workspaceId);
+        }
+        return {
+          content: 'Fixture task output', modelId: 'ollama/fixture', provider: 'ollama', durationMs: 0,
+          tokensUsed: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        };
+      });
+      const sentinel = Sentinel.getInstance();
+      const parent = taint === 'parent' ? server.kernel.spawnRun({ agentId: boss.id, projectId: 'proj-kin' }) : undefined;
+      if (parent) sentinel.markRunTainted(parent.id, 'fetchUrl');
+      const events = vi.spyOn(server, 'broadcastEvent');
+      const execute = server.agentLoopRunner.execute.bind(server.agentLoopRunner);
+      const execution = vi.spyOn(server.agentLoopRunner, 'execute').mockImplementation(async options => {
+        if (taint === 'run') sentinel.markRunTainted(options.runId, 'fetchUrl');
+        if (taint === 'stored') {
+          sentinel.markRunTainted(options.runId, 'fetchUrl', server.db);
+          sentinel.clearRunTaint(options.runId);
+        }
+        const result = await execute(options);
+        expect(sentinel.isRunTainted(options.runId)).toBe(taint === 'run');
+        return result;
+      });
+
+      await server.executeAgentResponse(boss, channel.id, {
+        id: 'msg-command-evidence', channelId: channel.id, senderId: 'user-operator',
+        senderType: 'human', content: 'Run the verification command', taskId, createdAt: now + 1,
+      }, 0, undefined, undefined, 'ollama/fixture', parent?.id);
+
+      expect(model).toHaveBeenCalledTimes(1);
+      expect(execution).toHaveBeenCalledTimes(1);
+      const runId = execution.mock.calls[0][0].runId;
+      expect(server.kernel.getRun(runId)?.state).toBe('completed');
+      expect(sentinel.isRunTainted(runId)).toBe(false);
+      expect(server.taskRepo.getTask(taskId)?.status).toBe(completes ? 'completed' : 'review');
+      const evidence = server.db.query<{ content_uri: string; verified: number; type: string }>(
+        'SELECT content_uri, verified, type FROM evidence WHERE task_id = ?', taskId,
+      );
+      const logs = path.join(repoPath, '.kin', 'verification_logs');
+      if (completes) {
+        expect(evidence).toHaveLength(1);
+        expect(evidence[0]).toMatchObject({ verified: 1, type: 'test_output' });
+        const uri = new URL(evidence[0].content_uri);
+        const output = fs.readFileSync(uri, 'utf8');
+        expect(output).toBe(`Command exited with expected code ${actual}`);
+        expect(uri.searchParams.get('sha256')).toBe(createHash('sha256').update(output).digest('hex'));
+      } else {
+        expect(evidence).toHaveLength(0);
+        expect(fs.existsSync(logs)).toBe(false);
+      }
+      if (taint !== 'none' || mode === 'AUTO' || tightenPolicy) {
+        expect(events).toHaveBeenCalledWith('task:updated', {
+          taskId, status: 'review', reason: 'The task verification command requires operator approval.',
+        });
+      }
+      if (parent) {
+        server.kernel.transitionState(parent.id, 'waiting_for_approval');
+        expect(sentinel.isRunTainted(parent.id)).toBe(true);
+        server.kernel.transitionState(parent.id, 'cancelled');
+        expect(sentinel.isRunTainted(parent.id)).toBe(false);
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
   // ============================================================================
   // 6. SEA/static nosniff + CORS & unassigned specialist whole-word boundary
   // ============================================================================
+  it.each([false, true])('keeps MCP approval requirements across reopen for an observation with isError=%s', async isError => {
+    const options = { port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true };
+    const initial = new CoreServer(options);
+    let ids!: { agent: string; parent: string; child: string; clean: string };
+    try {
+      await initial.start();
+      const agent = initial.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!;
+      const parent = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      const child = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin', parentRunId: parent.id });
+      const clean = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      ids = { agent: agent.id, parent: parent.id, child: child.id, clean: clean.id };
+      const fixture = vi.spyOn(initial.getMcpClient(), 'callTool').mockResolvedValue({
+        content: [{ type: 'text', text: 'Synthetic connector observation' }], isError,
+      });
+      const observation = await initial.getToolGateway().executeTool('mcp_call', {
+        serverName: 'fixture', toolName: 'read',
+      }, { runId: parent.id, agentId: agent.id, worktreeRoot: tempDir, autonomyMode: 'FULL_ACCESS', allowedCapabilities: ['*'] });
+      expect(fixture).toHaveBeenCalledTimes(1);
+      expect(observation).toMatchObject({ success: !isError, output: [{ text: 'Synthetic connector observation' }] });
+      initial.kernel.transitionState(parent.id, 'completed');
+      expect(Sentinel.getInstance().isRunTainted(parent.id)).toBe(false);
+    } finally {
+      await initial.stop();
+    }
+
+    const reopened = new CoreServer(options);
+    try {
+      await reopened.start();
+      const verify = (runId: string) => Sentinel.getInstance().evaluate({
+        runId, agentId: ids.agent, toolName: 'execute_command', params: { command: 'echo fixture' },
+        riskLevel: 'HIGH', autonomyMode: 'FULL_ACCESS', agentCapabilities: ['*'],
+      }, reopened.db);
+      expect(verify(ids.parent).requiresApproval).toBe(true);
+      expect(verify(ids.child).reason).toContain('TAINT ESCALATION');
+      expect(verify(ids.clean)).toMatchObject({ allowed: true, requiresApproval: false });
+      const result = await reopened.getToolGateway().executeTool('executeShell', { command: 'echo fixture' }, {
+        runId: ids.child, agentId: ids.agent, worktreeRoot: tempDir, autonomyMode: 'FULL_ACCESS', allowedCapabilities: ['*'],
+      });
+      expect(result).toMatchObject({ success: false, requiresApproval: true, error: expect.stringContaining('TAINT ESCALATION') });
+    } finally {
+      await reopened.stop();
+    }
+  });
+
+  it('preserves approval requirements for active runs upgraded from a schema without taint state', async () => {
+    const options = { port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true };
+    const initial = new CoreServer(options);
+    let oldActive!: string;
+    let oldTerminal!: string;
+    let agentId!: string;
+    try {
+      agentId = initial.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!.id;
+      const spawn = () => initial.kernel.spawnRun({ agentId, projectId: 'proj-kin' }).id;
+      oldActive = spawn();
+      oldTerminal = spawn();
+      initial.kernel.transitionState(oldTerminal, 'completed');
+      initial.db.exec('ALTER TABLE agent_runs DROP COLUMN external_content_requires_approval');
+    } finally {
+      await initial.stop();
+    }
+    const upgraded = new CoreServer(options);
+    try {
+      const created = upgraded.kernel.spawnRun({ agentId, projectId: 'proj-kin' }).id;
+      const flags = (id: string) => upgraded.db.queryOne<{ external_content_requires_approval: number }>(
+        'SELECT external_content_requires_approval FROM agent_runs WHERE id = ?', id,
+      )?.external_content_requires_approval;
+      expect(flags(oldActive)).toBe(1);
+      expect(flags(oldTerminal)).toBe(0);
+      expect(flags(created)).toBe(0);
+      new MigrationRunner(upgraded.db).runMigrations();
+      expect(flags(created)).toBe(0);
+    } finally {
+      await upgraded.stop();
+    }
+  });
+
+  it('clears taint only for quota-paused runs cancelled by recovery', async () => {
+    const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true });
+    const port = await server.start();
+    const sentinel = Sentinel.getInstance();
+
+    try {
+      const agent = server.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!;
+      const paused = server.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      const active = server.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      server.kernel.transitionState(paused.id, 'quota_paused');
+      sentinel.markRunTainted(paused.id, 'fetchUrl');
+      sentinel.markRunTainted(active.id, 'fetchUrl');
+
+      const response = await fetch(`http://127.0.0.1:${port}/api/system/recovery/clear-quota`, {
+        method: 'POST',
+        headers: { 'x-ipc-token': server.getIpcAuthToken() },
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ success: true, count: 1 });
+      expect(server.kernel.getRun(paused.id)).toMatchObject({ state: 'cancelled', completedAt: expect.any(Number) });
+      expect(sentinel.isRunTainted(paused.id)).toBe(false);
+      expect(server.kernel.getRun(active.id)?.state).toBe('running');
+      expect(sentinel.isRunTainted(active.id)).toBe(true);
+      server.kernel.transitionState(active.id, 'cancelled');
+    } finally {
+      await server.stop();
+    }
+  });
+
   it('6. Static responses include X-Content-Type-Options: nosniff + CORS and unassigned specialist check uses word boundaries', async () => {
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const port = await server.start();
@@ -572,10 +840,13 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         now
       );
       let capturedSignal: AbortSignal | undefined;
-      vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async (params: any) => {
-        capturedSignal = params.signal;
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-        return { content: 'late', modelId: params.modelId, usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+      vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async ({ signal }) => {
+        capturedSignal = signal;
+        if (!signal) throw new Error('Side query did not pass an AbortSignal');
+        return new Promise((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
       });
       const btwRes = await fetch(`http://127.0.0.1:${port}/api/channels/${channel.id}/messages`, {
         method: 'POST',
@@ -583,9 +854,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         body: JSON.stringify({ content: '/btw quick status?' }),
       });
       expect(btwRes.status).toBe(201);
-      await new Promise((r) => setTimeout(r, 1750));
-      expect(capturedSignal).toBeDefined();
-      expect(capturedSignal?.aborted).toBe(true);
+      await expect.poll(() => capturedSignal?.reason, { timeout: 5000 }).toBe('btw_timeout');
 
       // 8c. /fork emits message:created (not channel:message)
       const events: Array<{ event: string; payload: any }> = [];
@@ -600,9 +869,11 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         body: JSON.stringify({ content: '/fork test-branch' }),
       });
       expect(forkRes.status).toBe(201);
-      await new Promise((r) => setTimeout(r, 200));
+      await expect.poll(() => events.find(({ event, payload }) =>
+        event === 'message:created' && payload?.channelId === channel.id && payload?.senderType === 'agent'
+        && /^(Forked branch|Worktree fork failed)/.test(payload.content),
+      ), { timeout: 5000 }).toBeDefined();
       expect(events.some((e) => e.event === 'channel:message')).toBe(false);
-      expect(events.some((e) => e.event === 'message:created' && e.payload?.senderType === 'agent')).toBe(true);
     } finally {
       await server.stop();
     }
@@ -817,6 +1088,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       });
       expect(res.status).toBe(200);
       expect(server.modelGateway.getCustomEndpoint('discover-leak-prov')?.apiKey).toBeUndefined();
+      expect(server.modelGateway.getCustomEndpoint('discover-leak-prov')?.requiresCredential).toBe(true);
       expect(server.modelGateway.resolveApiKey('discover-leak-prov', undefined)).toBeUndefined();
       expect(server.modelGateway.resolveApiKey('discover-leak-prov', 'ungranted-agent')).toBeUndefined();
       expect(server.modelGateway.resolveApiKey('discover-leak-prov', 'system')).toBeUndefined();
@@ -829,6 +1101,8 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       expect(gw.resolveApiKey('custom-guarded', undefined)).toBeUndefined();
       expect(gw.resolveApiKey('custom-guarded', 'ungranted-agent')).toBeUndefined();
       expect(gw.resolveApiKey('custom-guarded', 'agent-granted')).toBe('sk-granted-only');
+      expect(gw.getModelAccess('custom-guarded/fixture', 'ungranted-agent')).toBe('credential_required');
+      expect(gw.getModelAccess('custom-guarded/fixture', 'agent-granted')).toBe('allowed');
     } finally {
       await server.stop();
     }
@@ -891,6 +1165,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     const server = new CoreServer({ port: 0, dbPath, requireIpcAuth: false });
     const port = await server.start();
     const channel = server.workspaceRepo.listChannels('proj-kin')[0];
+    const answeringAgent = server.agentRepo.listIdentitiesByProject('proj-kin').find((agent) => agent.isOrchestrator)!;
     server.egressConsent.masterEgressEnabled = true;
     const now = Date.now();
     server.db.execute(
@@ -906,7 +1181,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     const invokeStarted = new Promise<void>((r) => {
       invokeStartedResolve = r;
     });
-    vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async (params: any) => {
+    const invoke = vi.spyOn(server.modelGateway, 'invoke').mockImplementation(async (params: any) => {
       capturedSignal = params.signal;
       invokeStartedResolve();
       await new Promise<void>((resolve) => {
@@ -925,6 +1200,11 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     await invokeStarted;
     expect(capturedSignal).toBeDefined();
     expect(capturedSignal?.aborted).toBe(false);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      modelId: answeringAgent.activeModelId,
+      callerAgentId: answeringAgent.id,
+      disableFallback: true,
+    }));
 
     await server.stop();
     expect(capturedSignal?.aborted).toBe(true);
@@ -1131,7 +1411,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       expect(server.db.queryOne<any>('SELECT id FROM providers WHERE id = ?', 'mycustom')?.id).toBe('mycustom');
       expect(server.db.queryOne<any>('SELECT provider_id FROM models WHERE id = ?', 'my-local-llm')?.provider_id).toBe('mycustom');
 
-      // verify-key failure cleanup also matches canonical lowercase provider
+      // A failed verification returns the canonical provider and preserves saved models.
       server.db.execute(
         `INSERT OR REPLACE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
          VALUES ('openai', 'OpenAI', 'openai', NULL, 'managed', 1, ?)`,
@@ -1157,7 +1437,8 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
           body: JSON.stringify({ provider: '  OpenAI  ', apiKey: 'sk-bad-1234567890' }),
         });
         expect(verifyRes.status).toBe(200);
-        expect(server.db.queryOne('SELECT id FROM models WHERE provider_id = ?', 'openai')).toBeUndefined();
+        expect(await verifyRes.json()).toMatchObject({ working: false, provider: 'openai' });
+        expect(server.db.queryOne('SELECT id FROM models WHERE id = ?', 'openai/gpt-4o-stale')).toMatchObject({ id: 'openai/gpt-4o-stale' });
       } finally {
         verifySpy.mockRestore();
       }
@@ -1314,7 +1595,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       const updatedProv = server.db.queryOne<any>('SELECT base_url FROM providers WHERE id = ?', 'LegacyProv');
       expect(updatedProv?.base_url).toBe('https://new.example/v1');
 
-      // 2) POST /api/models/verify-key (working: true) with padded mixed-case provider persists models cleanly under canonical 'openai'
+      // 2) Verification returns the discovered models without adding them to the saved catalog.
       server.db.execute(
         `INSERT OR REPLACE INTO providers (id, name, provider_type, base_url, api_key_ref, is_active, created_at)
          VALUES ('openai', 'OpenAI', 'openai', NULL, 'managed', 1, ?)`,
@@ -1353,15 +1634,17 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
           body: JSON.stringify({ provider: '  OpenAI  ', apiKey: 'sk-good-1234567890' }),
         });
         expect(verifyRes.status).toBe(200);
-        const m1 = server.db.queryOne<any>('SELECT id, provider_id FROM models WHERE id = ?', 'openai/gpt-4o-mini');
-        const m2 = server.db.queryOne<any>('SELECT id, provider_id FROM models WHERE id = ?', 'openai/gpt-4o-verified');
-        expect(m1?.provider_id).toBe('openai');
-        expect(m2?.provider_id).toBe('openai');
+        expect(await verifyRes.json()).toMatchObject({ working: true, provider: 'openai', models: [
+          { id: 'openai/gpt-4o-mini' }, { id: 'openai/gpt-4o-verified' },
+        ] });
+        expect(server.db.queryOne('SELECT id FROM models WHERE id = ?', 'openai/gpt-4o-verified')).toBeUndefined();
       } finally {
         verifySpy.mockRestore();
       }
 
       // 3) POST /api/models/discover with padded mixed-case provider updates canonical 'openai' without wiping existing models or FK errors
+      server.db.execute(`INSERT INTO models (id, provider_id, name, context_window, max_output_tokens, created_at)
+        VALUES ('openai/gpt-4o-mini', 'openai', 'Existing GPT-4o Mini', 128000, 4096, ?)`, now);
       const discoverSpy = vi.spyOn(server.modelGateway, 'fetchProviderModels').mockResolvedValue([
         {
           id: 'openai/gpt-4.1',
@@ -1384,7 +1667,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         expect(discoverBody.success).toBe(true);
         expect(discoverBody.count).toBe(1);
         expect(server.db.queryOne<any>('SELECT provider_id FROM models WHERE id = ?', 'openai/gpt-4.1')?.provider_id).toBe('openai');
-        // Existing verified model must be preserved (UPDATE providers instead of DELETE+INSERT cascade)
+        // Updating a provider during discovery must preserve previously saved models.
         expect(server.db.queryOne<any>('SELECT id FROM models WHERE id = ?', 'openai/gpt-4o-mini')?.id).toBe('openai/gpt-4o-mini');
         expect(server.db.queryOne<any>('SELECT id FROM providers WHERE id = ?', '  OpenAI  ')).toBeUndefined();
       } finally {
@@ -4242,7 +4525,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     }
   });
 
-  it('38. CoreServer with defaultRepoPath isolates repoRoot and cleans up @Boss worktrees and feat/kin-* branches when model is unavailable', async () => {
+  it('38. CoreServer marks failed model runs terminal and cleans up isolated @Boss worktrees and branches', async () => {
     const tempGitRepo = path.join(tempDir, 'isolated-git-repo');
     fs.mkdirSync(tempGitRepo, { recursive: true });
     childProcess.execSync('git init --initial-branch=main', { cwd: tempGitRepo, stdio: 'ignore' });
@@ -4273,6 +4556,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
         }),
       });
       expect(msgRes.status).toBe(201);
+      const { message } = await msgRes.json();
 
       // Wait for the @Boss run to hit Model Unavailable and finish teardown
       const deadline = Date.now() + 8000;
@@ -4289,6 +4573,9 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       }
       expect(agentNoticeFound).toBe(true);
       expect(server.inFlightExecutions.size).toBe(0);
+      expect(server.getDatabase().queryOne(
+        'SELECT state, completed_at FROM agent_runs WHERE trigger_message_id = ?', message.id
+      )).toMatchObject({ state: 'failed', completed_at: expect.any(Number) });
 
       // Strictly assert 0 leftover worktree directories and 0 feat/kin-* branches BEFORE server.stop()
       const wtDir = path.join(tempGitRepo, '.kin', 'worktrees');

@@ -111,11 +111,13 @@ describe('Milestones 17 & 18: Desktop Supervisor, Runtime Automation & Frontend 
       expect(content).toContain('avoid opening redundant secondary backend fallback dialogs');
     });
 
-    it('verifies App.tsx listens to Tauri daemon-ready and daemon-error webview events', () => {
+    it('wires native startup and the reconnect action to the same connection path and renders startup errors', () => {
       const content = fs.readFileSync(appPath, 'utf8');
-      expect(content).toContain("listen('daemon-ready'");
-      expect(content).toContain("listen('daemon-error'");
-      expect(content).toContain('Daemon Startup Alert:');
+      expect(content).toContain("invokeDesktop<void>('start_core_daemon')");
+      expect(content).toContain('await desktopStartup.current');
+      expect(content).toMatch(/useEffect\(\(\) => \{\s+void connect\(\)/);
+      expect(content).toContain('onClick={() => void connect()}');
+      expect(content).toContain('<span role="alert">{startupError}</span>');
     });
 
     it('verifies SettingsModal displays dynamic host platform, daemon port, and frontend server', () => {
