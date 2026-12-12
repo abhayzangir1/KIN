@@ -104,6 +104,8 @@ export function hasDirectMessageCompletionToken(text: string): boolean {
   return false;
 }
 
+const MCP_CALL_ALIASES = new Set(['mcp:call', 'mcp_call', 'mcpCall']);
+
 export interface ToolExecutionContext {
   runId: string;
   agentId: string;
@@ -1156,7 +1158,7 @@ export class ToolGateway {
       return { primary: 'mcp:call', aliases };
     }
 
-    if (toolName === 'mcp:call' || toolName === 'mcp_call' || toolName === 'mcpCall') {
+    if (MCP_CALL_ALIASES.has(toolName)) {
       return { primary: 'mcp:call', aliases: ['mcp:call', 'mcp', toolName, '*'] };
     }
 
@@ -1524,7 +1526,7 @@ export class ToolGateway {
       autonomyMode: context.autonomyMode,
       agentCapabilities: effectiveCapabilities,
       authorizationToken: context.approvalToken,
-    });
+    }, this.db);
 
     if (!sentinelResult.allowed) {
       const res: ToolInvocationResult<T> = {
@@ -1597,11 +1599,12 @@ export class ToolGateway {
         rawResult.output = SecretBroker.getInstance().sanitizePayload(rawResult.output);
       }
 
-      // 3b. Mark run tainted if tool ingested external web or MCP content
+      // Error results can still contain an external observation.
       if (
-        rawResult.success &&
+        (rawResult.success || rawResult.output != null) &&
         context.runId &&
         (toolName.startsWith('mcp__') ||
+          MCP_CALL_ALIASES.has(toolName) ||
           toolName === 'fetchUrl' ||
           toolName === 'fetch_url' ||
           toolName === 'webSearch' ||
@@ -1609,10 +1612,11 @@ export class ToolGateway {
           toolName === 'browser' ||
           toolName === 'browserNavigate' ||
           toolName === 'browserInspect' ||
+          toolName === 'browserScreenshot' ||
           toolName === 'browserEvaluate' ||
           toolName === 'browserStep')
       ) {
-        sentinel.markRunTainted(context.runId, toolName);
+        sentinel.markRunTainted(context.runId, toolName, this.db);
       }
 
       // 3c. Deterministic PostToolUse hooks on mutating/shell tools
@@ -1671,7 +1675,7 @@ export class ToolGateway {
     }
 
     // Dynamic MCP Tool Invocation (mcp:call or mcp_call)
-    if (toolName === 'mcp:call' || toolName === 'mcp_call' || toolName === 'mcpCall') {
+    if (MCP_CALL_ALIASES.has(toolName)) {
       if (!this.mcpClient) {
         throw new Error(`MCP Client is not configured in ToolGateway.`);
       }

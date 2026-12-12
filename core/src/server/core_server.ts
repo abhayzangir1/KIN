@@ -4436,7 +4436,7 @@ export class CoreServer {
                     riskLevel: 'HIGH',
                     autonomyMode: verificationWorkspace?.defaultAutonomyMode ?? 'AUTO',
                     agentCapabilities: agentCaps,
-                  });
+                  }, this.db);
                   if (!decision.allowed) {
                     reviewReason = 'The task verification command was blocked by policy.';
                     throw new Error(`Verification command blocked by Sentinel: ${decision.reason}`);

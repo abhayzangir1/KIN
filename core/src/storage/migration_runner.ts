@@ -107,7 +107,7 @@ export class MigrationRunner {
     // If EMBEDDED_SCHEMA_SQL has newer features (e.g. provider types or credential accounting)
     // that are missing from schemaSql on disk, always prefer authoritative EMBEDDED_SCHEMA_SQL.
     if (EMBEDDED_SCHEMA_SQL && EMBEDDED_SCHEMA_SQL.trim().length > 0) {
-      if (!schemaSql || ['xai', 'usage_month_start'].some(feature =>
+      if (!schemaSql || ['xai', 'usage_month_start', 'external_content_requires_approval'].some(feature =>
         !schemaSql.includes(feature) && EMBEDDED_SCHEMA_SQL.includes(feature))) {
         schemaSql = EMBEDDED_SCHEMA_SQL;
       }
@@ -295,12 +295,19 @@ export class MigrationRunner {
 
       // Pre-migration: agent_runs table channel_id, trigger_message_id, quota_paused state & columns
       if (existingTables.includes('agent_runs')) {
+        const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
+        if (!runCols.includes('external_content_requires_approval')) {
+          this.db.exec(`
+            ALTER TABLE agent_runs ADD COLUMN external_content_requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (external_content_requires_approval IN (0, 1));
+            UPDATE agent_runs SET external_content_requires_approval = 1
+            WHERE state NOT IN ('completed', 'failed', 'cancelled');
+          `);
+        }
         const agentRunsSql = this.db.queryOne<{ sql: string }>(
           "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_runs';"
         )?.sql || '';
 
         if (!agentRunsSql.includes('cancelling') || !agentRunsSql.includes('interrupted') || !agentRunsSql.includes('quota_paused')) {
-          const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
           const hasModelId = runCols.includes('model_id');
           const hasChannelId = runCols.includes('channel_id');
           const hasTriggerMsgId = runCols.includes('trigger_message_id');
@@ -325,17 +332,17 @@ export class MigrationRunner {
               interrupted_turn INTEGER DEFAULT 0,
               model_id TEXT,
               priority INTEGER DEFAULT 50,
+              external_content_requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (external_content_requires_approval IN (0, 1)),
               created_at INTEGER NOT NULL,
               completed_at INTEGER
             );
-            INSERT INTO agent_runs_dg_tmp (id, agent_id, project_id, parent_run_id, task_id, channel_id, trigger_message_id, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, quota_resets_at, interrupted_turn, model_id, priority, created_at, completed_at)
-            SELECT id, agent_id, project_id, parent_run_id, task_id, ${hasChannelId ? 'channel_id' : 'NULL'}, ${hasTriggerMsgId ? 'trigger_message_id' : 'NULL'}, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, ${hasQuotaResetsAt ? 'quota_resets_at' : 'NULL'}, ${hasInterruptedTurn ? 'interrupted_turn' : '0'}, ${hasModelId ? 'model_id' : 'NULL'}, ${hasPriority ? 'COALESCE(priority, 50)' : '50'}, created_at, completed_at
+            INSERT INTO agent_runs_dg_tmp (id, agent_id, project_id, parent_run_id, task_id, channel_id, trigger_message_id, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, quota_resets_at, interrupted_turn, model_id, priority, external_content_requires_approval, created_at, completed_at)
+            SELECT id, agent_id, project_id, parent_run_id, task_id, ${hasChannelId ? 'channel_id' : 'NULL'}, ${hasTriggerMsgId ? 'trigger_message_id' : 'NULL'}, state, worktree_path, heartbeat_at, allocated_tokens, used_tokens, ${hasQuotaResetsAt ? 'quota_resets_at' : 'NULL'}, ${hasInterruptedTurn ? 'interrupted_turn' : '0'}, ${hasModelId ? 'model_id' : 'NULL'}, ${hasPriority ? 'COALESCE(priority, 50)' : '50'}, external_content_requires_approval, created_at, completed_at
             FROM agent_runs;
             DROP TABLE agent_runs;
             ALTER TABLE agent_runs_dg_tmp RENAME TO agent_runs;
           `);
         } else {
-          const runCols = this.db.query<{ name: string }>("PRAGMA table_info(agent_runs);").map((c) => c.name);
           if (!runCols.includes('channel_id')) {
             this.db.exec('ALTER TABLE agent_runs ADD COLUMN channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL;');
           }

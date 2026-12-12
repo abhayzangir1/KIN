@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     session_turns INTEGER NOT NULL DEFAULT 0,
     cumulative_turn INTEGER NOT NULL DEFAULT 0,
     last_session_summary TEXT,
+    external_content_requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (external_content_requires_approval IN (0, 1)),
     created_at INTEGER NOT NULL,
     completed_at INTEGER
 );

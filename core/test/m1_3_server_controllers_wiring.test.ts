@@ -459,6 +459,7 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
     { actual: 0, expected: 0, mode: 'AUTO', taint: 'none', completes: false },
     { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'none', completes: false, tightenPolicy: true },
     { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'run', completes: false },
+    { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'stored', completes: false },
     { actual: 0, expected: 0, mode: 'FULL_ACCESS', taint: 'parent', completes: false },
   ])('verifies exit $actual against $expected in $mode mode with taint=$taint', async ({ actual, expected, mode, taint, completes, tightenPolicy }) => {
     const repoPath = path.join(tempDir, 'verification workspace');
@@ -501,6 +502,10 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
       const execute = server.agentLoopRunner.execute.bind(server.agentLoopRunner);
       const execution = vi.spyOn(server.agentLoopRunner, 'execute').mockImplementation(async options => {
         if (taint === 'run') sentinel.markRunTainted(options.runId, 'fetchUrl');
+        if (taint === 'stored') {
+          sentinel.markRunTainted(options.runId, 'fetchUrl', server.db);
+          sentinel.clearRunTaint(options.runId);
+        }
         const result = await execute(options);
         expect(sentinel.isRunTainted(options.runId)).toBe(taint === 'run');
         return result;
@@ -551,6 +556,82 @@ describe('M1.3 Core Server, Controllers, Egress/Secret Wiring & M1.2 Caveat Regr
   // ============================================================================
   // 6. SEA/static nosniff + CORS & unassigned specialist whole-word boundary
   // ============================================================================
+  it.each([false, true])('keeps MCP approval requirements across reopen for an observation with isError=%s', async isError => {
+    const options = { port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true };
+    const initial = new CoreServer(options);
+    let ids!: { agent: string; parent: string; child: string; clean: string };
+    try {
+      await initial.start();
+      const agent = initial.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!;
+      const parent = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      const child = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin', parentRunId: parent.id });
+      const clean = initial.kernel.spawnRun({ agentId: agent.id, projectId: 'proj-kin' });
+      ids = { agent: agent.id, parent: parent.id, child: child.id, clean: clean.id };
+      const fixture = vi.spyOn(initial.getMcpClient(), 'callTool').mockResolvedValue({
+        content: [{ type: 'text', text: 'Synthetic connector observation' }], isError,
+      });
+      const observation = await initial.getToolGateway().executeTool('mcp_call', {
+        serverName: 'fixture', toolName: 'read',
+      }, { runId: parent.id, agentId: agent.id, worktreeRoot: tempDir, autonomyMode: 'FULL_ACCESS', allowedCapabilities: ['*'] });
+      expect(fixture).toHaveBeenCalledTimes(1);
+      expect(observation).toMatchObject({ success: !isError, output: [{ text: 'Synthetic connector observation' }] });
+      initial.kernel.transitionState(parent.id, 'completed');
+      expect(Sentinel.getInstance().isRunTainted(parent.id)).toBe(false);
+    } finally {
+      await initial.stop();
+    }
+
+    const reopened = new CoreServer(options);
+    try {
+      await reopened.start();
+      const verify = (runId: string) => Sentinel.getInstance().evaluate({
+        runId, agentId: ids.agent, toolName: 'execute_command', params: { command: 'echo fixture' },
+        riskLevel: 'HIGH', autonomyMode: 'FULL_ACCESS', agentCapabilities: ['*'],
+      }, reopened.db);
+      expect(verify(ids.parent).requiresApproval).toBe(true);
+      expect(verify(ids.child).reason).toContain('TAINT ESCALATION');
+      expect(verify(ids.clean)).toMatchObject({ allowed: true, requiresApproval: false });
+      const result = await reopened.getToolGateway().executeTool('executeShell', { command: 'echo fixture' }, {
+        runId: ids.child, agentId: ids.agent, worktreeRoot: tempDir, autonomyMode: 'FULL_ACCESS', allowedCapabilities: ['*'],
+      });
+      expect(result).toMatchObject({ success: false, requiresApproval: true, error: expect.stringContaining('TAINT ESCALATION') });
+    } finally {
+      await reopened.stop();
+    }
+  });
+
+  it('preserves approval requirements for active runs upgraded from a schema without taint state', async () => {
+    const options = { port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true };
+    const initial = new CoreServer(options);
+    let oldActive!: string;
+    let oldTerminal!: string;
+    let agentId!: string;
+    try {
+      agentId = initial.agentRepo.listIdentitiesByProject('proj-kin').find(identity => identity.isOrchestrator)!.id;
+      const spawn = () => initial.kernel.spawnRun({ agentId, projectId: 'proj-kin' }).id;
+      oldActive = spawn();
+      oldTerminal = spawn();
+      initial.kernel.transitionState(oldTerminal, 'completed');
+      initial.db.exec('ALTER TABLE agent_runs DROP COLUMN external_content_requires_approval');
+    } finally {
+      await initial.stop();
+    }
+    const upgraded = new CoreServer(options);
+    try {
+      const created = upgraded.kernel.spawnRun({ agentId, projectId: 'proj-kin' }).id;
+      const flags = (id: string) => upgraded.db.queryOne<{ external_content_requires_approval: number }>(
+        'SELECT external_content_requires_approval FROM agent_runs WHERE id = ?', id,
+      )?.external_content_requires_approval;
+      expect(flags(oldActive)).toBe(1);
+      expect(flags(oldTerminal)).toBe(0);
+      expect(flags(created)).toBe(0);
+      new MigrationRunner(upgraded.db).runMigrations();
+      expect(flags(created)).toBe(0);
+    } finally {
+      await upgraded.stop();
+    }
+  });
+
   it('clears taint only for quota-paused runs cancelled by recovery', async () => {
     const server = new CoreServer({ port: 0, dbPath, defaultRepoPath: tempDir, requireIpcAuth: true });
     const port = await server.start();
