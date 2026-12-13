@@ -6,7 +6,7 @@
 
 KIN is an open-source, local-first workspace for AI chats and agent workflows. Give each project its own conversations, tasks, and agents, then review their work in one place. Run installed Ollama models locally or opt in to a cloud provider.
 
-**[Run KIN from source](#run-from-source)** · **[See what’s verified](docs/PROJECT_STATUS.md)**
+**[Run KIN from source](#run-from-source)** · [Build a Windows x64 installer](#build-a-windows-x64-installer-locally) · **[See what’s verified](docs/PROJECT_STATUS.md)**
 
 [![CI Quality Gates](https://github.com/abhayzangir1/KIN/actions/workflows/ci.yml/badge.svg)](https://github.com/abhayzangir1/KIN/actions)
 [![Release Packaging](https://github.com/abhayzangir1/KIN/actions/workflows/release.yml/badge.svg)](https://github.com/abhayzangir1/KIN/actions)
@@ -24,6 +24,101 @@ KIN is an open-source, local-first workspace for AI chats and agent workflows. G
 [Contributing](docs/CONTRIBUTING.md)
 
 </div>
+
+---
+
+## Quick Start
+
+Running from source is the recommended way to use the current KIN checkout.
+
+### Run from source
+
+Install Git and Node.js 24.12 or later to build this checkout from source. The Node.js 22.5.0 compatibility requirement is still open.
+
+```bash
+git clone https://github.com/abhayzangir1/KIN.git
+cd KIN
+npm ci
+npm run build
+npm run start:prod
+```
+
+Open the loopback address printed in the terminal. To pair the browser, paste the contents of `ipc_auth.token`, located next to the database path printed in the terminal. Pair again after a refresh or in a new tab. Then follow [First use](#first-use).
+
+<details>
+<summary>Setup scripts, development mode, and tests</summary>
+
+1. **Automated setup**
+   - **Windows** runs [`install.bat`](install.bat) from Command Prompt. It checks Node.js, installs dependencies, builds the workspaces, and attempts to package a standalone sidecar. The interactive installer creates **KIN (Workspace Launcher)** shortcuts on the desktop and Start menu. Run `install.bat --non-interactive` to build without creating shortcuts or opening the app.
+   - **macOS and Linux** use [`./install.sh`](install.sh).
+
+2. **Launch options**
+   - **Production Mode (Headless Daemon + Embedded Web UI):**
+     - Windows: `start.bat`
+     - macOS / Linux: `./start.sh`
+     - Or via npm: `npm run start:prod` (or build standalone Node SEA headless daemon binaries with `npm run build:binary`)
+     - Default web UI: **`http://127.0.0.1:54321`**. Follow the browser pairing instructions above. The source launchers open the browser by default. Pass `--no-open` to open it yourself.
+   - **Development Mode (Vite HMR):**
+     - Windows: `start.bat --dev`
+     - macOS / Linux: `./start.sh --dev`
+     - The source launcher tries **`http://127.0.0.1:5173`** by default and prints the actual URL. Set `KIN_DEV_UI_PORT=5174` to try port 5174 first. If the preferred port is occupied or reserved by the OS, the launcher tries another available loopback port. The Tauri development shell uses the fixed URL in [`tauri.conf.json`](src-tauri/tauri.conf.json).
+   - **Desktop Shell (Tauri v2):**
+     - `npm run tauri:dev`
+
+3. **Run verification**
+   ```bash
+   # Typecheck monorepo across all workspaces
+   npm run typecheck
+
+   # Run the core and UI Vitest suites
+   npm run build:binary
+   npm test
+   npm run test:e2e
+
+   # Run Tauri Rust supervisor, IPC, jail, and window-state tests
+   cargo test --manifest-path src-tauri/Cargo.toml
+   ```
+
+</details>
+
+### Build a Windows x64 installer locally
+
+On Windows x64, use Git and x64 Node.js 24.12 or later. Install the stable Rust MSVC toolchain, Microsoft C++ Build Tools with **Desktop development with C++** and a Windows SDK, and the Microsoft Edge WebView2 Runtime. Open PowerShell in the KIN checkout. [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/)
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+npm ci
+npm run tauri:build -- --no-sign --bundles nsis --target x86_64-pc-windows-msvc
+Get-FileHash .\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\*-setup.exe -Algorithm SHA256
+```
+
+The build creates an unsigned NSIS setup executable under `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. Use a clean Windows test environment with a disposable KIN profile for installer testing.
+
+> [!WARNING]
+> **Known WiX MSI issue.** In a test with KIN already installed, the MSI reused the previous installation directory despite an explicit `INSTALLDIR`. This can overwrite the existing application files. Keep MSI installation tests in a disposable Windows environment. For an existing installation, use the source setup above.
+
+<details>
+<summary>Published desktop packages and update status</summary>
+
+The published v0.1.4 release contains Windows x64 NSIS and WiX installers, a macOS Apple Silicon DMG, and Linux x64 AppImage, Debian, and RPM packages. It predates the `SHA256SUMS.txt` manifest required by the installer scripts. The published Windows NSIS executable is unsigned. Use [Run from source](#run-from-source) for the current checkout. [Published v0.1.4 asset filenames](https://github.com/abhayzangir1/KIN/releases/expanded_assets/v0.1.4)
+
+For releases that include the checksum manifest, run the script for your platform from a KIN checkout. Each script checks the downloaded installer's SHA-256 before launching or installing it.
+
+The Windows script checks the installer's timestamped Authenticode signature against the trusted publisher certificate fingerprint. The macOS script checks the app bundle's Developer ID signature, Apple Team ID, and distribution policy before replacing an installed copy.
+
+| Platform | Command |
+| --- | --- |
+| Windows x64 | `powershell -File scripts/install.ps1` |
+| macOS Apple Silicon | `bash scripts/install-mac.sh` |
+| Linux x64 or ARM64 | `bash scripts/install.sh` |
+
+The Linux installer requires OpenSSL 3 and a release manifest signed with the public key in the trusted checkout. [Release signing and verification](docs/OPERATIONS.md#github-desktop-release-drafts)
+
+In a build with the release public key, open **Settings → Diagnostics & System → Check for updates** after enabling Cloud Egress Consent. If KIN finds a newer signed release, choose an installer. KIN verifies its SHA-256 against the signed manifest before offering the file. Run the installer manually after checking its platform signature and publisher. In-app installation and rollback remain open. [Update and release instructions](docs/OPERATIONS.md#github-desktop-release-drafts)
+
+The desktop workflow stages builds for all supported architectures and verifies the complete asset set before creating a draft. Published package availability is listed on each release. [GitHub Releases](https://github.com/abhayzangir1/KIN/releases)
+
+</details>
 
 ---
 
@@ -128,84 +223,6 @@ State and context are stored across seven privacy scopes (`core/src/domain/types
 - **GUI Window Inspection**: Enumerate top-level Windows handles, process IDs, and titles.
 - **Display Capture**: Captures multi-monitor screenshots via GDI without third-party screen-scraping dependencies.
 - **Puppeteer Session Controller**: Automates Chromium sessions (navigation, clicking, form filling, evaluated DOM extraction) with full step history.
-
----
-
-## Quick Start
-
-Use the [source setup](#run-from-source) to try the current checkout. The [release checklist](docs/PROJECT_STATUS.md#release-acceptance-checklist) tracks the remaining native installer and platform checks.
-
-### Desktop packages
-
-The published v0.1.4 release contains Windows x64 NSIS and WiX installers, a macOS Apple Silicon DMG, and Linux x64 AppImage, Debian, and RPM packages. It predates the `SHA256SUMS.txt` manifest required by the installer scripts. The published Windows NSIS executable is unsigned. Use the source setup below to build and run this checkout. [Published v0.1.4 asset filenames](https://github.com/abhayzangir1/KIN/releases/expanded_assets/v0.1.4)
-
-For releases that include the checksum manifest, run the script for your platform from a KIN checkout. Each script checks the downloaded installer's SHA-256 before launching or installing it.
-
-The Windows script checks the installer's timestamped Authenticode signature against the trusted publisher certificate fingerprint. The macOS script checks the app bundle's Developer ID signature, Apple Team ID, and distribution policy before replacing an installed copy.
-
-| Platform | Command |
-| --- | --- |
-| Windows x64 | `powershell -File scripts/install.ps1` |
-| macOS Apple Silicon | `bash scripts/install-mac.sh` |
-| Linux x64 or ARM64 | `bash scripts/install.sh` |
-
-The Linux installer requires OpenSSL 3 and a release manifest signed with the public key in the trusted checkout. [Release signing and verification](docs/OPERATIONS.md#github-desktop-release-drafts)
-
-In a build with the release public key, open **Settings → Diagnostics & System → Check for updates** after enabling Cloud Egress Consent. If KIN finds a newer signed release, choose an installer. KIN verifies its SHA-256 against the signed manifest before offering the file. Run the installer manually after checking its platform signature and publisher. In-app installation and rollback remain open. [Update and release instructions](docs/OPERATIONS.md#github-desktop-release-drafts)
-
-The desktop workflow stages builds for all supported architectures and verifies the complete asset set before creating a draft. Published package availability is listed on each release. [GitHub Releases](https://github.com/abhayzangir1/KIN/releases)
-
----
-
-### Run from source
-
-Install Git and Node.js 24.12 or later to build this checkout from source. The Node.js 22.5.0 compatibility requirement is still open.
-
-```bash
-git clone https://github.com/abhayzangir1/KIN.git
-cd KIN
-npm ci
-npm run build
-npm run start:prod
-```
-
-Open the loopback address printed in the terminal. To pair the browser, paste the contents of `ipc_auth.token`, located next to the database path printed in the terminal. Pair again after a refresh or in a new tab. Then follow [First use](#first-use).
-
-<details>
-<summary>Setup scripts, development mode, and tests</summary>
-
-1. **Automated setup**
-   - **Windows** runs [`install.bat`](install.bat) from Command Prompt. It checks Node.js, installs dependencies, builds the workspaces, and attempts to package a standalone sidecar. The interactive installer creates **KIN (Workspace Launcher)** shortcuts on the desktop and Start menu. Run `install.bat --non-interactive` to build without creating shortcuts or opening the app.
-   - **macOS and Linux** use [`./install.sh`](install.sh).
-
-2. **Launch options**
-   - **Production Mode (Headless Daemon + Embedded Web UI):**
-     - Windows: `start.bat`
-     - macOS / Linux: `./start.sh`
-     - Or via npm: `npm run start:prod` (or build standalone Node SEA headless daemon binaries with `npm run build:binary`)
-     - Default web UI: **`http://127.0.0.1:54321`**. Follow the browser pairing instructions above. The source launchers open the browser by default. Pass `--no-open` to open it yourself.
-   - **Development Mode (Vite HMR):**
-     - Windows: `start.bat --dev`
-     - macOS / Linux: `./start.sh --dev`
-     - The source launcher tries **`http://127.0.0.1:5173`** by default and prints the actual URL. Set `KIN_DEV_UI_PORT=5174` to try port 5174 first. If the preferred port is occupied or reserved by the OS, the launcher tries another available loopback port. The Tauri development shell uses the fixed URL in [`tauri.conf.json`](src-tauri/tauri.conf.json).
-   - **Desktop Shell (Tauri v2):**
-     - `npm run tauri:dev`
-
-3. **Run verification**
-   ```bash
-   # Typecheck monorepo across all workspaces
-   npm run typecheck
-
-   # Run the core and UI Vitest suites
-   npm run build:binary
-   npm test
-   npm run test:e2e
-
-   # Run Tauri Rust supervisor, IPC, jail, and window-state tests
-   cargo test --manifest-path src-tauri/Cargo.toml
-   ```
-
-</details>
 
 ---
 
